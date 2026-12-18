@@ -44,7 +44,8 @@ Then talk. When you pause, what you said is sent. A small pill at the top of the
 it is doing, and its answer. Answers are also read out loud.
 
 - **Stop:** say "stop" (or "cancel", "never mind"), or press the stop button on the pill.
-- **Its name:** call it anything you like with `VD_NAME` (see Settings). Names of two or three syllables that are not
+- **No voice needed to wake it:** Enter always wakes it, so a switch or any button that sends Enter works too.
+- **Its name:** call it anything you like with `VD_NAME`, and teach it your voice with `VD_TEACH=1` (see Settings). Names of two or three syllables that are not
   everyday words wake it most reliably.
 - **Asleep:** after a few minutes with no request, or a few things in a row that weren't meant for it, Wilco falls
   asleep and sends nothing. Say **"Wilco, wake up"** (or press Enter) to wake it, or say your request in the same
@@ -76,6 +77,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 
 | Setting | What it does |
 |---|---|
+| `VD_TEACH` | `VD_TEACH=1` once: it asks you to say "Hey <name>" three times and remembers how it hears *your* voice say it (kept in `~/.config/wilco/heard-as.json`, on your Mac only). Do this if it often misses its name; it helps with accents and speech that is hard for speech-to-text. |
 | `VD_NAME` | Its name, and so its wake phrase: `VD_NAME=Juniper` and it wakes to "Hey Juniper". The name is heard by how it sounds, so near spellings count. |
 | `VD_MODEL` | The Claude model (default `sonnet`, the fastest in our tests; `haiku` also works). |
 | `VD_THEME` | The pill's look: `glass` (default), `white` or `black`. |

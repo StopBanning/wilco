@@ -466,6 +466,19 @@ def read_ears(proc):
 def handle_words():
     while True:
         text = words.get()
+        if teach_left[0] > 0:
+            heard = wakeword.name_part(text)
+            if not heard:
+                continue
+            taught.append(heard); teach_left[0] -= 1
+            log(event="teach", heard=heard)
+            if teach_left[0]:
+                speak("Again, please."); continue
+            kept = save_heard_as(taught)
+            out("(learned how you say %s: %s)" % (NAME, ", ".join([NAME] + kept)))
+            speak("Thanks. Now I know how you say my name.")
+            pill(state="ready", status="Listening")
+            continue
         rest = woke(text)
         if asleep.is_set():
             if rest is None:
@@ -568,6 +581,10 @@ def set_listening(on):
         listening.set()
         out("(listening: talk, then pause; Enter stops it)")
         pill(state="ready", status="Listening")
+        if teach_left[0] > 0:
+            out('(teaching: say "Hey %s" three times, pausing after each)' % NAME)
+            speak("Say hey %s, three times, with a pause after each." % NAME)
+            pill(state="ready", status="Say \u201cHey %s\u201d \u00d7 3" % NAME)
     else:
         listening.clear()
         stop_ears()
@@ -584,6 +601,37 @@ CLOSE_AFTER_S = float(os.environ.get("VD_CLOSE_MIN", "20")) * 60
 # Its name, and so the wake phrase: VD_NAME (default Wilco), heard by sound (wake.py), so "Hey Wilko" counts too.
 # VD_WAKE replaces all that with a regular expression of the person's own.
 NAME = (os.environ.get("VD_NAME") or "Wilco").strip()
+# Teaching (VD_TEACH=1): at start it asks the person to say "Hey <name>" three times and keeps how the speech model
+# wrote it ("Will call", "Wilka"), so their own way of saying the name wakes it from then on. Kept on this Mac only.
+HEARD_AS_FILE = os.path.expanduser(os.environ.get("VD_HEARD_AS") or "~/.config/wilco/heard-as.json")
+
+def load_heard_as():
+    try:
+        with open(HEARD_AS_FILE) as f:
+            return [wakeword.name_part(v) for v in json.load(f).get(NAME.lower(), []) if isinstance(v, str) and v.strip()][:12]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+HEARD_AS = load_heard_as()
+taught = []
+teach_left = [3 if os.environ.get("VD_TEACH") == "1" else 0]
+
+def save_heard_as(new):
+    try:
+        with open(HEARD_AS_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    keep = list(data.get(NAME.lower(), []))
+    for v in new:
+        if v and wakeword.similar(v, NAME) < 0.9 and all(wakeword.key(v) != wakeword.key(k) for k in keep):
+            keep.append(v)
+    data[NAME.lower()] = keep[-12:]
+    os.makedirs(os.path.dirname(HEARD_AS_FILE), exist_ok=True)
+    with open(HEARD_AS_FILE, "w") as f:
+        json.dump(data, f, indent=1)
+    HEARD_AS[:] = data[NAME.lower()]
+    return keep
 WAKE_RE = re.compile(os.environ["VD_WAKE"], re.I) if os.environ.get("VD_WAKE") else None
 
 def woke(text):
@@ -591,7 +639,7 @@ def woke(text):
     if WAKE_RE:
         m = WAKE_RE.match(text or "")
         return text[m.end():].lstrip(" ,.!?").strip() if m else None
-    return wakeword.match(text or "", NAME)
+    return wakeword.match(text or "", NAME, also=HEARD_AS)
 asleep = threading.Event()
 ignored_run = [0]
 last_activity = [time.time()]

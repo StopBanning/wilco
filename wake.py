@@ -10,7 +10,7 @@ sound-alike ("We'll go over the slides") does not wake it. "Wake up" on its own 
 """
 import re
 
-GREETINGS = {"hey", "hi", "hay", "hai", "high", "a", "eh", "hei", "okay", "ok", "yo", "hello", "oi"}   # never "he", "I" or "they": "I will go..." is everyday speech
+GREETINGS = {"hey", "hi", "hay", "hai", "high", "a", "eh", "hei", "k", "kay", "okay", "ok", "yo", "hello", "oi"}   # never "he", "I" or "they": "I will go..." is everyday speech
 WORD = re.compile(r"[A-Za-z0-9']+")
 
 
@@ -41,7 +41,18 @@ def _rest(text, end):
     return text[end:].lstrip(" ,.!?;:-—").strip()
 
 
-def match(text, name, need=0.75):
+def name_part(text):
+    """What was said in place of the name: the words after a greeting, without a trailing "wake up" (for teaching)."""
+    words = [w.group() for w in WORD.finditer(text or "")]
+    if words and words[0].lower() in GREETINGS:
+        words = words[1:]
+    if len(words) >= 2 and " ".join(words[-2:]).lower() == "wake up":
+        words = words[:-2]
+    return " ".join(words[:3])
+
+
+def match(text, name, need=0.75, also=()):
+    """also: other ways this person's speech has been written for the name, learned by teaching (see hear.py)."""
     text = (text or "").strip()
     m = re.match(r"^\W*wake up\b[\s,.!?]*", text, re.I)
     if m:
@@ -49,14 +60,16 @@ def match(text, name, need=0.75):
     words = list(WORD.finditer(text))
     if not words:
         return None
-    n = max(1, min(3, len(name.split()) + 1))           # a name may be heard as up to one word more than it has
+    names = [name, *[v for v in also if v]]
+    n = max(1, min(3, max(len(v.split()) for v in names) + 1))   # a name may be heard as up to one word more than it has
     start = 1 if words[0].group().lower() in GREETINGS else 0
     best, best_end = 0.0, None
     for k in range(1, n + 1):
         if start + k > len(words):
             break
         heard = "".join(w.group() for w in words[start:start + k])
-        s = similar(heard, name)
+        # a learned spelling must match almost exactly (the speech model writes one person's voice the same way)
+        s = max([similar(heard, name)] + [need if similar(heard, v) >= 0.9 else 0.0 for v in names[1:]])
         if s > best:
             best, best_end = s, words[start + k - 1].end()
     # a greeting run together with the name ("Heinova", "Hein over"): the first one or two words against "hey" + name
