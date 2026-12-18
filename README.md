@@ -10,6 +10,8 @@ Wikipedia for red pandas"), and Wilco looks at the app and clicks, types and scr
 
 It is for people who can't use a mouse or keyboard, or can't use them for long. Anyone else is welcome too.
 
+<p align="center"><img src="brand/demo.gif" alt="Wilco hearing &quot;open Wikipedia and search for red pandas&quot; and doing it in Chrome" width="720"></p>
+
 Wilco is free and open source (MIT). Take it, change it, build on it. It runs on your Mac; it needs no account with us,
 because there is no "us" to have an account with.
 
