@@ -26,7 +26,13 @@ Wilco is made for people who can't use a mouse or keyboard, or can't use them fo
 the way a screen reader does, and presses, types, scrolls and uses menus for you, the way a person at the keyboard
 would. Anyone else is welcome too.
 
-It is free and open source (MIT). It runs on your Mac and needs no account with us.
+It is free and open source (MIT). It runs on your Mac and needs no account with us. **For anyone with a disability,
+Wilco is free, all of it, always.** The one cost is the AI plan it uses (a Claude plan or an API key), which is
+between you and that company.
+
+**Help us test it.** If you have a disability and use a computer by voice, or would like to, we'd love to hear how
+Wilco works for you: what it got right, what it got wrong, what it should do. [Open an issue](https://github.com/StopBanning/wilco/issues)
+or reply where you found it.
 
 ## What it can do
 
