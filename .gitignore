@@ -6,3 +6,4 @@
 /run/
 __pycache__/
 .DS_Store
+/brand/explore/

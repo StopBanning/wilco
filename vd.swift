@@ -894,7 +894,7 @@ let markImage: CGImage? = {
     let found = [dir, dir.deletingLastPathComponent(), dir.deletingLastPathComponent().deletingLastPathComponent()]
         .map { $0.appendingPathComponent("assets/mark.svg") }.first { FileManager.default.fileExists(atPath: $0.path) }
     guard let url = found, let img = NSImage(contentsOf: url) else { return nil }
-    var r = NSRect(x: 0, y: 0, width: 307 * 3, height: 176 * 3)
+    var r = NSRect(x: 0, y: 0, width: img.size.width * 8, height: img.size.height * 8)   // its own shape, sharp
     return img.cgImage(forProposedRect: &r, context: nil, hints: nil)
 }()
 let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

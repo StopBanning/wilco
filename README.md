@@ -1,3 +1,8 @@
+<p align="center"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.svg">
+<img src="brand/logo.svg" alt="Wilco" height="84">
+</picture></p>
+
 # Wilco
 
 Use your Mac by voice. Say what you want done ("open a new tab and go to the BBC", "what's 23 times 17", "search
