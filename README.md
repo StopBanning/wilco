@@ -82,7 +82,12 @@ higher).
    Privacy & Security**, scroll down to Security, choose **Open Anyway** next to Wilco, and confirm. You only do this
    once. If you would rather build it yourself, see [From the source](#from-the-source).
 4. The setup window lists everything Wilco needs. Press **Set up everything**: each step opens by itself as soon as
-   the one before is done, and turns green. When they are all green, Wilco starts.
+   the one before is done, is read aloud, and turns green. For each permission macOS shows its own box: choose
+   **Open System Settings** and turn on the switch next to Wilco (for Screen Recording, then choose **Quit & Reopen**;
+   setup carries on by itself). When they are all green, Wilco starts.
+
+   Can't use a mouse or trackpad yet? These few switches are the only clicks. Someone can press them for you, or
+   Apple's Voice Control can ("Click Open System Settings").
 
 <p align="center"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/images/setup-dark.png">
@@ -90,7 +95,8 @@ higher).
 </picture></p>
 
 Wilco then lives in the menu bar. Its menu starts, pauses and stops listening; **Setup…** brings the setup window back,
-for example after a macOS update asks for permissions again.
+for example after a macOS update asks for permissions again. Updating Wilco keeps your permissions: every release is
+signed with the same key, so macOS knows it is still Wilco.
 
 ## Safety
 
