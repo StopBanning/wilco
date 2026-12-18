@@ -1,0 +1,961 @@
+//! Wilco.exe: menubar.swift for Windows. An icon in the notification area (Wilco's tick-w, solid while listening,
+//! faint when off or asleep) and the same menu: start, pause and stop listening, the apps Wilco may use, the voice,
+//! the Claude model, open at login, settings, a setup check and the log.
+//!
+//! It runs talk.ps1 in hands-free mode (which runs hear.py) with the same VD_ variables the Mac app sets. Writing a
+//! line to its input turns listening on or off; closing the input stops it. Everything it starts is in one job object,
+//! so nothing is left running if Wilco.exe ends.
+//!
+//! The Mac's Settings window is here as submenus of choices (each one a radio group), which Narrator and the keyboard
+//! reach like any menu. Its name, the one setting that is typed, is in settings.json ("Edit settings file…").
+//! Settings live in %APPDATA%\Wilco\settings.json with the Mac's keys; logs in %APPDATA%\Wilco\wilco.log.
+
+use super::apps::{self, wide};
+use crate::notify;
+use serde_json::{json, Map, Value};
+use std::cell::RefCell;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_ENDED: u32 = WM_APP + 2;
+const TIMER_RESTART: usize = 1;
+const TIMER_KILL: usize = 2;
+const FIRST_CMD: usize = 1000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// Choices that become the helpers' VD_ variables: (setting, variable, menu title, [(value, label)]). The first value
+/// is the default; only a changed value is passed on.
+const CHOICES: &[(&str, &str, &str, &[(&str, &str)])] = &[
+    ("yes", "VD_YES", "Before it buys, sends or deletes", &[("", "Ask; a plain \u{201C}yes\u{201D} is enough"), ("named", "Ask; I say the action (\u{201C}yes, delete\u{201D})")]),
+    ("confirmS", "VD_CONFIRM_S", "Wait for my answer", &[("25", "25 seconds"), ("15", "15 seconds"), ("45", "45 seconds"), ("90", "90 seconds")]),
+    ("rate", "VD_RATE", "Speaking speed", &[("", "Normal"), ("150", "Slower"), ("230", "Faster")]),
+    ("patience", "VD_PATIENCE", "Wait for the rest of a sentence", &[("2", "2 s"), ("1", "1 s"), ("3", "3 s"), ("5", "5 s")]),
+    ("pause", "VD_PAUSE", "A pause this long ends what I said", &[("800", "0.8 s"), ("600", "0.6 s"), ("1200", "1.2 s"), ("1600", "1.6 s")]),
+    ("minLevel", "VD_MIN_LEVEL", "Microphone", &[("0.004", "Normal"), ("0.003", "I speak softly"), ("0.006", "A TV or radio is often on")]),
+    ("sleepMin", "VD_SLEEP_MIN", "Fall asleep after", &[("5", "5 minutes with no request"), ("2", "2 minutes"), ("10", "10 minutes"), ("30", "30 minutes")]),
+    ("theme", "VD_THEME", "The pill", &[("black", "Dark"), ("white", "White")]),
+    ("textScale", "VD_TEXT_SCALE", "Text size", &[("1", "Normal"), ("1.4", "Larger"), ("1.8", "Largest")]),
+];
+/// Typed settings, from settings.json only.
+const TYPED: &[(&str, &str)] = &[("name", "VD_NAME")];
+/// On unless turned off.
+const FLAGS: &[(&str, &str, &str)] = &[("sounds", "VD_SOUNDS", "Sounds")];
+
+#[derive(Clone)]
+enum Act {
+    Start,
+    Toggle,
+    Stop,
+    ToggleAny,
+    ToggleApp(String),
+    PickApp,
+    Voice(Option<String>),
+    GetVoices,
+    Model(String),
+    Login,
+    Set(&'static str, &'static str),
+    Flag(&'static str),
+    EditSettings,
+    Check,
+    Log,
+    Quit,
+}
+
+#[derive(Default)]
+struct Tray {
+    hwnd: HWND,
+    icon_on: HICON,
+    icon_off: HICON,
+    status: String,
+    child_stdin: Option<ChildStdin>,
+    job: Option<HANDLE>,
+    running: bool,
+    restart_when_done: bool,
+    acts: Vec<Act>,
+    taskbar_created: u32,
+    overlay_id: String,
+}
+
+thread_local! {
+    static TRAY: RefCell<Tray> = RefCell::new(Tray::default());
+}
+
+// ---------------------------------------------------------------- where things are
+
+/// The scripts and helpers: the folder Wilco.exe is in.
+fn helpers() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Logs, settings and sound pieces: %APPDATA%\Wilco (VD_HOME overrides it, for tests).
+fn home() -> PathBuf {
+    let h = std::env::var("VD_HOME").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("Wilco")
+    });
+    let _ = std::fs::create_dir_all(&h);
+    h
+}
+
+fn on_path(names: &[&str]) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for n in names {
+            let p = dir.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Claude Code: the native installer's place first, then PATH (claude.exe before an npm .cmd shim).
+pub fn claude_path() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let local = PathBuf::from(&home).join(".local").join("bin").join("claude.exe");
+    if local.is_file() {
+        return Some(local);
+    }
+    on_path(&["claude.exe"]).or_else(|| on_path(&["claude.cmd"]))
+}
+
+fn python_path() -> Option<PathBuf> {
+    let win = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("py.exe");
+    if win.is_file() {
+        return Some(win);
+    }
+    on_path(&["py.exe"])
+}
+
+/// Speech to text: Larynx with `serve` (VD_LARYNX), else Windows' own recognizer through stt.ps1.
+fn recognizer() -> Option<String> {
+    if let Ok(l) = std::env::var("VD_LARYNX") {
+        if !l.is_empty() {
+            return Some(format!("Larynx ({l})"));
+        }
+    }
+    let key = wide("SOFTWARE\\Microsoft\\Speech\\Recognizers\\Tokens");
+    unsafe {
+        let mut h = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), Some(0), KEY_READ, &mut h).is_err() {
+            return None;
+        }
+        let mut n = 0u32;
+        let _ = RegQueryInfoKeyW(h, None, None, None, Some(&mut n), None, None, None, None, None, None, None);
+        let _ = RegCloseKey(h);
+        (n > 0).then(|| "Windows speech recognition".to_string())
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+fn settings_path() -> PathBuf {
+    home().join("settings.json")
+}
+
+fn load() -> Map<String, Value> {
+    std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+}
+
+fn save(m: &Map<String, Value>) {
+    let p = settings_path();
+    let tmp = p.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(m.clone())).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+fn get_str(m: &Map<String, Value>, k: &str) -> String {
+    m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+fn chosen_apps(m: &Map<String, Value>) -> Vec<String> {
+    m.get("apps").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// Any app on the PC (the default), or only the ones chosen.
+fn any_app(m: &Map<String, Value>) -> bool {
+    m.get("anyApp").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+fn model(m: &Map<String, Value>) -> String {
+    let v = get_str(m, "model");
+    if v.is_empty() { "sonnet".into() } else { v }
+}
+
+// ---------------------------------------------------------------- the icon: Wilco's tick-w
+
+fn light_taskbar() -> bool {
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let name = wide("SystemUsesLightTheme");
+    let mut v = 0u32;
+    let mut n = 4u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_DWORD, None,
+                     Some(&mut v as *mut _ as *mut _), Some(&mut n)).is_ok() && v == 1
+    }
+}
+
+/// assets/mark.svg: M14,41 L30.5,72 L47,46 L63.5,72 L88,24 in a 7 17 88 62 box, stroke 13, round ends.
+fn mark_icon(filled: bool) -> HICON {
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as usize;
+    let pts = [(14.0, 41.0), (30.5, 72.0), (47.0, 46.0), (63.5, 72.0), (88.0, 24.0)];
+    let s = size as f64 / 88.0 * 0.95;
+    let (ox, oy) = ((size as f64 - 81.0 * s) / 2.0, (size as f64 - 62.0 * s) / 2.0);
+    let p: Vec<(f64, f64)> = pts.iter().map(|(x, y)| (ox + (x - 7.0) * s, oy + (y - 17.0) * s)).collect();
+    let half = 13.0 * s / 2.0;
+    let (r, g, b) = if light_taskbar() { (0u32, 0u32, 0u32) } else { (255, 255, 255) };
+    let alpha = if filled { 255.0 } else { 115.0 };
+    let mut px = vec![0u32; size * size];
+    for yy in 0..size {
+        for xx in 0..size {
+            let (cx, cy) = (xx as f64 + 0.5, yy as f64 + 0.5);
+            let mut d = f64::MAX;
+            for w in p.windows(2) {
+                let ((ax, ay), (bx, by)) = (w[0], w[1]);
+                let (vx, vy) = (bx - ax, by - ay);
+                let t = (((cx - ax) * vx + (cy - ay) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+                let (qx, qy) = (ax + t * vx - cx, ay + t * vy - cy);
+                d = d.min((qx * qx + qy * qy).sqrt());
+            }
+            let cover = (half - d + 0.5).clamp(0.0, 1.0);
+            let a = (alpha * cover) as u32;
+            px[yy * size + xx] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size as i32,
+                biHeight: -(size as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return HICON::default() };
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+        let mask = CreateBitmap(size as i32, size as i32, 1, 1, None);
+        let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon
+    }
+}
+
+fn tip_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
+    let mut d = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    for (i, c) in tip.encode_utf16().take(127).enumerate() {
+        d.szTip[i] = c;
+    }
+    d
+}
+
+fn add_icon() {
+    TRAY.with(|t| {
+        let t = t.borrow();
+        let mut d = tip_data(t.hwnd, t.icon_off, &format!("Wilco: {}", t.status));
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &d);
+            d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+        }
+    });
+}
+
+fn set_status(s: &str) {
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        t.status = s.to_string();
+        let low = s.to_lowercase();
+        let on = t.running && !low.starts_with("asleep") && s != "Not listening" && s != "Off";
+        let d = tip_data(t.hwnd, if on { t.icon_on } else { t.icon_off }, &format!("Wilco: {s}"));
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+    });
+}
+
+// ---------------------------------------------------------------- the menu, built fresh each time it opens
+
+fn item(menu: HMENU, acts: &mut Vec<Act>, title: &str, act: Act, checked: bool, enabled: bool, radio: bool) {
+    acts.push(act);
+    let id = FIRST_CMD + acts.len() - 1;
+    let t = wide(title);
+    let mut f = MF_STRING;
+    if checked {
+        f |= MF_CHECKED;
+    }
+    if !enabled {
+        f |= MF_GRAYED;
+    }
+    unsafe {
+        let _ = AppendMenuW(menu, f, id, PCWSTR(t.as_ptr()));
+        if radio && checked {
+            let mut mi = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE,
+                fType: MFT_RADIOCHECK,
+                ..Default::default()
+            };
+            let _ = SetMenuItemInfoW(menu, id as u32, false, &mut mi);
+        }
+    }
+}
+
+fn label(menu: HMENU, title: &str) {
+    let t = wide(title);
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(t.as_ptr()));
+    }
+}
+
+fn sep(menu: HMENU) {
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+}
+
+fn sub(menu: HMENU, title: &str, s: HMENU) {
+    let t = wide(title);
+    unsafe {
+        let _ = AppendMenuW(menu, MF_POPUP, s.0 as usize, PCWSTR(t.as_ptr()));
+    }
+}
+
+fn build_menu() -> HMENU {
+    let m = load();
+    let (status, running) = TRAY.with(|t| (t.borrow().status.clone(), t.borrow().running));
+    let mut acts = vec![];
+    unsafe {
+        let menu = CreatePopupMenu().unwrap_or_default();
+        label(menu, &format!("Wilco: {status}"));
+        sep(menu);
+        if !running {
+            item(menu, &mut acts, "Start listening", Act::Start, false, true, false);
+        } else {
+            let asleep = status.to_lowercase().starts_with("asleep") || status == "Not listening";
+            item(menu, &mut acts, if asleep { "Listen again" } else { "Pause listening" }, Act::Toggle, false, true, false);
+            item(menu, &mut acts, "Stop Wilco", Act::Stop, false, true, false);
+        }
+        sep(menu);
+
+        // Apps it may use: only these, never anything else.
+        let am = CreatePopupMenu().unwrap_or_default();
+        let any = any_app(&m);
+        item(am, &mut acts, "Any app (not terminals or password managers)", Act::ToggleAny, any, true, false);
+        sep(am);
+        label(am, "Or only these:");
+        let chosen = chosen_apps(&m);
+        let mut names = chosen.clone();
+        for w in apps::app_windows() {
+            if !w.name.eq_ignore_ascii_case("wilco") && !names.iter().any(|n| n.eq_ignore_ascii_case(&w.name)) && !crate::gates::never_exe(&w.exe) {
+                names.push(w.name);
+            }
+        }
+        names.sort_by_key(|n| n.to_lowercase());
+        for n in names {
+            let on = chosen.contains(&n);
+            item(am, &mut acts, &n, Act::ToggleApp(n.clone()), on, !any, false);
+        }
+        sep(am);
+        item(am, &mut acts, "Another app\u{2026}", Act::PickApp, false, true, false);
+        sub(menu, "Apps Wilco may use", am);
+
+        // The voice it answers in.
+        let vm = CreatePopupMenu().unwrap_or_default();
+        let voice = get_str(&m, "voice");
+        item(vm, &mut acts, "Windows' default voice", Act::Voice(None), voice.is_empty(), true, true);
+        for (name, _) in super::vd_main::voices() {
+            let on = voice == name;
+            item(vm, &mut acts, &name, Act::Voice(Some(name.clone())), on, true, true);
+        }
+        item(vm, &mut acts, "Don't speak", Act::Voice(Some("-".into())), voice == "-", true, true);
+        sep(vm);
+        item(vm, &mut acts, "Get more voices\u{2026}", Act::GetVoices, false, true, false);
+        sub(menu, "Voice", vm);
+
+        let mm = CreatePopupMenu().unwrap_or_default();
+        let cur = model(&m);
+        for (k, l) in [("sonnet", "Sonnet (fastest in our tests)"), ("haiku", "Haiku"), ("opus", "Opus")] {
+            item(mm, &mut acts, l, Act::Model(k.into()), cur == k, true, true);
+        }
+        sub(menu, "Claude model", mm);
+        sep(menu);
+
+        item(menu, &mut acts, "Open at login", Act::Login, login_on(), true, false);
+        // Settings: the Mac's Settings window, as submenus of choices.
+        let sm = CreatePopupMenu().unwrap_or_default();
+        for (key, _, title, opts) in CHOICES {
+            let c = CreatePopupMenu().unwrap_or_default();
+            let mut cur = get_str(&m, key);
+            if !opts.iter().any(|(v, _)| *v == cur) {
+                cur = opts[0].0.to_string();
+            }
+            for (v, l) in opts.iter() {
+                item(c, &mut acts, l, Act::Set(key, v), cur == *v, true, true);
+            }
+            sub(sm, title, c);
+        }
+        for (key, _, title) in FLAGS {
+            let on = m.get(*key).and_then(|v| v.as_bool()).unwrap_or(true);
+            item(sm, &mut acts, title, Act::Flag(key), on, true, false);
+        }
+        sep(sm);
+        item(sm, &mut acts, "Edit settings file (its name and more)\u{2026}", Act::EditSettings, false, true, false);
+        label(sm, "Changes apply the next time it starts listening; if it is listening now, it restarts.");
+        sub(menu, "Settings", sm);
+        item(menu, &mut acts, "Check setup\u{2026}", Act::Check, false, true, false);
+        item(menu, &mut acts, "Show what it heard (log)", Act::Log, false, true, false);
+        sep(menu);
+        item(menu, &mut acts, "Quit Wilco", Act::Quit, false, true, false);
+        TRAY.with(|t| t.borrow_mut().acts = acts);
+        menu
+    }
+}
+
+fn show_menu(hwnd: HWND) {
+    let menu = build_menu();
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // The menu closes when the person clicks elsewhere only if this window is in front.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        let n = cmd.0 as usize;
+        if n >= FIRST_CMD {
+            let act = TRAY.with(|t| t.borrow().acts.get(n - FIRST_CMD).cloned());
+            if let Some(a) = act {
+                run_act(a);
+            }
+        }
+    }
+}
+
+fn message(title: &str, text: &str, buttons: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let (t, x) = (wide(title), wide(text));
+    let hwnd = TRAY.with(|t| t.borrow().hwnd);
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(x.as_ptr()), PCWSTR(t.as_ptr()), buttons | MB_SETFOREGROUND) }
+}
+
+fn open(target: &str) {
+    let t = wide(target);
+    let verb = wide("open");
+    unsafe {
+        ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn run_act(a: Act) {
+    let mut m = load();
+    match a {
+        Act::Start => start(),
+        Act::Toggle => toggle(),
+        Act::Stop => stop(),
+        Act::ToggleAny => {
+            m.insert("anyApp".into(), json!(!any_app(&m)));
+            save(&m);
+            restart_if_running();
+        }
+        Act::ToggleApp(n) => {
+            let mut a = chosen_apps(&m);
+            if let Some(i) = a.iter().position(|x| *x == n) {
+                a.remove(i);
+            } else {
+                a.push(n);
+            }
+            m.insert("apps".into(), json!(a));
+            save(&m);
+            restart_if_running();
+        }
+        Act::PickApp => {
+            if let Some(name) = pick_app() {
+                let mut a = chosen_apps(&m);
+                if !a.contains(&name) {
+                    a.push(name);
+                    m.insert("apps".into(), json!(a));
+                    save(&m);
+                    restart_if_running();
+                }
+            }
+        }
+        Act::Voice(v) => {
+            m.insert("voice".into(), json!(v.clone().unwrap_or_default()));
+            save(&m);
+            if let Some(v) = v.filter(|v| v != "-") {
+                let _ = Command::new(helpers().join("vd.exe")).args(["say", "-v", &v, "--", "Hello. This is how I sound."])
+                    .creation_flags(CREATE_NO_WINDOW).spawn();
+            }
+            restart_if_running();
+        }
+        Act::GetVoices => {
+            let r = message("Get more voices", "Windows' voices are in Settings: Time & language > Speech > Manage voices > Add voices. Natural voices that Narrator uses may not be offered to other apps; Wilco lists every voice it can use under Voice.", MB_OKCANCEL);
+            if r == IDOK {
+                open("ms-settings:speech");
+            }
+        }
+        Act::Model(k) => {
+            m.insert("model".into(), json!(k));
+            save(&m);
+            restart_if_running();
+        }
+        Act::Login => set_login(!login_on()),
+        Act::Set(k, v) => {
+            m.insert(k.into(), json!(v));
+            save(&m);
+            settings_changed();
+        }
+        Act::Flag(k) => {
+            let on = m.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
+            m.insert(k.into(), json!(!on));
+            save(&m);
+            settings_changed();
+        }
+        Act::EditSettings => {
+            if !settings_path().exists() {
+                m.insert("name".into(), json!(""));
+                save(&m);
+            }
+            let _ = Command::new("notepad.exe").arg(settings_path()).spawn();
+        }
+        Act::Check => welcome(),
+        Act::Log => {
+            let f = home().join("wilco.log");
+            let _ = OpenOptions::new().create(true).append(true).open(&f);
+            open(&f.to_string_lossy());
+        }
+        Act::Quit => quit(),
+    }
+}
+
+/// A burst of changes restarts listening once.
+fn settings_changed() {
+    let hwnd = TRAY.with(|t| t.borrow().hwnd);
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_RESTART, 1500, None);
+    }
+}
+
+fn pick_app() -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "Apps\0*.exe;*.lnk\0".encode_utf16().chain([0]).collect();
+    let title = wide("Choose an app Wilco may use");
+    let hwnd = TRAY.with(|t| t.borrow().hwnd);
+    let start = wide(&format!("{}\\Microsoft\\Windows\\Start Menu\\Programs", std::env::var("ProgramData").unwrap_or_default()));
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrInitialDir: PCWSTR(start.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if !GetOpenFileNameW(&mut ofn).as_bool() {
+            return None;
+        }
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    if path.extension().map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false) {
+        return Some(apps::description(&path.to_string_lossy()).unwrap_or(stem));
+    }
+    Some(stem) // a shortcut's name is what the Start menu shows
+}
+
+// ---------------------------------------------------------------- open at login: HKCU ...\Run
+
+fn login_on() -> bool {
+    let key = wide(RUN_KEY);
+    let name = wide("Wilco");
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+fn set_login(on: bool) {
+    let key = wide(RUN_KEY);
+    let name = wide("Wilco");
+    unsafe {
+        if on {
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let val: Vec<u16> = format!("\"{exe}\"").encode_utf16().chain([0]).collect();
+            let bytes = std::slice::from_raw_parts(val.as_ptr() as *const u8, val.len() * 2);
+            let mut h = HKEY::default();
+            if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), Some(0), PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut h, None).is_ok() {
+                let _ = RegSetValueExW(h, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+                let _ = RegCloseKey(h);
+            }
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- setup: what is missing, in plain words
+
+struct Need {
+    what: &'static str,
+    fix: &'static str,
+    url: &'static str,
+}
+
+fn missing() -> Vec<Need> {
+    let mut out = vec![];
+    if super::mic::check().is_err() {
+        out.push(Need { what: "Microphone", fix: "so Wilco can hear you (Settings > Privacy & security > Microphone: let desktop apps use it)", url: "ms-settings:privacy-microphone" });
+    }
+    if recognizer().is_none() {
+        out.push(Need { what: "Speech recognition", fix: "turns your speech into words on this PC (Settings > Time & language > Speech)", url: "ms-settings:speech" });
+    }
+    if claude_path().is_none() {
+        out.push(Need { what: "Claude Code", fix: "does the work; signs in with your Claude account", url: "https://docs.claude.com/en/docs/claude-code/setup" });
+    }
+    if python_path().is_none() {
+        out.push(Need { what: "Python", fix: "Wilco's listening runs on it (python.org, with the \u{201C}py launcher\u{201D})", url: "https://www.python.org/downloads/windows/" });
+    }
+    out
+}
+
+fn welcome() {
+    let needs = missing();
+    let m = load();
+    let any = any_app(&m);
+    let chosen = chosen_apps(&m);
+    let running = TRAY.with(|t| t.borrow().running);
+    if needs.is_empty() && (any || !chosen.is_empty()) {
+        let who = if any { "It may use any app except terminals and password managers".to_string() } else { format!("It may use: {}", chosen.join(", ")) };
+        let text = format!("{who}.\n\nChoose Start listening in Wilco's menu (the tick-w by the clock), then just talk. When you pause, what you said is sent. Say \u{201C}stop\u{201D} at any time. Anything that spends, sends or deletes waits for your yes.{}",
+            if running { "" } else { "\n\nStart listening now?" });
+        let r = message("Wilco is ready", &text, if running { MB_OK } else { MB_YESNO });
+        if r == IDYES && !running {
+            start();
+        }
+        return;
+    }
+    if let Some(n) = needs.first() {
+        let list: Vec<String> = needs.iter().map(|x| format!("\u{2022} {}: {}", x.what, x.fix)).collect();
+        let head = if needs.len() == 1 { "One thing before Wilco can work".to_string() } else { format!("{} things before Wilco can work", needs.len()) };
+        let text = format!("{}\n\nNext: {}. Set it up now? Come back to this from Wilco's menu (Check setup\u{2026}) after each one.", list.join("\n"), n.what);
+        if message(&head, &text, MB_YESNO) == IDYES {
+            open(n.url);
+        }
+        return;
+    }
+    message("Which apps may Wilco use?", "Wilco only touches the apps you choose, under \u{201C}Apps Wilco may use\u{201D} in its menu. Pick one or two to start, for example your web browser.", MB_OK);
+}
+
+// ---------------------------------------------------------------- listening
+
+fn start() {
+    if TRAY.with(|t| t.borrow().running) {
+        return;
+    }
+    let m = load();
+    let any = any_app(&m);
+    let chosen = chosen_apps(&m);
+    if !missing().is_empty() || (!any && chosen.is_empty()) {
+        welcome();
+        return;
+    }
+    let h = home();
+    let id = TRAY.with(|t| t.borrow().overlay_id.clone());
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(helpers().join("talk.ps1"));
+    if !any {
+        cmd.args(&chosen);
+    }
+    // An app started at login has the PATH it had then: Claude Code's folder goes first.
+    if let Some(c) = claude_path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut parts = vec![c];
+        parts.extend(std::env::split_paths(&path));
+        if let Ok(p) = std::env::join_paths(parts) {
+            cmd.env("PATH", p);
+        }
+    }
+    cmd.env("VD_LISTEN", "1").env("VD_LISTEN_NOW", "1").env("VD_HOME", &h).env("VD_ID", &id).env("VD_MODEL", model(&m));
+    let voice = get_str(&m, "voice");
+    if voice == "-" {
+        cmd.env("VD_SPEAK", "0");
+    } else if !voice.is_empty() {
+        cmd.env("VD_VOICE", &voice);
+    }
+    for (key, env, _, opts) in CHOICES {
+        let v = get_str(&m, key);
+        if !v.is_empty() && opts.iter().any(|(o, _)| *o == v) && v != opts[0].0 {
+            cmd.env(env, &v);
+        }
+    }
+    for (key, env) in TYPED {
+        let v = get_str(&m, key);
+        if !v.is_empty() {
+            cmd.env(env, &v);
+        }
+    }
+    for (key, env, _) in FLAGS {
+        if m.get(*key).and_then(|v| v.as_bool()) == Some(false) {
+            cmd.env(env, "0");
+        }
+    }
+    if any {
+        cmd.env("VD_ANY", "1");
+    }
+    cmd.env_remove("CLAUDECODE");
+    let log = h.join("wilco.log");
+    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log) else { return };
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = writeln!(f, "\n--- {when} start: {} ({})", if any { "any app".to_string() } else { chosen.join(", ") }, model(&m));
+    let (Ok(out), Ok(err)) = (f.try_clone(), f.try_clone()) else { return };
+    cmd.stdin(Stdio::piped()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).creation_flags(CREATE_NO_WINDOW);
+    let mut child: Child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            message("Wilco could not start", &e.to_string(), MB_OK | MB_ICONWARNING);
+            return;
+        }
+    };
+    let job = unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok();
+        if let Some(j) = job {
+            let mut lim = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(j, JobObjectExtendedLimitInformation, &lim as *const _ as *const _, std::mem::size_of_val(&lim) as u32);
+            let _ = AssignProcessToJobObject(j, HANDLE(child.as_raw_handle()));
+        }
+        job
+    };
+    let stdin = child.stdin.take();
+    let hwnd = TRAY.with(|t| t.borrow().hwnd);
+    let hw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_ENDED, WPARAM(0), LPARAM(0));
+        }
+    });
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        t.child_stdin = stdin;
+        t.job = job;
+        t.running = true;
+    });
+    set_status("Starting\u{2026}");
+}
+
+/// Enter, as in the terminal: listening on or off, or wake it from sleep.
+fn toggle() {
+    TRAY.with(|t| {
+        if let Some(i) = t.borrow_mut().child_stdin.as_mut() {
+            let _ = i.write_all(b"\n");
+            let _ = i.flush();
+        }
+    });
+}
+
+fn stop() {
+    let hwnd = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        t.child_stdin = None; // hear.py ends cleanly when its input ends
+        t.hwnd
+    });
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_KILL, 3000, None);
+    }
+}
+
+fn kill_job() {
+    TRAY.with(|t| {
+        if let Some(j) = t.borrow_mut().job.take() {
+            unsafe {
+                let _ = TerminateJobObject(j, 1);
+                let _ = CloseHandle(j);
+            }
+        }
+    });
+}
+
+fn restart_if_running() {
+    let running = TRAY.with(|t| t.borrow().running);
+    if running {
+        TRAY.with(|t| t.borrow_mut().restart_when_done = true);
+        stop();
+    }
+}
+
+fn quit() {
+    TRAY.with(|t| t.borrow_mut().child_stdin = None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while TRAY.with(|t| t.borrow().running) && std::time::Instant::now() < deadline {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_ENDED, WM_ENDED, PM_REMOVE).as_bool() {
+                TRAY.with(|t| t.borrow_mut().running = false);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    kill_job();
+    TRAY.with(|t| {
+        let t = t.borrow();
+        let d = tip_data(t.hwnd, t.icon_off, "");
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+        }
+    });
+    std::process::exit(0);
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let created = TRAY.with(|t| t.borrow().taskbar_created);
+    if msg == created && created != 0 {
+        add_icon(); // Explorer restarted
+        return LRESULT(0);
+    }
+    match msg {
+        WM_TRAY => {
+            // NOTIFYICON_VERSION_4: the event is in the low word of lParam (NIN_SELECT + 1 is NIN_KEYSELECT).
+            let ev = (lp.0 & 0xFFFF) as u32;
+            if ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == NIN_SELECT + 1 || ev == WM_LBUTTONUP {
+                show_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            // The pill's news, mirrored here: what state it is in, in words.
+            if let Some(j) = notify::win::received(lp) {
+                if let Ok(Value::Object(d)) = serde_json::from_str::<Value>(&j) {
+                    if let Some(s) = d.get("status").and_then(|v| v.as_str()) {
+                        if !s.is_empty() && !d.contains_key("level") {
+                            set_status(s);
+                        }
+                    }
+                }
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
+        WM_ENDED => {
+            let _ = KillTimer(Some(hwnd), TIMER_KILL);
+            kill_job();
+            let again = TRAY.with(|t| {
+                let mut t = t.borrow_mut();
+                t.running = false;
+                t.child_stdin = None;
+                std::mem::take(&mut t.restart_when_done)
+            });
+            set_status("Off");
+            if again {
+                start();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let _ = KillTimer(Some(hwnd), wp.0);
+            if wp.0 == TIMER_RESTART {
+                restart_if_running();
+            } else if wp.0 == TIMER_KILL {
+                kill_job(); // it did not end by itself in 3 s
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// `Wilco.exe --check`: what is missing, in words, and nothing on screen (for tests and for help by email).
+fn check() -> i32 {
+    unsafe {
+        let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
+    let m = load();
+    let show = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "missing".into());
+    println!("helpers: {}", helpers().display());
+    println!("home: {}", home().display());
+    println!("claude: {}", show(claude_path()));
+    println!("python: {}", show(python_path()));
+    println!("speech to text: {}", recognizer().unwrap_or_else(|| "missing".into()));
+    println!("microphone: {}", match super::mic::check() { Ok(n) => format!("allowed ({n})"), Err(e) => format!("not allowed ({e})") });
+    println!("apps: {}", if any_app(&m) { "any".to_string() } else { chosen_apps(&m).join(", ") });
+    let v: Vec<String> = super::vd_main::voices().into_iter().map(|(n, _)| n).collect();
+    println!("voices: {}", v.join(", "));
+    0
+}
+
+pub fn main() -> i32 {
+    apps::dpi_aware();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    if std::env::args().any(|a| a == "--check") {
+        return check();
+    }
+    let id = format!("wilco{}", std::process::id());
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class = wide("WilcoTray");
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
+        RegisterClassW(&wc);
+        // Titled like the pill's window, so the pill's news reaches it too (never shown).
+        let title = wide(&notify::window_title(&id));
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst.into()), None) else {
+            return 1;
+        };
+        let tc = wide("TaskbarCreated");
+        TRAY.with(|t| {
+            let mut t = t.borrow_mut();
+            t.hwnd = hwnd;
+            t.overlay_id = id;
+            t.status = "Off".into();
+            t.icon_on = mark_icon(true);
+            t.icon_off = mark_icon(false);
+            t.taskbar_created = RegisterWindowMessageW(PCWSTR(tc.as_ptr()));
+        });
+        add_icon();
+        if !missing().is_empty() {
+            welcome();
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    0
+}

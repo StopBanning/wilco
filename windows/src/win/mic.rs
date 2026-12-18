@@ -96,24 +96,22 @@ fn pump(o: &Open, ears: &Arc<Mutex<Ears>>) -> Result<(), String> {
     }
 }
 
-/// `ears --status`: never prompts (Windows has no prompt for desktop apps); says whether the microphone opens.
-pub fn status() -> i32 {
+/// Whether the microphone opens: Ok(its name) or Err(why, in words). Never prompts.
+pub fn check() -> Result<String, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let devices: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-            Ok(d) => d,
-            Err(e) => {
-                println!("denied {}", e.message());
-                return 0;
-            }
-        };
-        match open(&devices) {
-            Ok(o) => {
-                let _ = o.client.Stop();
-                println!("authorized {}", o.name);
-            }
-            Err(e) => println!("denied {e}"),
-        }
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message().to_string())?;
+        let o = open(&devices).map_err(|e| e.to_string())?;
+        let _ = o.client.Stop();
+        Ok(o.name)
+    }
+}
+
+/// `ears --status`: never prompts (Windows has no prompt for desktop apps); says whether the microphone opens.
+pub fn status() -> i32 {
+    match check() {
+        Ok(name) => println!("authorized {name}"),
+        Err(why) => println!("denied {why}"),
     }
     0
 }

@@ -2,7 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 fn main() {
     #[cfg(windows)]
-    std::process::exit(0);
+    std::process::exit(wilco::win::tray::main());
     #[cfg(not(windows))]
     {
         eprintln!("the tray app runs on Windows only");

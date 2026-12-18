@@ -192,7 +192,7 @@ fn show(args: &[String]) -> i32 {
 }
 
 /// The installed voices: (name, token).
-fn voices() -> Vec<(String, ISpObjectToken)> {
+pub fn voices() -> Vec<(String, ISpObjectToken)> {
     let mut out = vec![];
     unsafe {
         let Ok(cat) = CoCreateInstance::<_, ISpObjectTokenCategory>(&SpObjectTokenCategory, None, CLSCTX_ALL) else { return out };
