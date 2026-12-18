@@ -9,6 +9,7 @@
 import AppKit
 import AVFoundation
 import ApplicationServices
+import ScreenCaptureKit
 import ServiceManagement
 import SwiftUI
 
@@ -59,8 +60,67 @@ func pythonReady() -> Bool {
     return p.terminationStatus == 0 && fm.isExecutableFile(atPath: "/usr/bin/python3")
 }
 
-// ---------------------------------------------------------------- settings
+// ---------------------------------------------------------------- permissions
 let defaults = UserDefaults.standard
+func openPrivacyPane(_ pane: String) {
+    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!)
+}
+/// Is macOS showing its own permission box right now ("Wilco would like to…", owned by universalAccessAuthWarn)?
+func macOSAskingNow() -> Bool {
+    let l = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    return l.contains { ($0[kCGWindowOwnerName as String] as? String) == "universalAccessAuthWarn" }
+}
+/// Lets macOS's own box speak first: the list is opened only if no box shows (it was answered before, for example).
+func openPaneUnlessAsking(_ pane: String, done: @escaping () -> Bool) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if !done() && !macOSAskingNow() { openPrivacyPane(pane) } }
+}
+func askAccessibility() {
+    _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+    openPaneUnlessAsking("Privacy_Accessibility") { AXIsProcessTrusted() }
+}
+/// Screen Recording, asked the way that works on macOS 26 and later. CGRequestScreenCaptureAccess alone shows no box and
+/// never puts the app in the list there; a ScreenCaptureKit request makes macOS show its own box, whose "Open System
+/// Settings" lands on the list with Wilco in it (measured 18 Dec 2026, macOS 27.2.1, with two test apps).
+func askScreenRecording() {
+    _ = CGRequestScreenCaptureAccess()
+    SCShareableContent.getWithCompletionHandler { _, _ in }
+    openPaneUnlessAsking("Privacy_ScreenCapture") { CGPreflightScreenCaptureAccess() }
+}
+/// macOS ties a permission to how the app is signed. A build signed differently from the last (every unsigned build,
+/// or the move to Wilco's own key) leaves entries that look switched on in System Settings but no longer count, and
+/// they can't be turned on for the new build. So once per new build, before anything asks, Wilco clears its own
+/// entries that don't count (tccutil reset, for Wilco only). Permissions that work are left alone, and it never runs
+/// again for the same build, so a switch the person just turned on is never undone.
+func clearStalePermissions() {
+    guard let bid = Bundle.main.bundleIdentifier, let exe = Bundle.main.executablePath,
+          let a = try? fm.attributesOfItem(atPath: exe) else { return }
+    let stamp = "\(Int((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))-\(a[.size] ?? 0)"
+    guard defaults.string(forKey: "permStamp") != stamp else { return }
+    defaults.set(stamp, forKey: "permStamp")
+    var services: [String] = []
+    if !AXIsProcessTrusted() { services.append("Accessibility") }
+    if !CGPreflightScreenCaptureAccess() { services.append("ScreenCapture") }
+    for svc in services {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil"); p.arguments = ["reset", svc, bid]
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        try? p.run(); p.waitUntilExit()
+    }
+}
+/// Setup reads each step aloud as it comes up, in Wilco's voice, unless turned off.
+var speakSetup: Bool {
+    get { defaults.object(forKey: "speakSetup") as? Bool ?? true }
+    set { defaults.set(newValue, forKey: "speakSetup") }
+}
+var setupSpeech: Process?
+func speakAloud(_ text: String) {
+    guard speakSetup else { return }
+    setupSpeech?.terminate()
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+    p.arguments = (defaults.string(forKey: "voice").flatMap { $0.isEmpty ? nil : ["-v", $0] } ?? []) + [text]
+    try? p.run(); setupSpeech = p
+}
+
+// ---------------------------------------------------------------- settings
 var chosenApps: [String] {
     get { defaults.stringArray(forKey: "apps") ?? [] }
     set { defaults.set(newValue, forKey: "apps") }
@@ -96,6 +156,15 @@ final class Setup: ObservableObject {
     var signedIn = false, lastSignInCheck = Date.distantPast
     var installing = false
     var allDone: Bool { steps.allSatisfy(\.done) }
+    /// What setup says aloud as each step comes up: what to press, in the words on the screen.
+    static let spoken: [String: String] = [
+        "move": "First, Wilco needs to be in your Applications folder. Choose Move it.",
+        "mic": "Wilco needs your microphone. In the box that appears, choose Allow.",
+        "ax": "Next, Accessibility. In the box that appears, choose Open System Settings. Then turn on the switch next to Wilco.",
+        "screen": "Last one: Screen Recording. In the box that appears, choose Open System Settings, and turn on the switch next to Wilco. Then choose Quit and Reopen. Setup carries on by itself.",
+        "signin": "Now sign in to Claude. Your browser opens. Sign in there, then come back.",
+        "larynx": "Wilco needs Larynx to hear you on this Mac. Its download page is opening.",
+    ]
     /// "Set up everything": macOS asks for each permission on its own, so the walk opens the next one by itself as soon
     /// as the one before turns green. It survives Screen Recording's "Quit & Reopen" (kept in the settings).
     @Published var walking = defaults.bool(forKey: "setupWalking")
@@ -112,6 +181,7 @@ final class Setup: ObservableObject {
         guard walking else { return }
         if allDone {
             walking = false; defaults.set(false, forKey: "setupWalking"); waitingOn = nil
+            speakAloud("All set. Wilco is listening now. Just talk, then pause.")
             onAllDone?(); return
         }
         if let w = waitingOn, steps.first(where: { $0.id == w })?.done == false { return }   // still on this one
@@ -122,6 +192,7 @@ final class Setup: ObservableObject {
             return id != "signin" || claudePath() != nil
         }) else { waitingOn = nil; return }
         waitingOn = next
+        if let line = Setup.spoken[next] { speakAloud(line) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.walking, self.waitingOn == next else { return }
             NSApp.activate(ignoringOtherApps: true)
@@ -141,8 +212,8 @@ final class Setup: ObservableObject {
             s.append(Step(id: "larynx", title: "Larynx", why: "Free; turns your speech into words on this Mac (macOS 26 has this built in).", button: "Get Larynx", done: larynxPath() != nil))
         }
         s.append(Step(id: "mic", title: "Microphone", why: "So Wilco can hear you. What you say is turned into words on this Mac.", button: "Allow", done: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized))
-        s.append(Step(id: "ax", title: "Accessibility", why: "So Wilco can press buttons and type for you. Turn Wilco on in the list that opens.", button: "Allow", done: AXIsProcessTrusted()))
-        s.append(Step(id: "screen", title: "Screen Recording", why: "So Wilco can see the window it is working in, and nothing else. Turn Wilco on in the list that opens; if macOS offers Quit & Reopen, choose it and setup carries on.", button: "Allow", done: CGPreflightScreenCaptureAccess()))
+        s.append(Step(id: "ax", title: "Accessibility", why: "So Wilco can press buttons and type for you. In the box that appears, choose Open System Settings, then turn on the switch next to Wilco.", button: "Allow", done: AXIsProcessTrusted()))
+        s.append(Step(id: "screen", title: "Screen Recording", why: "So Wilco can see the window it is working in, and nothing else. In the box that appears, choose Open System Settings and turn on the switch next to Wilco. Then choose Quit & Reopen: setup carries on by itself.", button: "Allow", done: CGPreflightScreenCaptureAccess()))
         steps = s
         advance()
     }
@@ -177,15 +248,12 @@ final class Setup: ObservableObject {
         case "mic":
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
             else { openPane("Privacy_Microphone") }
-        case "ax":
-            _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-            openPane("Privacy_Accessibility")
-        case "screen":
-            _ = CGRequestScreenCaptureAccess(); openPane("Privacy_ScreenCapture")
+        case "ax": askAccessibility()
+        case "screen": askScreenRecording()
         default: break
         }
     }
-    func openPane(_ pane: String) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!) }
+    func openPane(_ pane: String) { openPrivacyPane(pane) }
     func moveToApplications() {
         let dest = "/Applications/Wilco.app"
         do {
@@ -212,7 +280,21 @@ struct SetupView: View {
                     Text("Set up Wilco").font(.title2.bold())
                     Text("A few minutes, once. Each step turns green by itself.").foregroundStyle(.secondary)
                 }
+                Spacer()
+                Toggle("Read steps aloud", isOn: Binding(get: { speakSetup }, set: { speakSetup = $0; if !$0 { setupSpeech?.terminate() } }))
+                    .toggleStyle(.switch).controlSize(.small).font(.callout)
             }
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "hand.raised").foregroundStyle(.secondary).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Can't use a mouse or trackpad yet? macOS asks for a few clicks here, before Wilco can help. Someone can click them for you, or Apple's Voice Control can: say \"Click\" and the button's name.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Button("Open Voice Control") {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?VoiceControl")!)
+                    }.buttonStyle(.link).font(.callout)
+                }
+            }
+            .padding(10).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             ForEach(Array(setup.steps.enumerated()), id: \.element.id) { i, st in
                 HStack(alignment: .top, spacing: 12) {
                     ZStack {
@@ -386,6 +468,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let overlayId = "wilco\(getpid())"
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        clearStalePermissions()
         item.button?.image = markIcon(filled: false)
         item.button?.toolTip = "Wilco"
         let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
@@ -505,16 +588,10 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             })
         }
         if !AXIsProcessTrusted() {
-            out.append(Need(what: "Accessibility", fix: "so Wilco can press buttons and type in the apps you choose") {
-                _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-                self.openSettings("Privacy_Accessibility")
-            })
+            out.append(Need(what: "Accessibility", fix: "so Wilco can press buttons and type in the apps you choose") { askAccessibility() })
         }
         if !CGPreflightScreenCaptureAccess() {
-            out.append(Need(what: "Screen Recording", fix: "so Wilco can see the windows of the apps you choose (and nothing else)") {
-                _ = CGRequestScreenCaptureAccess()
-                self.openSettings("Privacy_ScreenCapture")
-            })
+            out.append(Need(what: "Screen Recording", fix: "so Wilco can see the windows of the apps you choose (and nothing else)") { askScreenRecording() })
         }
         if !builtInSpeech && larynxPath() == nil {
             out.append(Need(what: "Larynx", fix: "free, turns your speech into words on this Mac") {
