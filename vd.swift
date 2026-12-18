@@ -80,16 +80,27 @@ func readItem(_ el: AXUIElement, n: Int, win: CGRect, scale: CGFloat) -> Item? {
 }
 
 let walkLimit = 400
+/// The window's elements, in reading order: first the window's own controls (a browser's toolbar and tab strip),
+/// then the page. A long web page used to use up the budget before the tab strip was reached (18 Dec: on Wikipedia
+/// the browser's tabs were missing, so "go to the Demo Shop tab" failed after 28 s). Containers wholly outside the
+/// window are skipped: what they hold cannot be seen or pressed.
+var lastWalkCut = false
 func walk(_ root: AXUIElement, win: CGRect, scale: CGFloat) -> [Item] {
     var out: [Item] = []
     var seen = 0
-    func go(_ el: AXUIElement, _ depth: Int) {
-        if depth > 40 || seen > 6000 || out.count >= walkLimit { return }
+    var pages: [(AXUIElement, Int)] = []
+    lastWalkCut = false
+    func go(_ el: AXUIElement, _ depth: Int, page: Bool) {
+        if depth > 40 || seen > 6000 || out.count >= walkLimit { lastWalkCut = lastWalkCut || depth <= 40; return }
+        let role = str(el, kAXRoleAttribute) ?? ""
+        if !page && role == "AXWebArea" { pages.append((el, depth)); return }
         seen += 1
         if let it = readItem(el, n: out.count + 1, win: win, scale: scale) { out.append(it) }
-        if let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids { go(k, depth + 1) } }
+        if depth > 1, roleMap[role] == nil, let fr = axFrame(el), fr.width > 1, fr.height > 1, !win.intersects(fr) { return }
+        if let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids { go(k, depth + 1, page: page) } }
     }
-    go(root, 0)
+    go(root, 0, page: false)
+    for (el, depth) in pages { go(el, depth, page: true) }
     return out
 }
 
@@ -163,16 +174,21 @@ func capture(windowID: CGWindowID, size: CGSize) -> Data? {
 let askFirst = try! NSRegularExpression(
     pattern: "\\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|checkout|subscribe|unsubscribe|send|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
     options: [.caseInsensitive])
+let composeWords = try! NSRegularExpression(pattern: "\\b(message|reply|comment|compose|chat|write|post|tweet|email|mail|say something|send)\\b", options: [.caseInsensitive])
 func needsPerson(_ label: String) -> Bool { askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil }
 
 let keyCodes: [String: CGKeyCode] = [
     "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
     "left": 123, "right": 124, "down": 125, "up": 126, "pageup": 116, "pagedown": 121, "home": 115, "end": 119,
 ]
-// The only shortcuts offered: address bar, new tab, find, select all, reload. Nothing that closes, quits or sends.
-let comboCodes: [String: CGKeyCode] = ["cmd+l": 37, "cmd+t": 17, "cmd+f": 3, "cmd+a": 0, "cmd+r": 15, "cmd+[": 33, "cmd+]": 30]
+// The only shortcuts offered: address bar, new tab, find, select all, reload, back and forward, and switching tabs.
+// Nothing that closes, quits or sends.
+let comboCodes: [String: CGKeyCode] = ["cmd+l": 37, "cmd+t": 17, "cmd+f": 3, "cmd+a": 0, "cmd+r": 15, "cmd+[": 33, "cmd+]": 30,
+                                       "cmd+1": 18, "cmd+2": 19, "cmd+3": 20, "cmd+4": 21, "cmd+5": 23, "cmd+6": 22,
+                                       "cmd+7": 26, "cmd+8": 28, "cmd+9": 25]
+let ctrlCodes: [String: (CGKeyCode, CGEventFlags)] = ["ctrl+tab": (48, .maskControl), "ctrl+shift+tab": (48, [.maskControl, .maskShift])]
 
-struct Shared { var name: String; var pid: pid_t? }
+struct Shared { var name: String; var pid: pid_t?; var byPid = false }   // byPid: that one process, never another of the same name
 // Pauses, in microseconds. VD_STEP_MS and VD_SETTLE_MS are for measuring; VD_SETTLE_MS=0 means "watch the window".
 let stepPause = UInt32(ProcessInfo.processInfo.environment["VD_STEP_MS"].flatMap { Double($0) } ?? 12) * 1000
 let fixedSettle = UInt32(ProcessInfo.processInfo.environment["VD_SETTLE_MS"].flatMap { Double($0) } ?? 0) * 1000
@@ -195,6 +211,7 @@ final class Session {
         var d = detail
         d["tool"] = tool
         d["app"] = appName
+        d["pid"] = Int(pid)
         d["ms"] = Int(Date().timeIntervalSince1970 * 1000)
         if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
         guard let line = try? JSONSerialization.data(withJSONObject: d), let fh = FileHandle(forWritingAtPath: path) else { return }
@@ -202,7 +219,11 @@ final class Session {
     }
     static func running(_ name: String) -> NSRunningApplication? {
         let n = name.lowercased()
-        return NSWorkspace.shared.runningApplications.first { $0.localizedName?.lowercased() == n || $0.bundleIdentifier?.lowercased() == n }
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        if let exact = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName?.lowercased() == n || $0.bundleIdentifier?.lowercased() == n }) { return exact }
+        // "Chrome" for "Google Chrome": only when exactly one app's name holds it as a whole word
+        let hits = apps.filter { ($0.localizedName ?? "").lowercased().split(separator: " ").map(String.init).contains(n) }
+        return hits.count == 1 ? hits[0] : nil
     }
     /// Chrome and Electron apps only describe their pages once an assistive client has asked, and they need a
     /// moment to build the description. First contact with such an app: ask, read once, wait, then carry on.
@@ -238,6 +259,10 @@ final class Session {
         guard let i = shared.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) else {
             log("use_app", ["asked": name, "refused": "not shared"])
             return "Refused: the person has not shared \"\(name)\" with you. Shared apps: \(shared.map(\.name).joined(separator: ", ")). Tell the person; only they can share another app."
+        }
+        if shared[i].byPid, shared[i].pid.map({ NSRunningApplication(processIdentifier: $0) == nil }) ?? true {
+            log("use_app", ["asked": name, "refused": "shared window closed"])
+            return "The \(shared[i].name) window the person shared has closed. Tell the person; only they can share it again."
         }
         if shared[i].pid == nil || NSRunningApplication(processIdentifier: shared[i].pid!) == nil {
             shared[i].pid = Session.running(shared[i].name)?.processIdentifier
@@ -289,7 +314,7 @@ final class Session {
             return !controls.contains { $0.rect.insetBy(dx: -2, dy: -2).contains(c) && $0.label.lowercased().contains(words) }
         }
         text += shown.map { $0.line(showId: $0.role != "text" && ($0.label.isEmpty || count[$0.label.lowercased(), default: 0] > 1)) }.joined(separator: "\n")
-        if items.count >= walkLimit { text += "\n(The list stops here at \(walkLimit) elements; scroll to see more of the page.)" }
+        if items.count >= walkLimit || lastWalkCut { text += "\n(The list stops here; scroll to see more of the page.)" }
         log("look", ["elements": items.count, "picture_bytes": jpeg?.count ?? 0, "window": t.title,
                      "walk_ms": Int(t1.timeIntervalSince(t0) * 1000), "capture_ms": Int(t2.timeIntervalSince(t1) * 1000)])
         return (text, jpeg)
@@ -402,7 +427,14 @@ final class Session {
             landed = (attr(item.el, kAXValueAttribute) as? String) == text
         }
         if !ok || !landed {  // the field did not take it: select what is there and type it key by key
-            _ = key("cmd+a"); usleep(60_000); typeKeys(text); ok = true; how = "keys"
+            _ = key("cmd+a"); usleep(60_000); typeKeys(text); how = "keys"
+            var now = ""
+            for _ in 0..<8 { usleep(60_000); now = (attr(item.el, kAXValueAttribute) as? String) ?? ""; if now == text { break } }
+            ok = now == text || now.hasSuffix(text) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
+            if !ok {
+                log("type", ["element": n, "label": item.label, "chars": text.count, "ok": false, "how": how])
+                return ("typed \(text.count) characters into \"\(item.label)\", but the field now shows \"\(clip(now, 60))\": check it", false)
+            }
         }
         log("type", ["element": n, "label": item.label, "chars": text.count, "ok": ok, "how": how])
         return ("typed \(text.count) characters into \"\(item.label)\"", ok)
@@ -411,14 +443,27 @@ final class Session {
         let k = name.lowercased().replacingOccurrences(of: " ", with: "")
         var flags: CGEventFlags = []
         let code: CGKeyCode
-        if let c = keyCodes[k] { code = c } else if let c = comboCodes[k] { code = c; flags = .maskCommand } else {
+        if let c = keyCodes[k] { code = c } else if let c = comboCodes[k] { code = c; flags = .maskCommand }
+        else if let c = ctrlCodes[k] { code = c.0; flags = c.1 } else {
             log("key", ["key": name, "refused": "not offered"])
-            return ("Refused: the key \"\(name)\" is not offered. Offered: \((Array(keyCodes.keys) + Array(comboCodes.keys)).sorted().joined(separator: ", ")).", false)
+            return ("Refused: the key \"\(name)\" is not offered. Offered: \((Array(keyCodes.keys) + Array(comboCodes.keys) + Array(ctrlCodes.keys)).sorted().joined(separator: ", ")).", false)
         }
         if ["return", "enter", "space"].contains(k), let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
             let el = f as! AXUIElement
-            let label = str(el, kAXTitleAttribute) ?? str(el, kAXDescriptionAttribute) ?? ""
-            if needsPerson(label), let why = askOrRefuse("Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}", at: screenCenter(el), label: label) {
+            // The name the list would give it: an empty title falls through to the description (Chrome names
+            // aria-label buttons there), so a focused "Place order" button can't be pressed with Return unasked.
+            var label = ""
+            for a in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute] where label.isEmpty {
+                label = str(el, a) ?? ""
+            }
+            let role = str(el, kAXRoleAttribute) ?? ""
+            let isField = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role)
+            // Return in a message or comment box sends it. Search and address fields are fine.
+            let sends = k != "space" && isField && !label.lowercased().contains("search") && !label.lowercased().contains("address")
+                && (role == "AXTextArea" || composeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil)
+            if needsPerson(label) || sends,
+               let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it" : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
+                                     at: screenCenter(el), label: label) {
                 log("key", ["key": name, "refused": label])
                 return (why, false)
             }
@@ -433,6 +478,7 @@ final class Session {
     }
     /// Scrolls the biggest scrolling area of the window by its own scroll bar; a page without one gets Page Down/Up.
     func scroll(_ dir: String) -> (String, Bool) {
+        if frame.width <= 0 { reread() }
         guard frame.width > 0, let t = targetWindow(pid: pid) else { return ("look first", false) }
         let up = dir.lowercased() == "up"
         var best: (AXUIElement, CGFloat)?
@@ -551,7 +597,7 @@ let stepSchema: [String: Any] = [
                   "description": "The usual way to use a button, link, checkbox, tab or menu item: its exact label (\"Save\", \"7\", \"Go to page two\"), or its id (\"e14\") where a label repeats. A list presses several in order: [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]"],
         "type": ["type": "string", "description": "The field to put text in, by label or id (give text too)"],
         "text": ["type": "string"],
-        "key": ["type": "string", "description": "return, tab, escape, space, delete, up, down, left, right, pageup, pagedown, cmd+l, cmd+t, cmd+f, cmd+a, cmd+r, cmd+[ (back), cmd+] (forward)"],
+        "key": ["type": "string", "description": "return, tab, escape, space, delete, up, down, left, right, pageup, pagedown, cmd+l, cmd+t, cmd+f, cmd+a, cmd+r, cmd+[ (back), cmd+] (forward), ctrl+tab (next tab), ctrl+shift+tab (previous tab), cmd+1 to cmd+9 (that tab)"],
         "click": ["type": "array", "items": ["type": "number"], "description": "[x, y] in picture pixels. Last resort, only for something you can see in the picture that has no line in the element list. Never click a thing that has a label: press it"],
         "scroll": ["type": "string", "enum": ["down", "up"]],
         "wait": ["type": "integer", "description": "milliseconds"],
@@ -560,7 +606,7 @@ let stepSchema: [String: Any] = [
 let toolList: [[String: Any]] = [
     ["name": "look",
      "description": "See the app the person shared: a picture of its window plus a list of its buttons, fields and text, each with an id. Use it when you have not seen this app yet, or when what you will press depends on what is on screen now.",
-     "inputSchema": ["type": "object", "properties": [String: Any]()]],
+     "inputSchema": ["type": "object", "properties": ["app": ["type": "string", "description": "Optional: which shared app to look at (it is switched to first). Without it, the app last used."]]]],
     ["name": "do",
      "description": "Do one or more steps in the app, strictly in the order you list them, in ONE call. Put the whole sequence here instead of making several calls. Steps: {\"press\": \"Save\"}, or a list to press several in a row {\"press\": [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]}; {\"type\": \"Search\", \"text\": \"...\"} (no click needed first); {\"key\": \"return\"}; {\"scroll\": \"down\"}; {\"wait\": 300}; and, only for something that has no line in the list, {\"click\": [x, y]}. Name things by their exact label; it is looked up on the window as it is right now, so once you know an app's labels you can call do without looking first. Use an id (\"e14\") only where a label repeats. It stops at the first step that fails. The result shows the window as it is afterwards, so you rarely need to look again. \(confirmOn ? "Things that spend, send or delete wait for the person to say yes out loud; if they do not, the step is refused." : "Things that spend, send or delete are refused and need the person.")",
      "inputSchema": ["type": "object", "properties": [
@@ -608,7 +654,11 @@ func runMCP(_ s: Session) {
             tellOverlay(note)
             defer { if tool != "look" { tellOverlay(isError ? ["stepfail": true] : ["stepdone": true]) } }
             switch tool {
-            case "look": addLook("")
+            case "look":
+                if let app = a["app"] as? String, !app.isEmpty, app.lowercased() != s.appName.lowercased() {
+                    if let why = s.useApp(app) { content.append(["type": "text", "text": why]); isError = true; break }
+                }
+                addLook("")
             case "do":
                 var steps = a["steps"] as? [[String: Any]] ?? []
                 if steps.isEmpty, let str = a["steps"] as? String, let d = str.data(using: .utf8) { steps = (try? JSONSerialization.jsonObject(with: d) as? [[String: Any]]) ?? [] }
@@ -1466,7 +1516,7 @@ func sharedArgs() -> [Shared] {
         if args[i] == "--app" { out.append(Shared(name: Session.running(args[i + 1])?.localizedName ?? args[i + 1], pid: Session.running(args[i + 1])?.processIdentifier)) }
         if args[i] == "--pid" {
             let parts = args[i + 1].split(separator: "=", maxSplits: 1).map(String.init)
-            if let p = pid_t(parts[0]) { out.append(Shared(name: parts.count > 1 ? parts[1] : (NSRunningApplication(processIdentifier: p)?.localizedName ?? "pid \(p)"), pid: p)) }
+            if let p = pid_t(parts[0]) { out.append(Shared(name: parts.count > 1 ? parts[1] : (NSRunningApplication(processIdentifier: p)?.localizedName ?? "pid \(p)"), pid: p, byPid: true)) }
         }
         i += 1
     }
