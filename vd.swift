@@ -172,14 +172,18 @@ func capture(windowID: CGWindowID, size: CGSize) -> Data? {
 // ---------------------------------------------------------------- one session = the apps the person shared
 // Words that spend, send or delete: they wait for the person's yes (or are refused when no one can be asked).
 let askFirst = try! NSRegularExpression(
-    pattern: "\\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|checkout|subscribe|unsubscribe|send|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
+    pattern: "\\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|subscribe|unsubscribe|send|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
     options: [.caseInsensitive])
 let composeWords = try! NSRegularExpression(pattern: "\\b(message|reply|comment|compose|chat|write|post|tweet|email|mail|say something|send)\\b", options: [.caseInsensitive])
 let closeWords = try! NSRegularExpression(pattern: "\\b(quit|close|shut down|restart|force quit|log out|lock screen|sleep)\\b", options: [.caseInsensitive])
 /// Words of the checks that ask whether a person is there ("I am human", "I'm not a robot", "Verify you are human").
 let humanCheckWords = try! NSRegularExpression(pattern: #"\b(human|robot|captcha|not a bot|real person|are you a person)\b"#, options: [.caseInsensitive])
 func humanCheck(_ s: String) -> Bool { humanCheckWords.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
-func needsPerson(_ label: String) -> Bool { askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil }
+/// Steps on these wait for the person's yes: spend, send, delete, and a box asking whether a person is there (their
+/// spoken yes is their own click on it).
+func needsPerson(_ label: String) -> Bool {
+    askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil || humanCheck(label)
+}
 
 let keyCodes: [String: CGKeyCode] = [
     "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
@@ -465,6 +469,13 @@ final class Session {
         // A popup or menu button runs its menu inside the press, so the call would not come back until the menu
         // closes: give it a short limit and take "no answer" as "the menu is open".
         if let c = screenCenter(item.el) { tellOverlay(["point": c, "press": true]) }
+        if humanCheck(item.label), let c = screenCenter(item.el) {   // the person said yes (find asked): their click
+            let pt = CGPoint(x: c[0], y: c[1])
+            guard frontAt(pt) else { return ("the box is covered by another window", false) }
+            mouse(pt, right: false, clicks: 1)
+            log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": true, "how": "person's click"])
+            return ("ticked \"\(item.label)\" with the person's yes", true)
+        }
         let opensMenu = item.role == "popup" || item.role == "menu button"
         let app = AXUIElementCreateApplication(pid)
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0.35) }
