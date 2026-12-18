@@ -27,6 +27,7 @@ let pauseMs = Int(opt("--pause") ?? "800") ?? 800        // this much quiet ends
 // and keep listening. The listener sends it if it reads as a finished sentence; if it was sent, the final piece
 // carries only what came after it ("rest"). 0 = off.
 let earlyMs = Int(opt("--early") ?? "0") ?? 0
+let minLevel = Float(ProcessInfo.processInfo.environment["VD_MIN_LEVEL"] ?? "") ?? 0.004   // the quietest sound that can be speech
 let startMs = 80                                         // this much sound, within startWindowMs, starts one
 let startWindowMs = 120                                  // (18 Dec: was 120 ms with no dip allowed; a soft "Yes." was never heard)
 let preRollMs = 250                                      // kept from just before the sound started
@@ -71,7 +72,9 @@ final class Cutter {
         // Speech is well above the floor and above an absolute minimum; the floor follows quiet stretches only.
         // 18 Dec: 2.8x and 0.004 (were 3.2x and 0.006). Measured on recorded short answers made 26 dB quieter over
         // light room noise: a soft "Yes." peaked at 0.0069 and "Stop." at 0.0056, so the old minimum missed them.
-        let loud = rms > max(floor * 2.8, 0.004)
+        // VD_MIN_LEVEL raises the minimum again (0.006 was the old one) in a room with a TV or radio on: the lower
+        // minimum also hears a voice in the background about 30 dB down (measured 18 Dec).
+        let loud = rms > max(floor * 2.8, minLevel)
         if !loud { floor = floor * 0.995 + rms * 0.005; floor = max(0.0008, min(floor, 0.05)) }
         if !inSpeech {
             ring.append(contentsOf: f)

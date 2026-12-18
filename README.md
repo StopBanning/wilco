@@ -99,6 +99,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_CLOSE_MIN` | Minutes asleep before the microphone closes (default 20). |
 | `VD_WAKE` | Your own wake phrase, as a regular expression. |
 | `VD_PAUSE` | Milliseconds of quiet that end what you said (default 800). |
+| `VD_MIN_LEVEL` | How loud a sound must be to count as speech (default 0.004). Raise it to 0.006 if a TV or radio in the room gets picked up; lower it if a soft voice is missed. |
 | `VD_PATIENCE` | Seconds it waits for the rest when what you said sounds unfinished ("search for..."), default 2. Raise it if you need longer pauses to find words. |
 | `VD_LARYNX` | Where Larynx's `larynx` program is, if it isn't in Applications. |
 
