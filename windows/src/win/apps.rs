@@ -1,0 +1,387 @@
+//! Apps and their windows on Windows: which app owns which window (a Store app's window belongs to
+//! ApplicationFrameHost, its content to the app's own process), app names, opening an app by name, bringing a window
+//! to the front, and keys and clicks with SendInput.
+
+use crate::gates::Key;
+use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// One app window, as a person sees it.
+#[derive(Clone, Debug)]
+pub struct AppWin {
+    /// The top-level window (for a Store app, the frame).
+    pub hwnd: HWND,
+    /// The process that draws the content (for a Store app, the app itself, not ApplicationFrameHost).
+    pub pid: u32,
+    pub title: String,
+    pub class: String,
+    pub exe: String,
+    /// What a person calls it: the program's description ("Google Chrome"), a Store app's title ("Calculator"),
+    /// or the program's file name.
+    pub name: String,
+}
+
+pub fn class_of(h: HWND) -> String {
+    let mut b = [0u16; 256];
+    let n = unsafe { GetClassNameW(h, &mut b) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+pub fn title_of(h: HWND) -> String {
+    let mut b = [0u16; 512];
+    let n = unsafe { GetWindowTextW(h, &mut b) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+pub fn pid_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// The process that owns what is drawn in this top-level window: a Store app's CoreWindow child, else the window's own.
+pub fn content_pid(h: HWND) -> u32 {
+    if class_of(h) == "ApplicationFrameWindow" {
+        let core = wide("Windows.UI.Core.CoreWindow");
+        if let Ok(c) = unsafe { FindWindowExW(Some(h), None, PCWSTR(core.as_ptr()), PCWSTR::null()) } {
+            if !c.is_invalid() {
+                return pid_of(c);
+            }
+        }
+    }
+    pid_of(h)
+}
+
+pub fn exe_of(pid: u32) -> String {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(p);
+        if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() }
+    }
+}
+
+pub fn alive(pid: u32) -> bool {
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(p) => {
+                let mut code = 0u32;
+                let r = windows::Win32::System::Threading::GetExitCodeProcess(p, &mut code).is_ok() && code == 259; // STILL_ACTIVE
+                let _ = CloseHandle(p);
+                r
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// The program's FileDescription ("Google Chrome"), or None.
+pub fn description(exe: &str) -> Option<String> {
+    unsafe {
+        let w = wide(exe);
+        let size = GetFileVersionInfoSizeW(PCWSTR(w.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(PCWSTR(w.as_ptr()), None, size, data.as_mut_ptr() as *mut _).ok()?;
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let tr = wide("\\VarFileInfo\\Translation");
+        if !VerQueryValueW(data.as_ptr() as *const _, PCWSTR(tr.as_ptr()), &mut p, &mut len).as_bool() || len < 4 {
+            return None;
+        }
+        let lang = *(p as *const u16);
+        let cp = *(p as *const u16).add(1);
+        let key = wide(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"));
+        if !VerQueryValueW(data.as_ptr() as *const _, PCWSTR(key.as_ptr()), &mut p, &mut len).as_bool() || len == 0 {
+            return None;
+        }
+        let s = std::slice::from_raw_parts(p as *const u16, len as usize);
+        let s = String::from_utf16_lossy(s).trim_end_matches('\0').trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+fn cloaked(h: HWND) -> bool {
+    let mut c = 0u32;
+    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut _ as *mut _, 4).is_ok() && c != 0 }
+}
+
+fn stem(exe: &str) -> String {
+    let base = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    base.strip_suffix(".exe").or(base.strip_suffix(".EXE")).unwrap_or(base).to_string()
+}
+
+/// Every app window a person could pick, front-most first (EnumWindows goes in z-order).
+pub fn app_windows() -> Vec<AppWin> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let v = &mut *(l.0 as *mut Vec<HWND>);
+        v.push(h);
+        BOOL(1)
+    }
+    let mut all: Vec<HWND> = vec![];
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
+    }
+    let mut out = vec![];
+    let mut names: std::collections::HashMap<String, String> = Default::default();
+    for h in all {
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || cloaked(h) {
+                continue;
+            }
+            if GetWindow(h, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false) {
+                continue;
+            }
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 != 0 {
+                continue;
+            }
+        }
+        let title = title_of(h);
+        if title.is_empty() {
+            continue;
+        }
+        let class = class_of(h);
+        if class == "Progman" || class == "Shell_TrayWnd" || class == "WorkerW" {
+            continue;
+        }
+        let pid = content_pid(h);
+        let exe = exe_of(pid);
+        let name = if class == "ApplicationFrameWindow" {
+            title.clone()
+        } else {
+            names.entry(exe.clone()).or_insert_with(|| description(&exe).unwrap_or_else(|| stem(&exe))).clone()
+        };
+        out.push(AppWin { hwnd: h, pid, title, class, exe, name });
+    }
+    out
+}
+
+/// A running app by name: exact name or program file first, else the only app whose name holds the word.
+pub fn running(name: &str) -> Option<AppWin> {
+    let n = name.trim().to_lowercase();
+    let wins = app_windows();
+    if let Some(w) = wins.iter().find(|w| w.name.to_lowercase() == n || stem(&w.exe).to_lowercase() == n.trim_end_matches(".exe")) {
+        return Some(w.clone());
+    }
+    let mut pids: Vec<&AppWin> = wins.iter().filter(|w| w.name.to_lowercase().split_whitespace().any(|x| x == n)).collect();
+    pids.dedup_by_key(|w| w.pid);
+    let distinct: std::collections::HashSet<u32> = pids.iter().map(|w| w.pid).collect();
+    if distinct.len() == 1 {
+        return Some(pids[0].clone());
+    }
+    None
+}
+
+/// The front-most window of that process.
+pub fn main_window(pid: u32) -> Option<AppWin> {
+    app_windows().into_iter().find(|w| w.pid == pid)
+}
+
+/// The window's visible frame in screen pixels (without the invisible resize border).
+pub fn frame(h: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_ok() {
+            return Some(r);
+        }
+        GetWindowRect(h, &mut r).ok()?;
+    }
+    Some(r)
+}
+
+/// Names Windows opens by a different name.
+const ALIASES: &[(&str, &str)] = &[
+    ("calculator", "calc.exe"), ("notepad", "notepad.exe"), ("paint", "mspaint.exe"), ("wordpad", "write.exe"),
+    ("file explorer", "explorer.exe"), ("explorer", "explorer.exe"), ("settings", "ms-settings:"),
+    ("microsoft edge", "msedge.exe"), ("edge", "msedge.exe"), ("google chrome", "chrome.exe"), ("chrome", "chrome.exe"),
+    ("firefox", "firefox.exe"), ("mozilla firefox", "firefox.exe"), ("word", "winword.exe"), ("microsoft word", "winword.exe"),
+    ("excel", "excel.exe"), ("microsoft excel", "excel.exe"), ("outlook", "outlook.exe"), ("powerpoint", "powerpnt.exe"),
+    ("mail", "outlookmail:"), ("calendar", "outlookcal:"), ("photos", "ms-photos:"), ("clock", "ms-clock:"),
+    ("snipping tool", "ms-screenclip:"), ("microsoft store", "ms-windows-store:"),
+];
+
+fn app_path_exists(exe: &str) -> bool {
+    use windows::Win32::System::Registry::*;
+    let key = wide(&format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe}"));
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].iter().any(|root| unsafe {
+        RegGetValueW(*root, PCWSTR(key.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ, None, None, None).is_ok()
+    })
+}
+
+fn find_shortcut(dir: &std::path::Path, name: &str, depth: usize) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = vec![];
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            subdirs.push(p);
+        } else if p.extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false)
+            && p.file_stem().map(|s| s.to_string_lossy().eq_ignore_ascii_case(name)).unwrap_or(false)
+        {
+            return Some(p);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    subdirs.iter().find_map(|d| find_shortcut(d, name, depth - 1))
+}
+
+/// What to open for a name: a known alias, a registered program ("chrome.exe"), or a Start-menu shortcut.
+pub fn resolve(name: &str) -> Option<String> {
+    let n = name.trim().to_lowercase();
+    if let Some((_, t)) = ALIASES.iter().find(|(a, _)| *a == n) {
+        if !t.ends_with(".exe") || app_path_exists(t) || system_exe(t) {
+            return Some(t.to_string());
+        }
+    }
+    let exe = if n.ends_with(".exe") { n.clone() } else { format!("{n}.exe") };
+    if app_path_exists(&exe) || system_exe(&exe) {
+        return Some(exe);
+    }
+    let mut roots = vec![];
+    if let Ok(p) = std::env::var("APPDATA") {
+        roots.push(std::path::PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(p) = std::env::var("ProgramData") {
+        roots.push(std::path::PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    roots.iter().find_map(|r| find_shortcut(r, name.trim(), 3)).map(|p| p.to_string_lossy().to_string())
+}
+
+fn system_exe(exe: &str) -> bool {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    [format!("{root}\\System32\\{exe}"), format!("{root}\\{exe}")].iter().any(|p| std::path::Path::new(p).exists())
+}
+
+pub fn launch(name: &str) -> bool {
+    let Some(target) = resolve(name) else { return false };
+    let t = wide(&target);
+    let open = wide("open");
+    let h = unsafe { ShellExecuteW(None, PCWSTR(open.as_ptr()), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNOACTIVATE) };
+    h.0 as isize > 32
+}
+
+pub fn foreground_pid() -> Option<u32> {
+    let h = unsafe { GetForegroundWindow() };
+    if h.is_invalid() {
+        return None;
+    }
+    Some(content_pid(unsafe { GetAncestor(h, GA_ROOT) }))
+}
+
+/// Brings the app's window to the front if it is not, and says whether it is in front now. Windows only lets a
+/// program do this in some cases; when it refuses, the step that needed it is refused.
+pub fn front(pid: u32) -> bool {
+    if foreground_pid() == Some(pid) {
+        return true;
+    }
+    let Some(w) = main_window(pid) else { return false };
+    unsafe {
+        if IsIconic(w.hwnd).as_bool() {
+            let _ = ShowWindow(w.hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(w.hwnd).as_bool() {
+            // The usual way round Windows' focus rule: share input with the window in front for a moment.
+            let fg = GetForegroundWindow();
+            let them = GetWindowThreadProcessId(fg, None);
+            let me = GetCurrentThreadId();
+            if them != 0 && them != me {
+                let _ = AttachThreadInput(me, them, true);
+                let _ = BringWindowToTop(w.hwnd);
+                let _ = SetForegroundWindow(w.hwnd);
+                let _ = AttachThreadInput(me, them, false);
+            }
+        }
+    }
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if foreground_pid() == Some(pid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tags Wilco's own input, so it can be told apart from the person's.
+const OURS: usize = 0x5743_4F31;
+
+fn key_input(vk: u16, up: bool) -> INPUT {
+    let extended = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E); // page up/down, end, home, arrows, insert, delete
+    let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: OURS } } }
+}
+
+pub fn send_key(k: Key) {
+    let mut seq = vec![];
+    let mods: Vec<u16> = [(k.ctrl, 0x11u16), (k.shift, 0x10), (k.alt, 0x12)].iter().filter(|(on, _)| *on).map(|(_, v)| *v).collect();
+    for m in &mods {
+        seq.push(key_input(*m, false));
+    }
+    seq.push(key_input(k.vk, false));
+    seq.push(key_input(k.vk, true));
+    for m in mods.iter().rev() {
+        seq.push(key_input(*m, true));
+    }
+    unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// Types text as Unicode characters, one at a time.
+pub fn type_text(text: &str) {
+    for unit in text.encode_utf16() {
+        let mk = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE }, time: 0, dwExtraInfo: OURS } },
+        };
+        unsafe { SendInput(&[mk(false), mk(true)], std::mem::size_of::<INPUT>() as i32) };
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+}
+
+/// The app whose window is at this screen point.
+pub fn point_owner(x: f64, y: f64) -> Option<u32> {
+    let h = unsafe { WindowFromPoint(POINT { x: x as i32, y: y as i32 }) };
+    if h.is_invalid() {
+        return None;
+    }
+    Some(content_pid(unsafe { GetAncestor(h, GA_ROOT) }))
+}
+
+pub fn mouse_click(x: f64, y: f64) {
+    unsafe {
+        let _ = SetCursorPos(x as i32, y as i32);
+        let mk = |f: MOUSE_EVENT_FLAGS| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: OURS } } };
+        SendInput(&[mk(MOUSEEVENTF_LEFTDOWN)], std::mem::size_of::<INPUT>() as i32);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        SendInput(&[mk(MOUSEEVENTF_LEFTUP)], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Screen coordinates in real pixels on every monitor, the same as UI Automation's.
+pub fn dpi_aware() {
+    use windows::Win32::UI::HiDpi::*;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
