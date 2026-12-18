@@ -1,0 +1,11 @@
+# built helpers (build.sh makes them)
+/vd
+/ears
+*.new
+# what a run leaves on this Mac: timings, the tool's log, audio pieces (deleted as read)
+/run/
+__pycache__/
+.DS_Store
+/brand/explore/
+/dist/
+/Wilco

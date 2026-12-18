@@ -1,0 +1,727 @@
+// Wilco's menu-bar app: the icon in the menu bar, and everything a person needs without a terminal.
+//
+// It starts and stops listening (talk.sh in hands-free mode, which runs hear.py), keeps the list of apps Wilco may use,
+// the voice and the model, checks the Mac's permissions on first run, and can open at login. The pill at the top of the
+// screen still shows what Wilco hears and does; the menu-bar icon mirrors it (filled while listening, outlined when
+// off or asleep).
+//
+// Build: ./build.sh makes the Wilco binary; ./make-app.sh puts it, the helpers and the scripts in Wilco.app.
+import AppKit
+import AVFoundation
+import ApplicationServices
+import ServiceManagement
+import SwiftUI
+
+// ---------------------------------------------------------------- where things are
+let fm = FileManager.default
+/// The scripts and helpers: Wilco.app/Contents/Resources/wilco, or the folder this binary sits in (run from the repo).
+let helpers: String = {
+    if let r = Bundle.main.resourcePath, fm.fileExists(atPath: r + "/wilco/talk.sh") { return r + "/wilco" }
+    return ((Bundle.main.executablePath ?? CommandLine.arguments[0]) as NSString).deletingLastPathComponent
+}()
+/// Logs and sound pieces: ~/Library/Application Support/Wilco (VD_HOME overrides it, for tests).
+let home: String = {
+    let h = ProcessInfo.processInfo.environment["VD_HOME"]
+        ?? (NSSearchPathForDirectoriesInDomains(.applicationSupportDirectory, .userDomainMask, true).first! + "/Wilco")
+    try? fm.createDirectory(atPath: h, withIntermediateDirectories: true)
+    return h
+}()
+let userHome = NSHomeDirectory()
+
+func firstExisting(_ paths: [String]) -> String? { paths.first { fm.isExecutableFile(atPath: $0) } }
+/// Claude Code's command. An app started from the Dock has a short PATH, so the usual places are looked in.
+func claudePath() -> String? {
+    firstExisting([userHome + "/.local/bin/claude", userHome + "/.claude/local/claude", "/opt/homebrew/bin/claude",
+                   "/usr/local/bin/claude", userHome + "/.npm-global/bin/claude", userHome + "/.bun/bin/claude"])
+}
+func larynxPath() -> String? {
+    firstExisting([userHome + "/Applications/Larynx.app/Contents/MacOS/larynx", "/Applications/Larynx.app/Contents/MacOS/larynx"])
+}
+/// macOS 26 and later turn speech into words on the Mac itself (ears --serve), so Larynx is only needed before that.
+var builtInSpeech: Bool { if #available(macOS 26, *) { return true } else { return false } }
+/// Signed in to Claude Code? Only the loggedIn field of `claude auth status` is read; nothing else is kept.
+func claudeSignedIn() -> Bool {
+    guard let c = claudePath() else { return false }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: c); p.arguments = ["auth", "status", "--json"]
+    let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+    var env = ProcessInfo.processInfo.environment; env.removeValue(forKey: "CLAUDECODE"); p.environment = env
+    do { try p.run() } catch { return false }
+    let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+    return ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["loggedIn"] as? Bool ?? false
+}
+var translocated: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
+/// /usr/bin/python3 is only a stand-in until Apple's command line tools are installed.
+func pythonReady() -> Bool {
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["-p"]
+    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return false }
+    p.waitUntilExit()
+    return p.terminationStatus == 0 && fm.isExecutableFile(atPath: "/usr/bin/python3")
+}
+
+// ---------------------------------------------------------------- settings
+let defaults = UserDefaults.standard
+var chosenApps: [String] {
+    get { defaults.stringArray(forKey: "apps") ?? [] }
+    set { defaults.set(newValue, forKey: "apps") }
+}
+var voice: String? {
+    get { let v = defaults.string(forKey: "voice"); return v?.isEmpty == false ? v : nil }
+    set { defaults.set(newValue ?? "", forKey: "voice") }
+}
+var model: String {
+    get { defaults.string(forKey: "model") ?? "sonnet" }
+    set { defaults.set(newValue, forKey: "model") }
+}
+/// Any app on the Mac (the default, 18 Dec: "most people let their agents use all apps"), or only the ones chosen.
+var anyApp: Bool {
+    get { defaults.object(forKey: "anyApp") as? Bool ?? true }
+    set { defaults.set(newValue, forKey: "anyApp") }
+}
+/// Settings that become the helpers' VD_ variables. Only what was changed from the default is passed on.
+let settingEnv: [(key: String, env: String)] = [
+    ("name", "VD_NAME"), ("theme", "VD_THEME"), ("textScale", "VD_TEXT_SCALE"), ("mark", "VD_MARK"), ("rate", "VD_RATE"),
+    ("patience", "VD_PATIENCE"), ("pause", "VD_PAUSE"), ("sleepMin", "VD_SLEEP_MIN"), ("minLevel", "VD_MIN_LEVEL"),
+    ("yes", "VD_YES"), ("confirmS", "VD_CONFIRM_S"),
+]
+let settingFlags: [(key: String, env: String)] = [("glow", "VD_GLOW"), ("sounds", "VD_SOUNDS")]   // on unless turned off
+
+// ---------------------------------------------------------------- the first-run window
+/// One window, every step on it, each turning green by itself (checked every second), so nobody has to come back to a
+/// menu after each one. Steps that download (Apple's tools, Claude Code) come first so they run while the rest is done.
+final class Setup: ObservableObject {
+    struct Step: Identifiable { let id: String; let title: String; let why: String; let button: String; var done: Bool; var busy = false }
+    @Published var steps: [Step] = []
+    var timer: Timer?
+    var signedIn = false, lastSignInCheck = Date.distantPast
+    var installing = false
+    var allDone: Bool { steps.allSatisfy(\.done) }
+    /// "Set up everything": macOS asks for each permission on its own, so the walk opens the next one by itself as soon
+    /// as the one before turns green. It survives Screen Recording's "Quit & Reopen" (kept in the settings).
+    @Published var walking = defaults.bool(forKey: "setupWalking")
+    var waitingOn: String?
+    var onAllDone: (() -> Void)?
+    init() { refresh(); timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() } }
+    func setUpEverything() {
+        walking = true; defaults.set(true, forKey: "setupWalking"); waitingOn = nil
+        // The two downloads start together and run while the permissions are done.
+        for id in ["tools", "claude"] where steps.first(where: { $0.id == id })?.done == false { act(id) }
+        advance()
+    }
+    func advance() {
+        guard walking else { return }
+        if allDone {
+            walking = false; defaults.set(false, forKey: "setupWalking"); waitingOn = nil
+            onAllDone?(); return
+        }
+        if let w = waitingOn, steps.first(where: { $0.id == w })?.done == false { return }   // still on this one
+        // Next: a permission, then the sign-in once Claude Code is there. Downloads are already running.
+        let order = ["move", "mic", "ax", "screen", "signin", "larynx"]
+        guard let next = order.first(where: { id in
+            guard let st = steps.first(where: { $0.id == id }), !st.done else { return false }
+            return id != "signin" || claudePath() != nil
+        }) else { waitingOn = nil; return }
+        waitingOn = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.walking, self.waitingOn == next else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.act(next)
+        }
+    }
+    func refresh() {
+        if !signedIn, Date().timeIntervalSince(lastSignInCheck) > 3 { lastSignInCheck = Date(); signedIn = claudeSignedIn() }
+        var s: [Step] = []
+        if translocated {
+            s.append(Step(id: "move", title: "Move Wilco to Applications", why: "macOS runs apps opened from Downloads in a locked copy, which forgets its permissions.", button: "Move it", done: false))
+        }
+        s.append(Step(id: "tools", title: "Apple's command line tools", why: "Free from Apple; Wilco's listening runs on them. The download takes a few minutes, so it goes first.", button: "Install", done: pythonReady()))
+        s.append(Step(id: "claude", title: "Claude Code", why: "The free app from Anthropic that does the work. Your Claude plan pays for it, not Wilco.", button: installing ? "Installing…" : "Install", done: claudePath() != nil, busy: installing))
+        s.append(Step(id: "signin", title: "Sign in to Claude", why: "Opens your browser to sign in with your own Claude account. Wilco never sees your password.", button: "Sign in", done: claudePath() != nil && signedIn))
+        if !builtInSpeech {
+            s.append(Step(id: "larynx", title: "Larynx", why: "Free; turns your speech into words on this Mac (macOS 26 has this built in).", button: "Get Larynx", done: larynxPath() != nil))
+        }
+        s.append(Step(id: "mic", title: "Microphone", why: "So Wilco can hear you. What you say is turned into words on this Mac.", button: "Allow", done: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized))
+        s.append(Step(id: "ax", title: "Accessibility", why: "So Wilco can press buttons and type for you. Turn Wilco on in the list that opens.", button: "Allow", done: AXIsProcessTrusted()))
+        s.append(Step(id: "screen", title: "Screen Recording", why: "So Wilco can see the window it is working in, and nothing else. Turn Wilco on in the list that opens; if macOS offers Quit & Reopen, choose it and setup carries on.", button: "Allow", done: CGPreflightScreenCaptureAccess()))
+        steps = s
+        advance()
+    }
+    func act(_ id: String) {
+        switch id {
+        case "move": moveToApplications()
+        case "tools":
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["--install"]; try? p.run()
+        case "claude":
+            // Anthropic's own installer (https://claude.ai/install.sh), run as the person, into ~/.local/bin.
+            installing = true; refresh()
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = ["-c", "curl -fsSL https://claude.ai/install.sh | bash"]
+            let log = home + "/install-claude.log"; fm.createFile(atPath: log, contents: nil)
+            if let fh = FileHandle(forWritingAtPath: log) { p.standardOutput = fh; p.standardError = fh }
+            p.terminationHandler = { [weak self] q in DispatchQueue.main.async {
+                self?.installing = false; self?.refresh()
+                if q.terminationStatus != 0 {
+                    let a = NSAlert(); a.messageText = "Claude Code did not install"
+                    a.informativeText = "Check your internet connection and try again. Details are in \(log)."; a.runModal()
+                }
+            } }
+            do { try p.run() } catch { installing = false }
+        case "signin":
+            // Claude's own sign-in, in Terminal so its browser step and messages show. Wilco reads only "signed in: yes or no".
+            let cmd = home + "/sign-in-to-claude.command"
+            try? "#!/bin/zsh\nclear\necho 'Signing in to Claude. Your browser will open: sign in there, then come back to Wilco.'\n\"\(claudePath() ?? "claude")\" auth login\necho\necho 'Done. You can close this window.'\n".write(toFile: cmd, atomically: true, encoding: .utf8)
+            chmod(cmd, 0o755)
+            NSWorkspace.shared.open(URL(fileURLWithPath: cmd))
+            lastSignInCheck = .distantPast
+        case "larynx": NSWorkspace.shared.open(URL(string: "https://github.com/StopBanning/larynx#install")!)
+        case "mic":
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
+            else { openPane("Privacy_Microphone") }
+        case "ax":
+            _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+            openPane("Privacy_Accessibility")
+        case "screen":
+            _ = CGRequestScreenCaptureAccess(); openPane("Privacy_ScreenCapture")
+        default: break
+        }
+    }
+    func openPane(_ pane: String) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!) }
+    func moveToApplications() {
+        let dest = "/Applications/Wilco.app"
+        do {
+            if fm.fileExists(atPath: dest) { try fm.trashItem(at: URL(fileURLWithPath: dest), resultingItemURL: nil) }
+            try fm.copyItem(atPath: Bundle.main.bundlePath, toPath: dest)
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-n", dest]; try p.run()
+            NSApp.terminate(nil)
+        } catch {
+            let a = NSAlert(); a.messageText = "Drag Wilco into Applications"
+            a.informativeText = "Wilco could not move itself (\(error.localizedDescription)). In Finder, drag Wilco into the Applications folder, then open it from there."
+            a.runModal()
+        }
+    }
+}
+
+struct SetupView: View {
+    @ObservedObject var setup: Setup
+    let start: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Set up Wilco").font(.title2.bold())
+                    Text("A few minutes, once. Each step turns green by itself.").foregroundStyle(.secondary)
+                }
+            }
+            ForEach(Array(setup.steps.enumerated()), id: \.element.id) { i, st in
+                HStack(alignment: .top, spacing: 12) {
+                    ZStack {
+                        Circle().fill(st.done ? Color.green : Color.secondary.opacity(0.18)).frame(width: 26, height: 26)
+                        if st.done { Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(.white) }
+                        else { Text("\(i + 1)").font(.system(size: 13, weight: .semibold)) }
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(st.title).font(.headline)
+                        Text(st.why).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if st.done { Text("Done").foregroundStyle(.green).font(.callout.weight(.semibold)).padding(.top, 3) }
+                    else if st.busy { ProgressView().controlSize(.small).padding(.top, 3) }
+                    else { Button(st.button) { setup.act(st.id) }.controlSize(.large) }
+                }
+                .accessibilityElement(children: .combine)
+            }
+            Divider()
+            HStack {
+                Text(setup.allDone ? "All set. Wilco may use any app except terminals and password managers, and asks before it buys, sends or deletes."
+                     : setup.walking ? "Each step opens by itself when the one before is done. Turn Wilco on in each list that opens."
+                     : "One button does it all: each step opens by itself, one after another. Or press a step's own button.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if setup.allDone {
+                    Button("Start Wilco") { start() }.keyboardShortcut(.defaultAction).controlSize(.large)
+                } else {
+                    Button(setup.walking ? "Setting up…" : "Set up everything") { setup.setUpEverything() }
+                        .keyboardShortcut(.defaultAction).controlSize(.large).disabled(setup.walking)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+    }
+}
+
+// ---------------------------------------------------------------- the Settings window
+struct SettingsView: View {
+    @AppStorage("anyApp") var anyApp = true
+    @AppStorage("model") var model = "sonnet"
+    @AppStorage("voice") var voice = ""
+    @AppStorage("rate") var rate = ""
+    @AppStorage("name") var name = ""
+    @AppStorage("theme") var theme = "glass"
+    @AppStorage("textScale") var textScale = "1"
+    @AppStorage("mark") var mark = "top"
+    @AppStorage("glow") var glow = true
+    @AppStorage("sounds") var sounds = true
+    @AppStorage("patience") var patience = "2"
+    @AppStorage("pause") var pause = "800"
+    @AppStorage("sleepMin") var sleepMin = "5"
+    @AppStorage("minLevel") var minLevel = "0.004"
+    @AppStorage("yes") var yes = ""
+    @AppStorage("confirmS") var confirmS = "25"
+    let voices: [String]
+    let changed: () -> Void
+
+    var body: some View {
+        Form {
+            Section("What Wilco may use") {
+                Picker("Apps", selection: $anyApp) {
+                    Text("Any app (never terminals or password managers)").tag(true)
+                    Text("Only the apps I choose in the menu").tag(false)
+                }
+                Picker("Before it buys, sends or deletes", selection: $yes) {
+                    Text("Ask; a plain \u{201C}yes\u{201D} is enough").tag("")
+                    Text("Ask; I say the action (\u{201C}yes, delete\u{201D})").tag("named")
+                }
+                Picker("Wait for my answer", selection: $confirmS) {
+                    ForEach(["15", "25", "45", "90"], id: \.self) { Text("\($0) seconds").tag($0) }
+                }
+            }
+            Section("Brain") {
+                Picker("Claude model", selection: $model) {
+                    Text("Sonnet (fastest in our tests)").tag("sonnet"); Text("Haiku").tag("haiku"); Text("Opus").tag("opus")
+                }
+            }
+            Section("Its name and voice") {
+                TextField("Its name (wakes to \u{201C}Hey ...\u{201D})", text: $name, prompt: Text("Wilco"))
+                Picker("Voice", selection: $voice) {
+                    Text("The Mac's spoken-content voice").tag("")
+                    ForEach(voices, id: \.self) { Text($0).tag($0) }
+                    Text("Don't speak").tag("-")
+                }
+                Picker("Speaking speed", selection: $rate) {
+                    Text("Normal").tag(""); Text("Slower").tag("150"); Text("Faster").tag("230")
+                }
+                Button("Get a natural voice (free)…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?SpokenContent")!)
+                }
+            }
+            Section("Listening") {
+                Picker("Wait for the rest of a sentence", selection: $patience) {
+                    ForEach(["1", "2", "3", "5"], id: \.self) { Text("\($0) s").tag($0) }
+                }
+                Picker("A pause this long ends what I said", selection: $pause) {
+                    Text("0.6 s").tag("600"); Text("0.8 s").tag("800"); Text("1.2 s").tag("1200"); Text("1.6 s").tag("1600")
+                }
+                Picker("Microphone", selection: $minLevel) {
+                    Text("Normal").tag("0.004"); Text("I speak softly").tag("0.003"); Text("A TV or radio is often on").tag("0.006")
+                }
+                Picker("Fall asleep after", selection: $sleepMin) {
+                    ForEach(["2", "5", "10", "30"], id: \.self) { Text("\($0) minutes with no request").tag($0) }
+                }
+            }
+            Section("Look and sound") {
+                Picker("The pill", selection: $theme) { Text("Glass").tag("glass"); Text("White").tag("white"); Text("Black").tag("black") }
+                Picker("Text size", selection: $textScale) { Text("Normal").tag("1"); Text("Larger").tag("1.4"); Text("Largest").tag("1.8") }
+                Picker("Status mark", selection: $mark) {
+                    Text("Above the pill").tag("top"); Text("Badge").tag("badge"); Text("In the pill").tag("pill"); Text("None").tag("none")
+                }
+                Toggle("Glow around the screen while it works", isOn: $glow)
+                Toggle("Sounds", isOn: $sounds)
+            }
+            Text("Changes apply the next time Wilco starts listening; if it is listening now, it restarts.").font(.footnote).foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+        .frame(width: 520, height: 640)
+        .onChange(of: [anyApp ? "1" : "0", model, voice, rate, name, theme, textScale, mark, glow ? "1" : "0", sounds ? "1" : "0",
+                       patience, pause, sleepMin, minLevel, yes, confirmS]) { _, _ in changed() }
+    }
+}
+
+/// English voices worth hearing that are installed: Premium and Enhanced ones, the best the Mac offers to other apps.
+func goodVoices() -> [String] {
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say"); p.arguments = ["-v", "?"]
+    let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return [] }
+    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    p.waitUntilExit()
+    var names: [String] = []
+    for line in out.split(separator: "\n") {
+        // "Zoe (Premium)       en_US    # Hello! My name is Zoe."
+        guard let hash = line.range(of: "#") else { continue }
+        let head = line[..<hash.lowerBound].trimmingCharacters(in: .whitespaces)
+        guard let lang = head.split(separator: " ").last, lang.hasPrefix("en") else { continue }
+        let name = head.dropLast(lang.count).trimmingCharacters(in: .whitespaces)
+        if name.contains("(Premium)") || name.contains("(Enhanced)") { names.append(name) }
+    }
+    return names
+}
+
+// ---------------------------------------------------------------- the menu-bar mark: Wilco's tick-w, drawn as a template
+func markIcon(filled: Bool) -> NSImage {
+    let size = NSSize(width: 20, height: 16)
+    let img = NSImage(size: size, flipped: true) { rect in
+        // assets/mark.svg: M14,41 L30.5,72 L47,46 L63.5,72 L88,24 in a 7 17 88 62 box
+        let sx = rect.width / 88, sy = rect.height / 62, s = min(sx, sy)
+        let ox = (rect.width - 88 * s) / 2, oy = (rect.height - 62 * s) / 2
+        func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: ox + (x - 7) * s, y: oy + (y - 17) * s) }
+        let path = NSBezierPath()
+        path.move(to: p(14, 41)); path.line(to: p(30.5, 72)); path.line(to: p(47, 46)); path.line(to: p(63.5, 72)); path.line(to: p(88, 24))
+        path.lineWidth = 13 * s; path.lineCapStyle = .round; path.lineJoinStyle = .round
+        NSColor.black.withAlphaComponent(filled ? 1 : 0.45).setStroke()
+        path.stroke()
+        return true
+    }
+    img.isTemplate = true
+    return img
+}
+
+// ---------------------------------------------------------------- the app
+final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    var run: Process?
+    var input: FileHandle?
+    var status = "Off"
+    var restartWhenDone = false
+    let overlayId = "wilco\(getpid())"
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        item.button?.image = markIcon(filled: false)
+        item.button?.toolTip = "Wilco"
+        let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
+        item.menu = menu
+        // The pill's news, mirrored here: what state it is in, in words.
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("vd.overlay." + overlayId), object: nil, queue: .main) { [weak self] note in
+            guard let self, let s = note.object as? String, let d = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] else { return }
+            if let st = d["status"] as? String, !st.isEmpty, d["level"] == nil { self.setStatus(st) }
+        }
+        if translocated || !missing().isEmpty || !defaults.bool(forKey: "setUp") || defaults.bool(forKey: "setupWalking") {
+            defaults.set(true, forKey: "setUp")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.welcome() }
+        }
+    }
+
+    func setStatus(_ s: String) {
+        status = s
+        let on = run != nil && !s.lowercased().hasPrefix("asleep") && s != "Not listening" && s != "Off"
+        item.button?.image = markIcon(filled: on)
+        item.button?.toolTip = "Wilco: " + s
+    }
+
+    // ---- the menu, built fresh each time it opens
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let head = NSMenuItem(title: "Wilco: " + status, action: nil, keyEquivalent: ""); head.isEnabled = false
+        menu.addItem(head)
+        menu.addItem(.separator())
+        if run == nil {
+            add(menu, "Start listening", #selector(start), key: "")
+        } else {
+            let asleepOrOff = status.lowercased().hasPrefix("asleep") || status == "Not listening"
+            add(menu, asleepOrOff ? "Listen again" : "Pause listening", #selector(toggle))
+            add(menu, "Stop Wilco", #selector(stop))
+        }
+        menu.addItem(.separator())
+
+        // Apps it may use: only these, never anything else.
+        let appsItem = NSMenuItem(title: "Apps Wilco may use", action: nil, keyEquivalent: "")
+        let apps = NSMenu()
+        let any = NSMenuItem(title: "Any app (not terminals or password managers)", action: #selector(toggleAny), keyEquivalent: ""); any.target = self
+        any.state = anyApp ? .on : .off
+        apps.addItem(any); apps.addItem(.separator())
+        let only = NSMenuItem(title: "Or only these:", action: nil, keyEquivalent: ""); only.isEnabled = false
+        apps.addItem(only)
+        var names = chosenApps
+        for a in NSWorkspace.shared.runningApplications where a.activationPolicy == .regular {
+            if let n = a.localizedName, n != "Wilco", !names.contains(n) { names.append(n) }
+        }
+        for n in names.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) {
+            let it = NSMenuItem(title: n, action: #selector(toggleApp(_:)), keyEquivalent: ""); it.target = self
+            it.state = chosenApps.contains(n) ? .on : .off
+            it.isEnabled = !anyApp
+            apps.addItem(it)
+        }
+        apps.addItem(.separator())
+        let other = NSMenuItem(title: "Another app…", action: #selector(pickApp), keyEquivalent: ""); other.target = self
+        apps.addItem(other)
+        appsItem.submenu = apps
+        menu.addItem(appsItem)
+
+        // The voice it answers in.
+        let voiceItem = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
+        let vm = NSMenu()
+        let sys = NSMenuItem(title: "The Mac's spoken-content voice", action: #selector(pickVoice(_:)), keyEquivalent: ""); sys.target = self
+        sys.state = voice == nil ? .on : .off; sys.representedObject = nil
+        vm.addItem(sys)
+        let good = goodVoices()
+        for v in good {
+            let it = NSMenuItem(title: v, action: #selector(pickVoice(_:)), keyEquivalent: ""); it.target = self
+            it.representedObject = v; it.state = voice == v ? .on : .off
+            vm.addItem(it)
+        }
+        let silent = NSMenuItem(title: "Don't speak", action: #selector(pickVoice(_:)), keyEquivalent: ""); silent.target = self
+        silent.representedObject = "-"; silent.state = voice == "-" ? .on : .off
+        vm.addItem(silent)
+        vm.addItem(.separator())
+        let more = NSMenuItem(title: good.isEmpty ? "Get a natural voice (free)…" : "Get more voices…", action: #selector(getVoices), keyEquivalent: ""); more.target = self
+        vm.addItem(more)
+        voiceItem.submenu = vm
+        menu.addItem(voiceItem)
+
+        let modelItem = NSMenuItem(title: "Claude model", action: nil, keyEquivalent: "")
+        let mm = NSMenu()
+        for (m, label) in [("sonnet", "Sonnet (fastest in our tests)"), ("haiku", "Haiku"), ("opus", "Opus")] {
+            let it = NSMenuItem(title: label, action: #selector(pickModel(_:)), keyEquivalent: ""); it.target = self
+            it.representedObject = m; it.state = model == m ? .on : .off
+            mm.addItem(it)
+        }
+        modelItem.submenu = mm
+        menu.addItem(modelItem)
+
+        menu.addItem(.separator())
+        let login = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: ""); login.target = self
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        login.isEnabled = Bundle.main.bundleIdentifier != nil
+        menu.addItem(login)
+        add(menu, "Settings…", #selector(showSettings), key: ",")
+        add(menu, "Setup…", #selector(welcome))
+        add(menu, "Show what it heard (log)", #selector(openLog))
+        menu.addItem(.separator())
+        add(menu, "Quit Wilco", #selector(quit), key: "q")
+    }
+    @discardableResult func add(_ m: NSMenu, _ t: String, _ a: Selector, key: String = "") -> NSMenuItem {
+        let it = NSMenuItem(title: t, action: a, keyEquivalent: key); it.target = self; m.addItem(it); return it
+    }
+
+    // ---- setup: what is missing, in plain words
+    struct Need { let what: String; let fix: String; let act: () -> Void }
+    func missing() -> [Need] {
+        var out: [Need] = []
+        if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+            out.append(Need(what: "Microphone", fix: "so Wilco can hear you") {
+                if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                    AVCaptureDevice.requestAccess(for: .audio) { _ in }
+                } else { self.openSettings("Privacy_Microphone") }
+            })
+        }
+        if !AXIsProcessTrusted() {
+            out.append(Need(what: "Accessibility", fix: "so Wilco can press buttons and type in the apps you choose") {
+                _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+                self.openSettings("Privacy_Accessibility")
+            })
+        }
+        if !CGPreflightScreenCaptureAccess() {
+            out.append(Need(what: "Screen Recording", fix: "so Wilco can see the windows of the apps you choose (and nothing else)") {
+                _ = CGRequestScreenCaptureAccess()
+                self.openSettings("Privacy_ScreenCapture")
+            })
+        }
+        if !builtInSpeech && larynxPath() == nil {
+            out.append(Need(what: "Larynx", fix: "free, turns your speech into words on this Mac") {
+                NSWorkspace.shared.open(URL(string: "https://github.com/StopBanning/larynx/releases/latest")!)
+            })
+        }
+        if claudePath() == nil {
+            out.append(Need(what: "Claude Code", fix: "does the work; signs in with your Claude account") {
+                NSWorkspace.shared.open(URL(string: "https://docs.claude.com/en/docs/claude-code/setup")!)
+            })
+        }
+        if claudePath() != nil && !claudeSignedIn() {
+            out.append(Need(what: "Sign in to Claude", fix: "with your own Claude account") { self.welcome() })
+        }
+        if !pythonReady() {
+            out.append(Need(what: "Apple's command line tools", fix: "Wilco's listening runs on them") {
+                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["--install"]; try? p.run()
+            })
+        }
+        return out
+    }
+    func openSettings(_ pane: String) {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!)
+    }
+
+    var setupWindow: NSWindow?
+    var setupModel: Setup?
+    @objc func welcome() {
+        if setupWindow == nil {
+            let m = Setup(); setupModel = m
+            m.onAllDone = { [weak self] in self?.setupWindow?.close(); self?.start() }
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(setup: m) { [weak self] in
+                self?.setupWindow?.close(); self?.start()
+            }))
+            w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
+            setupWindow = w
+        }
+        setupModel?.refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        setupWindow?.center(); setupWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    // ---- choices
+    var settingsWindow: NSWindow?
+    @objc func showSettings() {
+        if settingsWindow == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(voices: goodVoices()) { [weak self] in
+                self?.settingsChanged()
+            }))
+            w.title = "Wilco Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.center(); settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+    var pendingRestart: DispatchWorkItem?
+    func settingsChanged() {          // a burst of changes restarts listening once
+        pendingRestart?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.restartIfRunning() }
+        pendingRestart = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: w)
+    }
+    @objc func toggleAny() { anyApp.toggle(); restartIfRunning() }
+    @objc func toggleApp(_ s: NSMenuItem) {
+        var a = chosenApps
+        if let i = a.firstIndex(of: s.title) { a.remove(at: i) } else { a.append(s.title) }
+        chosenApps = a
+        restartIfRunning()
+    }
+    @objc func pickApp() {
+        NSApp.activate(ignoringOtherApps: true)
+        let p = NSOpenPanel(); p.directoryURL = URL(fileURLWithPath: "/Applications"); p.allowedContentTypes = [.application]
+        p.message = "Choose an app Wilco may use"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        let name = (Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+        if !chosenApps.contains(name) { chosenApps = chosenApps + [name]; restartIfRunning() }
+    }
+    @objc func pickVoice(_ s: NSMenuItem) {
+        voice = s.representedObject as? String
+        if let v = voice, v != "-" { say("Hello. This is how I sound.", v) }
+        restartIfRunning()
+    }
+    func say(_ text: String, _ v: String) {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say"); p.arguments = ["-v", v, text]; try? p.run()
+    }
+    @objc func getVoices() {
+        let a = NSAlert()
+        a.messageText = "Get a natural voice, free"
+        a.informativeText = "In System Settings: Accessibility > Spoken Content > System voice > Manage Voices. Pick an English voice marked Premium (for example Zoe, Ava or Evan) and download it. Then choose it here under Voice."
+        a.addButton(withTitle: "Open System Settings"); a.addButton(withTitle: "Close")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?SpokenContent")!)
+        }
+    }
+    @objc func pickModel(_ s: NSMenuItem) { model = s.representedObject as? String ?? "sonnet"; restartIfRunning() }
+    @objc func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
+        } catch {
+            let a = NSAlert(); a.messageText = "Could not change that"; a.informativeText = error.localizedDescription; a.runModal()
+        }
+    }
+    @objc func openLog() {
+        let f = home + "/wilco.log"
+        if !fm.fileExists(atPath: f) { fm.createFile(atPath: f, contents: nil) }
+        NSWorkspace.shared.open(URL(fileURLWithPath: f))
+    }
+
+    // ---- listening
+    @objc func start() {
+        guard run == nil else { return }
+        let needs = missing()
+        if !needs.isEmpty { welcome(); return }
+        if !anyApp && chosenApps.isEmpty {
+            let a = NSAlert(); a.messageText = "Choose an app first"
+            a.informativeText = "Wilco is set to use only the apps you choose. Pick some under \u{201C}Apps Wilco may use\u{201D} in its menu, or turn on Any app."
+            a.runModal(); item.button?.performClick(nil); return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [helpers + "/talk.sh"] + (anyApp ? [] : chosenApps)
+        var env = ProcessInfo.processInfo.environment
+        let extra = [claudePath().map { ($0 as NSString).deletingLastPathComponent }, "/opt/homebrew/bin", "/usr/local/bin"].compactMap { $0 }
+        env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        env["VD_LISTEN"] = "1"; env["VD_LISTEN_NOW"] = "1"; env["VD_HOME"] = home; env["VD_ID"] = overlayId
+        env["VD_MODEL"] = model
+        if let v = voice { if v == "-" { env["VD_SPEAK"] = "0" } else { env["VD_VOICE"] = v } }
+        for (k, e) in settingEnv { if let v = defaults.string(forKey: k), !v.isEmpty { env[e] = v } }
+        for (k, e) in settingFlags where defaults.object(forKey: k) as? Bool == false { env[e] = "0" }
+        if anyApp { env["VD_ANY"] = "1" }
+        env.removeValue(forKey: "CLAUDECODE")
+        let pipe = Pipe(); p.standardInput = pipe
+        let logURL = URL(fileURLWithPath: home + "/wilco.log")
+        if !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
+        if let fh = try? FileHandle(forWritingTo: logURL) {
+            fh.seekToEndOfFile()
+            fh.write("\n--- \(Date()) start: \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".data(using: .utf8)!)
+            p.standardOutput = fh; p.standardError = fh
+        }
+        p.environment = env
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.run = nil; self.input = nil
+                self.setStatus("Off")
+                if self.restartWhenDone { self.restartWhenDone = false; self.start() }
+            }
+        }
+        do { try p.run() } catch {
+            let a = NSAlert(); a.messageText = "Wilco could not start"; a.informativeText = error.localizedDescription; a.runModal(); return
+        }
+        run = p; input = pipe.fileHandleForWriting
+        setStatus("Starting…")
+    }
+    /// Enter, as in the terminal: listening on or off, or wake it from sleep.
+    @objc func toggle() { input?.write("\n".data(using: .utf8)!) }
+    @objc func stop() {
+        guard let p = run else { return }
+        try? input?.close()                       // hear.py ends cleanly when its input ends
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if p.isRunning { p.terminate() } }
+    }
+    func restartIfRunning() {
+        guard run != nil else { return }
+        restartWhenDone = true
+        stop()
+    }
+    @objc func quit() {
+        if let p = run {
+            run = nil
+            try? input?.close()
+            let deadline = Date().addingTimeInterval(3)
+            while p.isRunning && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+            if p.isRunning { p.terminate() }
+        }
+        NSApp.terminate(nil)
+    }
+    func applicationWillTerminate(_ n: Notification) {
+        if let p = run, p.isRunning { try? input?.close(); p.terminate() }
+    }
+}
+
+if let i = CommandLine.arguments.firstIndex(of: "--check-file"), i + 1 < CommandLine.arguments.count {
+    // open Wilco.app --args --check-file f: the same report, written to a file, as the app (not the terminal) sees it.
+    freopen(CommandLine.arguments[i + 1], "w", stdout)
+}
+if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("--check-file") {
+    // Wilco --check: what is missing, in words, and nothing on screen (for tests and for help by email).
+    print("helpers: \(helpers)")
+    print("home: \(home)")
+    print("claude: \(claudePath() ?? "missing")")
+    print("speech: \(builtInSpeech ? "built into macOS" : larynxPath() ?? "missing: Larynx")")
+    print("signed in to Claude: \(claudeSignedIn() ? "yes" : "no")")
+    print("translocated: \(translocated ? "yes" : "no")")
+    print("python: \(pythonReady() ? "ready" : "missing")")
+    print("microphone: \(["not asked", "restricted", "denied", "allowed"][AVCaptureDevice.authorizationStatus(for: .audio).rawValue])")
+    print("accessibility: \(AXIsProcessTrusted() ? "allowed" : "not allowed")")
+    print("screen recording: \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")")
+    print("apps: \(chosenApps.joined(separator: ", "))")
+    print("good voices: \(goodVoices().joined(separator: ", "))")
+    fflush(stdout)
+    exit(0)
+}
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = Wilco()
+app.delegate = delegate
+app.run()
