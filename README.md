@@ -45,7 +45,8 @@ Settings > Privacy & Security.
 
 Name the apps Wilco may use. It cannot touch any other app, and it cannot add one itself.
 
-Then talk. When you pause, what you said is sent. A small pill at the top of the screen shows that it heard you, what
+Then talk. When you pause, what you said is sent. If it sounds unfinished ("open Wikipedia and search for..."), it waits
+a moment for the rest, so you can stop to find a word or take a breath. A small pill at the top of the screen shows that it heard you, what
 it is doing, and its answer. Answers are also read out loud.
 
 - **Stop:** say "stop" (or "cancel", "never mind"), or press the stop button on the pill.
@@ -67,7 +68,7 @@ it is doing, and its answer. Answers are also read out loud.
   action ("yes, delete") instead of a plain "yes".
 - It never reads or types into password fields.
 - It refuses to press something that changed since it last looked.
-- It knows only a few safe shortcuts (new tab, address bar, find, select all, reload): nothing that closes, quits or sends.
+- It knows only a few safe shortcuts (new tab, address bar, find, select all, reload, back and forward, switching tabs): nothing that closes, quits or sends.
 
 ## Privacy
 
@@ -98,6 +99,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_CLOSE_MIN` | Minutes asleep before the microphone closes (default 20). |
 | `VD_WAKE` | Your own wake phrase, as a regular expression. |
 | `VD_PAUSE` | Milliseconds of quiet that end what you said (default 800). |
+| `VD_PATIENCE` | Seconds it waits for the rest when what you said sounds unfinished ("search for..."), default 2. Raise it if you need longer pauses to find words. |
 | `VD_LARYNX` | Where Larynx's `larynx` program is, if it isn't in Applications. |
 
 With VoiceOver on, Wilco's words go through VoiceOver instead of its own voice (built, not yet tested with VoiceOver users).
@@ -109,7 +111,7 @@ With VoiceOver on, Wilco's words go through VoiceOver instead of its own voice (
 | `ears.swift` | Listens to the microphone and cuts what you say into pieces at your pauses. |
 | `hear.py` | Turns each piece into text with Larynx, wakes and sleeps, asks for your yes, and sends requests to Claude Code. |
 | `wake.py` | Hears its name at the start of what you say, by sound, for any name. |
-| `instant.py` | Runs a few simple requests itself, with no model, in under a second: a sum, a new tab, opening a site, a search. |
+| `instant.py` | Runs a few simple requests itself, with no model, in under a second: a sum, a new tab, opening a site, a search, scrolling, the next or previous tab. |
 | `vd.swift` | The eyes and hands: a small tool server Claude uses to look at the apps you named and press, type and scroll in them. It also draws the pill. |
 | `talk.sh`, `listen.sh` | Start it: typing, or hands-free. |
 | `prompt.txt` | Wilco's instructions to Claude. |

@@ -13,7 +13,7 @@ installed app, read-only: no history, no dictionary changes) turns each into tex
 
 Test mode: --feed file.wav plays a recording in real time instead of the microphone, and --log f.jsonl records timings.
 """
-import argparse, json, os, re, subprocess, sys, tempfile, threading, time, queue
+import argparse, json, os, re, subprocess, sys, tempfile, threading, time, queue, wave
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import instant
 import wake as wakeword
@@ -57,12 +57,26 @@ def log(**d):
         with open(a.log, "a") as fh:
             fh.write(json.dumps(d) + "\n")
 
+pill_q = queue.Queue()
+
 def pill(**d):
+    """18 Dec: was a vd launch the caller waited for (about 40 ms each, several per request, one just before the
+    request went to the agent). Now in order, on its own thread."""
     if a.overlay_id:
         args = [os.path.join(HERE, "vd"), "show", "--id", a.overlay_id]
         for k, v in d.items():
             args += ["--" + k, v]
-        subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pill_q.put(args)
+
+def pill_worker():
+    while True:
+        args = pill_q.get()
+        try:
+            subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+threading.Thread(target=pill_worker, daemon=True).start()
 
 # ---- the agent: one open Claude Code session
 claude = None if a.dry else subprocess.Popen(
@@ -109,6 +123,7 @@ def stop_now(why):
         claude.stdin.write(json.dumps({"type": "control_request", "request_id": "stop-%d" % int(time.time() * 1000),
                                        "request": {"subtype": "interrupt"}}) + "\n")
         claude.stdin.flush()
+    confirm[0] = None                       # stopping answers the question; closing it must not hush "Stopped."
     log(event="stop", why=why, was_busy=was_busy)
     out("  Stopped.")
     pill(state="ready", status="Stopped")
@@ -157,7 +172,9 @@ SOUNDS = os.environ.get("VD_SOUNDS", "1") != "0"
 SOUND_FILES = {"heard": "Tink", "needs": "Glass", "asleep": "Bottle", "awake": "Pop"}
 
 def sound_cmd(name):
-    return ["afplay", "-v", "0.3", "/System/Library/Sounds/%s.aiff" % SOUND_FILES[name]]
+    # 18 Dec: Glass and Pop ring for 1.6 s, and the microphone is shut while they play, so a question waited 1.85 s
+    # behind its chime and words said just after a wake were lost. 0.5 s is enough to know the sound.
+    return ["afplay", "-v", "0.3"] + ([] if name == "heard" else ["-t", "0.5"]) + ["/System/Library/Sounds/%s.aiff" % SOUND_FILES[name]]
 
 def earcon(name):
     if not SOUNDS:
@@ -185,9 +202,16 @@ def ears_say(cmd):
         except Exception:
             pass
 
+talking = threading.Event()         # ears has heard speech start and the piece is still open
+
 def speaker():
     while True:
         text = speak_q.get()
+        # 18 Dec: muting the microphone closes the piece being said, so speaking over the person cut their words
+        # short and lost the rest. Wait for their pause first (at most 6 s).
+        waited = time.time()
+        while talking.is_set() and time.time() - waited < 6:
+            time.sleep(0.05)
         speech_on.set()
         ears_say("mute")
         if isinstance(text, tuple):                                  # a sound
@@ -232,8 +256,14 @@ YES_NAMED = os.environ.get("VD_YES") == "named"     # the yes must name the acti
 
 def yes_or_no(text, word=""):
     words = [w for w in re.sub(r"[^\w' ]", " ", text.lower()).split() if w not in ("um", "uh", "erm")]
+    # "Y-yes.", "Yes, yes, yes.", "Yep, yep.": a stutter's letter and a repeated word are not more words.
+    words = [w for i, w in enumerate(words) if not (len(w) == 1 and w not in ("i", "a"))]
+    words = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
     if not words:
         return None
+    if not YES_NAMED and len(words) > 1 and words[0] in ("yes", "yeah", "yep", "yup", "sure", "okay", "ok") \
+            and " ".join(words[1:]) in YES and not any(w in NO_START for w in words[1:]):
+        return "yes"                                  # "Yeah, do it.", "Sure, go ahead."
     named = word and words[0] in ("yes", "yeah", "yep", "yup", "okay", "ok", "sure") and word in words[1:] and \
         not any(w in NO_START for w in words[1:])
     if named or (not YES_NAMED and " ".join(words) in YES):
@@ -273,6 +303,7 @@ def watch_stop_button():
             if not asked_nonces or asked_nonces[-1] != c.get("nonce"):
                 asked_nonces.append(c.get("nonce"))
                 confirm[0] = c
+                confirm_at[0] = time.time()
                 log(event="confirm_asked", question=c.get("question"))
                 earcon("needs")
                 out("  " + c.get("question", "") + " (" + (c.get("hint") or "Say yes or no.").lower().rstrip(".") + ")")
@@ -283,9 +314,11 @@ def watch_stop_button():
             hush()                                          # don't go on asking a question that is answered
 
 asked_nonces = []
+confirm_at = [0.0]
 
 def ask(text, source):
     clear_stop()
+    agent_asked[0] = 0.0                    # whatever it asked has its answer now
     if done_here and source != "instant-fallback":
         text = "(Already done for the person just now, without you: " + "; ".join(done_here) + ".)\n" + text
         done_here.clear()
@@ -324,6 +357,7 @@ def read_claude():
             else:
                 busy_now()
             if said and said not in ("-", "…", "..."):
+                agent_asked[0] = time.time() if said.rstrip().endswith("?") else 0.0
                 out("  " + said)
                 if not stop_seen[0]:
                     speak(said)
@@ -349,7 +383,7 @@ def start_ears():
     global ears
     ears = subprocess.Popen(ears_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=OVERLAY_ENV,
                             text=True, bufsize=1)
-    threading.Thread(target=read_ears, args=(ears,), daemon=True).start()
+    threading.Thread(target=keep_going(read_ears), args=(ears,), daemon=True).start()
 
 def stop_ears():
     global ears
@@ -405,6 +439,162 @@ def _transcribe(path, n):
 
 seg_n = [0]
 early_sent = [False]          # this piece's early cut was sent, so its final piece carries only the rest
+early_text = [None]           # the early cut's words when it was not sent: reused when nothing was said after it
+
+# ---- waiting for the rest (18 Dec). People pause in the middle of what they say: to find a word, to breathe, or
+# because speaking takes effort. A pause used to end the request, so "open Wikipedia and search for ... red pandas"
+# went as two requests and slow speech went a word at a time (0 of 21 whole at 0.9 s pauses, 0 of 9 at 0.6 s gaps
+# between words). Now a piece that does not sound finished is held, the next piece is joined to it, and the joined
+# sound is turned into words in one go (whole sentences come out far better than single words). It goes when it
+# sounds finished, or when the person has been quiet for VD_PATIENCE seconds (default 2) after an unfinished piece.
+PATIENCE = float(os.environ.get("VD_PATIENCE", "2"))
+GRACE = float(os.environ.get("VD_GRACE", "0.7"))     # after a short piece that sounds finished ("Scroll down.")
+held = []                     # [(wav path, words)] of the request being said
+held_lock = threading.Lock()
+held_timer = [None]
+
+def word_count(text):
+    return len([w for w in re.findall(r"[\w']+", text.lower()) if w not in ("um", "uh", "erm")])
+
+def choppy(text):
+    """Words said one at a time, with pauses between them: the speech model then ends almost every word with a full
+    stop ("Search. Wikipedia. 4."). That is someone speaking slowly, not several finished sentences."""
+    parts = [p for p in re.split(r"[.!?]+", text) if p.strip()]
+    return len(parts) >= 2 and word_count(text) / len(parts) < 2
+
+agent_asked = [0.0]           # when the agent last ended what it said with a question
+
+def sure_done(text):
+    """Finished, and long enough (or a known instant command) that more is unlikely to follow."""
+    if choppy(text):
+        return False
+    # Just after the agent asked something, a short answer is the whole answer: "Yes.", "Do it.", "The second one."
+    if time.time() - agent_asked[0] < 60 and text.rstrip()[-1:] in ".!?" and not FILLER.match(text):
+        return True
+    if not finished(text):
+        return False
+    if word_count(text) >= 3:
+        return True
+    try:
+        return a.instant != "0" and instant.match(text, APPS) is not None
+    except Exception:
+        return False
+
+def _cancel_held_timer():
+    if held_timer[0] is not None:
+        held_timer[0].cancel()
+        held_timer[0] = None
+
+def _arm_held_timer():
+    """With the lock held: when to send what is held if nothing more is said."""
+    _cancel_held_timer()
+    if not held:
+        return
+    joined = " ".join(t for _, t in held if t)
+    wait = 0.0 if sure_done(joined) else GRACE if finished(joined) and not choppy(joined) else PATIENCE
+    if wait <= 0:
+        threading.Thread(target=flush_held, daemon=True).start()
+    else:
+        held_timer[0] = threading.Timer(wait, flush_held)
+        held_timer[0].daemon = True
+        held_timer[0].start()
+
+def join_wavs(paths, out_path):
+    gap = b"\0\0" * 4000                        # 0.25 s of quiet between pieces
+    frames, params = [], None
+    for p in paths:
+        with wave.open(p) as w:
+            params = params or w.getparams()
+            frames.append(w.readframes(w.getnframes()))
+    with wave.open(out_path, "wb") as w:
+        w.setparams(params)
+        w.writeframes(gap.join(frames))
+
+def flush_held():
+    with held_lock:
+        pieces = held[:]
+        held.clear()
+        _cancel_held_timer()
+    if not pieces:
+        return
+    text = " ".join(t for _, t in pieces if t).strip()
+    for p, _ in pieces:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    if text:
+        words.put(text)
+
+def take_piece(path, text):
+    """A finished piece of sound and its words: held for the rest, or handed on at once."""
+    low = text.lower().strip(" .!?,")
+    # Asleep, only a piece that wakes it is worth waiting on ("Hey Wilco, open Wikipedia and search for ... red
+    # pandas"); anything else is dropped at once, as before.
+    with held_lock:
+        holding = bool(held)
+    asleep_other = asleep.is_set() and not holding and woke(text) is None
+    now = (asleep_other or teach_left[0] > 0 or confirm[0] is not None or low in STOP_WORDS
+           or low.replace(",", "") in STOP_WORDS)
+    if now:
+        if low in STOP_WORDS or low.replace(",", "") in STOP_WORDS:
+            with held_lock:                       # "stop" drops what was being said too
+                dropped = held[:]; held.clear(); _cancel_held_timer()
+            for p, _ in dropped:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        else:
+            flush_held()
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        if text:
+            words.put(text)
+        return
+    with held_lock:
+        if not text and not held:                 # a cough, a click: nothing to wait for
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        if not text:                              # nothing new: wait on as before
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            _arm_held_timer()
+            return
+        before = held[:]
+        held.append((path, text))
+        _cancel_held_timer()
+    if before:
+        # Join the sound and hear it again as one: whole sentences come out far better than their pieces, and the
+        # joined words decide whether to wait on.
+        merged = os.path.join(SPOOL, "joined-%d-%d.wav" % (os.getpid(), int(time.time() * 1000)))
+        t0 = time.time()
+        joined_text = " ".join(t for _, t in before + [(path, text)] if t)
+        try:
+            join_wavs([p for p, _ in before] + [path], merged)
+            seg_n[0] += 1
+            joined_text = transcribe(merged, seg_n[0]) or joined_text
+        except (OSError, wave.Error, EOFError):
+            merged = None
+        log(event="joined", pieces=len(before) + 1, text=joined_text if not asleep.is_set() else "[asleep]",
+            asr_ms=round((time.time() - t0) * 1000))
+        with held_lock:
+            if held[:len(before) + 1] == before + [(path, text)] and merged:
+                for p, _ in held[:len(before) + 1]:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                held[:len(before) + 1] = [(merged, joined_text)]
+    with held_lock:
+        _arm_held_timer()
 
 def read_ears(proc):
     for line in proc.stdout:
@@ -414,10 +604,17 @@ def read_ears(proc):
             out("(microphone: %s)" % m.get("device", "?"))
         elif ev == "asking":
             out("macOS is asking whether this may use the microphone: answer it in the window that just appeared.")
+        elif ev == "muted" or (ev == "end" and not a.feed):
+            talking.clear()
         elif ev == "short":
+            talking.clear()
             log(event="short", loud_ms=m.get("loudMs"))
         elif ev == "speech":
+            talking.set()
             log(event="speech")
+            with held_lock:
+                if held:
+                    _cancel_held_timer()
             if not asleep.is_set():
                 pill(state="busy", status="Hearing you")
         elif ev == "early":
@@ -428,39 +625,70 @@ def read_ears(proc):
                 os.remove(m["path"])
             except OSError:
                 pass
-            yn = yes_or_no(text, confirm[0].get("word", "")) if confirm[0] is not None else None
-            go = finished(text) or yn == "no" or (yn == "yes" and text.rstrip()[-1:] in ".!")
+            c = confirm[0]
+            yn = yes_or_no(text, c.get("word", "")) if c is not None else None
+            with held_lock:
+                holding = bool(held)
+            # A yes is never taken early: "Yes, ... no, wait!" must not place the order (18 Dec). A no can be.
+            go = (sure_done(text) and not holding and not asleep.is_set() and c is None) or yn == "no"
+            early_text[0] = None if go else text
             log(event="early", text=text if not asleep.is_set() else "[asleep, %d chars]" % len(text), sent=go, asr_ms=round((time.time() - t0) * 1000),
                 speech_end=m["at"] - m["silenceMs"] / 1000.0, cut_at=m["at"])
             if go:
                 early_sent[0] = True
                 words.put(text)
         elif ev == "segment":
+            talking.clear()
+            started = m.get("at", time.time()) - m.get("seconds", 0)
+            c = confirm[0]
+            if c is not None and started < confirm_at[0]:
+                # Begun before the question was asked: not an answer to it ("Okay" said to someone else).
+                log(event="before_question", seconds=m.get("seconds"))
+                for f in (m.get("path"), m.get("restPath")):
+                    try:
+                        f and os.remove(f)
+                    except OSError:
+                        pass
+                early_sent[0] = False; early_text[0] = None
+                continue
             seg_n[0] += 1
             t0 = time.time()
             was_early, early_sent[0] = early_sent[0], False
             rest = m.get("restPath")
+            reuse, early_text[0] = early_text[0], None
+            keep = None                                  # the sound this piece's words came from, for joining
             if was_early and m.get("early"):
                 # The sentence already went: only what was said after it (if anything) is new.
                 text = transcribe(rest, seg_n[0]) if rest else ""
+                keep = rest
+            elif m.get("early") and reuse is not None and not m.get("restSpeechMs"):
+                text = reuse                             # nothing was said after the early cut: same words
+                keep = m["path"]
             else:
                 text = transcribe(m["path"], seg_n[0])
+                keep = m["path"]
             for f in (m["path"], rest):
                 try:
-                    f and os.remove(f)
+                    f and f != keep and os.remove(f)
                 except OSError:
                     pass
             if was_early and not text:
                 log(event="rest_none", cut_at=m["at"])
+                if keep:
+                    try:
+                        os.remove(keep)
+                    except OSError:
+                        pass
                 continue
             ended = m["at"] - m["silenceMs"] / 1000.0
             log(event="heard", text=text if not asleep.is_set() else "[asleep, %d chars]" % len(text), seconds=m["seconds"], asr_ms=round((time.time() - t0) * 1000),
                 speech_end=ended, cut_at=m["at"])
-            words.put(text)
+            take_piece(keep, text)
         elif ev == "error":
             out("Listening failed: " + m.get("message", "?"))
             pill(state="warn", status="Not listening")
         elif ev == "end" and a.feed:
+            talking.clear()
             log(event="feed_end")
 
 def handle_words():
@@ -491,8 +719,9 @@ def handle_words():
                 speak("I'm listening.")
                 continue
         low = text.lower().strip(" .!?,")
-        if confirm[0] and text:
-            ans = yes_or_no(text, confirm[0].get("word", ""))
+        c = confirm[0]
+        if c and text:
+            ans = yes_or_no(text, c.get("word", ""))
             if ans:
                 answer_confirm(ans, text); busy_now()
                 if ans == "no" and (low in STOP_WORDS or low.replace(",", "") in STOP_WORDS):
@@ -500,9 +729,10 @@ def handle_words():
                 continue
             log(event="confirm_unclear", text=text)
             out("> " + text + "   (waiting for a yes or no)")
-            speak(confirm[0].get("hint") or "Say yes or no.")
+            speak(c.get("hint") or "Say yes or no.")
             continue
-        if not text or FILLER.match(text):
+        # "Yeah." and "Okay." are filler, except as the answer to a question the agent just asked.
+        if not text or (FILLER.match(text) and not (time.time() - agent_asked[0] < 60 and low in ("yeah", "okay", "ok"))):
             if not busy.is_set():
                 pill(state="ready", status="Listening")
             continue
@@ -519,6 +749,11 @@ def handle_words():
             finish()
         out("> " + text)
         hit = instant.match(text, APPS) if a.instant != "0" and not busy.is_set() else None
+        # "Scroll down." ... "A little more." / "Again.": said after a pause, the second part is about the scroll
+        # just done (18 Dec: it went to the AI as a new request, 6 to 9 s, and often did nothing).
+        if hit is None and a.instant != "0" and not busy.is_set() and last_instant[0] and time.time() - last_instant[0][0] < 15 \
+                and AGAIN.fullmatch(low) and any("scroll" in st for st in last_instant[0][1][1]):
+            hit = last_instant[0][1]
         if hit and run_instant(hit, text):
             continue
         pill(state="busy", status=text[:60])
@@ -538,6 +773,10 @@ while _args:
 APPS = [VD_ARGS[i + 1] for i, k in enumerate(VD_ARGS[:-1]) if k == "--app"] + \
        [VD_ARGS[i + 1].split("=", 1)[1] for i, k in enumerate(VD_ARGS[:-1]) if k == "--pid" and "=" in VD_ARGS[i + 1]]
 
+last_instant = [None]          # (when, hit) of the last instant command that worked
+AGAIN = re.compile(r"(?:and |now |okay |ok )?(?:a (?:little|tiny)(?: bit)?(?: more)?|a bit(?: more)?|more|"
+                   r"some more|again|further|keep going|a little further|a bit further|once more)(?: please)?")
+
 def run_instant(hit, text):
     app, steps, said = hit
     busy_now()
@@ -554,12 +793,19 @@ def run_instant(hit, text):
         done_here.append(f'told them {said} ("{text}")')
         return True
     vd = a.vd or os.path.join(HERE, "vd")
-    r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps),
-                        "--log", os.path.join(HERE, "run", "instant.jsonl")] + (["--no-look"] if said else []),
-                       capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
+    try:
+        r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps),
+                            "--log", os.path.join(HERE, "run", "instant.jsonl")] + (["--no-look"] if said else []),
+                           capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
+        failed, why = r.returncode != 0, r.stdout[-200:]
+    except (subprocess.SubprocessError, OSError) as e:
+        failed, why = True, repr(e)[:200]
     ms = round((time.time() - t0) * 1000)
-    if r.returncode != 0:
-        log(event="instant_failed", text=text, ms=ms, why=r.stdout[-200:])
+    if failed:
+        log(event="instant_failed", text=text, ms=ms, why=why)
+        # The agent takes it from here; some steps may already have run, so it looks before it acts.
+        done_here.append(f'a quick attempt at "{text}" in {app} stopped partway: look at the window before doing anything, '
+                         f'so no step is done twice' + (f" (the answer {quick} was already said out loud)" if quick else ""))
         return False
     if said is None:                                            # a sum: Calculator now shows it
         m = re.search(r'"Edit field" value "([^"]*)"', r.stdout)
@@ -569,6 +815,7 @@ def run_instant(hit, text):
             out("  (Calculator shows " + m.group(1) + ")")
     done_here.append(f'{said.lower() if said[0].isupper() and not said.startswith("It") else said} in {app} ("{text}")')
     log(event="instant", text=text, app=app, said=said, ms=ms)
+    last_instant[0] = (time.time(), hit)
     if quick is None:
         out("  " + said + "  (instant)")
         speak(said + ("" if said.endswith(".") else "."))
@@ -694,8 +941,22 @@ ready = larynx_ready()
 if not ready or ready.get("event") != "ready":
     out("Larynx could not start: " + json.dumps(ready))
     finish()
+def keep_going(fn):
+    """One bad moment (an odd line, a timeout) used to end a listening thread for good, silently, while the pill
+    still said Listening. Now it is logged and the thread carries on."""
+    def run(*args):
+        while True:
+            try:
+                fn(*args)
+                return
+            except Exception as e:
+                log(event="error", where=fn.__name__, why=repr(e)[:300])
+                out("  (" + fn.__name__ + ": " + repr(e)[:120] + "; carrying on)")
+                time.sleep(0.2)
+    return run
+
 for target in (read_claude, handle_words, watch_stop_button, watch_sleep):
-    threading.Thread(target=target, daemon=True).start()
+    threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
 if a.feed or os.environ.get("VD_LISTEN_NOW") == "1":
     set_listening(True)
@@ -715,7 +976,7 @@ try:
         time.sleep(1)
         # Done when nothing is waiting and the agent has been quiet for 5 s (or 90 s have passed).
         give_up = time.time() + 90
-        while time.time() < give_up and (busy.is_set() or not words.empty() or time.time() - last_out[0] < 5):
+        while time.time() < give_up and (busy.is_set() or not words.empty() or held or time.time() - last_out[0] < 5):
             time.sleep(0.2)
         log(event="test_end", pending=pending[0])
         finish()
