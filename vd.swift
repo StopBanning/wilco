@@ -753,6 +753,12 @@ final class Session {
         if looksWeb {
             if !w.hasPrefix("http") { w = "https://" + w }
             let browsers = ["google chrome", "safari", "arc", "firefox", "microsoft edge", "brave browser", "opera", "vivaldi", "orion", "zen"]
+            // In another app (TextEdit, say) with a browser among the chosen apps: the website goes to that browser,
+            // not to the Mac's default one, which may be a browser (or a window) the person never chose.
+            if !shared.isEmpty, !browsers.contains(appName.lowercased()),
+               let b = shared.first(where: { browsers.contains($0.name.lowercased()) }) {
+                if let why = useApp(b.name) { return (why, false) }
+            }
             if !shared.isEmpty, browsers.contains(appName.lowercased()), pid > 0 {
                 // In the browser window in use, by its own keys: `open -a` would hand it to whichever copy of the
                 // browser macOS picks, which may be another window or profile than the one shared.
