@@ -36,12 +36,15 @@ ap.add_argument("--quiet", action="store_true", help="no terminal chatter (tests
 a = ap.parse_args()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Where a run leaves its logs and sound pieces: next to the scripts, or VD_HOME (the Mac app sets it, since an app's
+# own folder is not for writing).
+RUN = os.path.join(os.environ["VD_HOME"], "run") if os.environ.get("VD_HOME") else os.path.join(HERE, "run")
 if not a.log and not a.feed and os.environ.get("VD_NO_LOG") != "1":
     # Live runs are timed by default: run/hear-live.jsonl, on this Mac only (VD_NO_LOG=1 to skip).
-    a.log = os.path.join(HERE, "run", "hear-live.jsonl")
+    a.log = os.path.join(RUN, "hear-live.jsonl")
 LARYNX = os.environ.get("VD_LARYNX") or next((p for p in (os.path.expanduser("~/Applications/Larynx.app/Contents/MacOS/larynx"),
     "/Applications/Larynx.app/Contents/MacOS/larynx") if os.path.exists(p)), "larynx")
-SPOOL = os.path.join(HERE, "run", "ears")
+SPOOL = os.path.join(RUN, "ears")
 os.makedirs(SPOOL, exist_ok=True)
 for f in os.listdir(SPOOL):                      # pieces left by a run that was killed
     if f.endswith(".wav"):
@@ -476,7 +479,7 @@ def sure_done(text):
     if word_count(text) >= 3:
         return True
     try:
-        return a.instant != "0" and instant.match(text, APPS) is not None
+        return a.instant != "0" and instant.match(text, apps_now()) is not None
     except Exception:
         return False
 
@@ -751,7 +754,7 @@ def handle_words():
             pill(state="ready", status="Ended")
             finish()
         out("> " + text)
-        hit = instant.match(text, APPS) if a.instant != "0" and not busy.is_set() else None
+        hit = instant.match(text, apps_now()) if a.instant != "0" and not busy.is_set() else None
         # "Scroll down." ... "A little more." / "Again.": said after a pause, the second part is about the scroll
         # just done (18 Dec: it went to the AI as a new request, 6 to 9 s, and often did nothing).
         if hit is None and a.instant != "0" and not busy.is_set() and last_instant[0] and time.time() - last_instant[0][0] < 15 \
@@ -775,6 +778,21 @@ while _args:
         VD_ARGS.append(k)
 APPS = [VD_ARGS[i + 1] for i, k in enumerate(VD_ARGS[:-1]) if k == "--app"] + \
        [VD_ARGS[i + 1].split("=", 1)[1] for i, k in enumerate(VD_ARGS[:-1]) if k == "--pid" and "=" in VD_ARGS[i + 1]]
+ANY = "--any" in VD_ARGS                 # any app on this Mac (vd refuses terminals and password managers)
+_apps_cache = [0.0, []]
+
+def apps_now():
+    """The apps instant commands may use: the shared ones, or with --any the apps running now (read at most every 5 s)."""
+    if not ANY:
+        return APPS
+    if time.time() - _apps_cache[0] > 5:
+        try:
+            r = subprocess.run([a.vd or os.path.join(HERE, "vd"), "apps"], capture_output=True, text=True, timeout=5)
+            _apps_cache[1] = [l.split("\t")[2] for l in r.stdout.splitlines() if l.count("\t") >= 2]
+        except (subprocess.SubprocessError, OSError):
+            pass
+        _apps_cache[0] = time.time()
+    return _apps_cache[1]
 
 last_instant = [None]          # (when, hit) of the last instant command that worked
 AGAIN = re.compile(r"(?:and |now |okay |ok )?(?:a (?:little|tiny)(?: bit)?(?: more)?|a bit(?: more)?|more|"
@@ -798,7 +816,7 @@ def run_instant(hit, text):
     vd = a.vd or os.path.join(HERE, "vd")
     try:
         r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps),
-                            "--log", os.path.join(HERE, "run", "instant.jsonl")] + (["--no-look"] if said else []),
+                            "--log", os.path.join(RUN, "instant.jsonl")] + (["--no-look"] if said else []),
                            capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
         failed, why = r.returncode != 0, r.stdout[-200:]
     except (subprocess.SubprocessError, OSError) as e:

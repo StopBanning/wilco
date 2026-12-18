@@ -188,7 +188,14 @@ let comboCodes: [String: CGKeyCode] = ["cmd+l": 37, "cmd+t": 17, "cmd+f": 3, "cm
                                        "cmd+7": 26, "cmd+8": 28, "cmd+9": 25]
 let ctrlCodes: [String: (CGKeyCode, CGEventFlags)] = ["ctrl+tab": (48, .maskControl), "ctrl+shift+tab": (48, [.maskControl, .maskShift])]
 
-struct Shared { var name: String; var pid: pid_t?; var byPid = false }   // byPid: that one process, never another of the same name
+struct Shared { var name: String; var pid: pid_t?; var byPid = false }
+/// --any (18 Dec, Colin: "most people let their agents use all apps"): any app on this Mac, opened by name, except the
+/// ones where one misheard word costs too much: terminals (a typed command runs at once) and password managers.
+let anyApp = CommandLine.arguments.contains("--any")
+let neverApps: Set<String> = ["terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper",
+                              "keychain access", "passwords", "1password", "1password 7", "bitwarden", "lastpass", "dashlane",
+                              "keeper password manager", "enpass", "wilco"]
+func neverApp(_ name: String) -> Bool { neverApps.contains(name.lowercased()) }   // byPid: that one process, never another of the same name
 // Pauses, in microseconds. VD_STEP_MS and VD_SETTLE_MS are for measuring; VD_SETTLE_MS=0 means "watch the window".
 let stepPause = UInt32(ProcessInfo.processInfo.environment["VD_STEP_MS"].flatMap { Double($0) } ?? 12) * 1000
 let fixedSettle = UInt32(ProcessInfo.processInfo.environment["VD_SETTLE_MS"].flatMap { Double($0) } ?? 0) * 1000
@@ -203,8 +210,8 @@ final class Session {
     var axOn: Set<pid_t> = []
     let logPath: String?
     init(shared: [Shared], logPath: String?) { self.shared = shared; self.logPath = logPath }
-    var pid: pid_t { shared[current].pid ?? -1 }
-    var appName: String { shared[current].name }
+    var pid: pid_t { shared.isEmpty ? -1 : shared[current].pid ?? -1 }
+    var appName: String { shared.isEmpty ? "no app yet" : shared[current].name }
 
     func log(_ tool: String, _ detail: [String: Any]) {
         guard let path = logPath else { return }
@@ -256,6 +263,21 @@ final class Session {
     }
     /// Switch to another app the person shared, opening it if it is not running. Never an app outside the list.
     func useApp(_ name: String) -> String? {
+        if anyApp, !shared.contains(where: { $0.name.lowercased() == name.lowercased() }) {
+            let found = Session.running(name)
+            let real = found?.localizedName ?? name
+            if neverApp(real) || neverApp(name) {
+                log("use_app", ["asked": name, "refused": "never"])
+                return "Refused: Wilco never uses \(real) (terminals and password managers are the person's alone). Tell the person."
+            }
+            if found == nil {   // not running: is there an app by that name to open?
+                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-Ra", name]
+                p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+                try? p.run(); p.waitUntilExit()
+                if p.terminationStatus != 0 { return "There is no app called \"\(name)\" on this Mac. Use its exact name." }
+            }
+            shared.append(Shared(name: real, pid: found?.processIdentifier))
+        }
         guard let i = shared.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) else {
             log("use_app", ["asked": name, "refused": "not shared"])
             return "Refused: the person has not shared \"\(name)\" with you. Shared apps: \(shared.map(\.name).joined(separator: ", ")). Tell the person; only they can share another app."
@@ -284,6 +306,7 @@ final class Session {
     }
     /// (text, jpeg). The picture is that one window; nothing else on the screen is captured.
     func look() -> (String, Data?)? {
+        if shared.isEmpty { return ("No app chosen yet: give look or do an app's name (any app on this Mac).", nil) }
         if shared[current].pid == nil { shared[current].pid = Session.running(appName)?.processIdentifier }
         guard pid > 0 else { return nil }
         wake(pid)
@@ -298,7 +321,8 @@ final class Session {
         let jpeg = capture(windowID: t.id, size: size)
         let t2 = Date()
         var text = "App: \(appName). Window: \"\(t.title)\". Picture: \(Int(size.width)) x \(Int(size.height)) pixels.\n"
-        if shared.count > 1 { text += "Shared apps: " + shared.enumerated().map { $1.name + ($0 == current ? " (this one)" : "") }.joined(separator: ", ") + ". To act in another, give do its name (do with app and steps).\n" }
+        if anyApp { text += "You may use any app on this Mac except terminals and password managers: give do (or look) its name to switch.\n" }
+        else if shared.count > 1 { text += "Shared apps: " + shared.enumerated().map { $1.name + ($0 == current ? " (this one)" : "") }.joined(separator: ", ") + ". To act in another, give do its name (do with app and steps).\n" }
         var count: [String: Int] = [:]
         for it in items where it.role != "text" { count[it.label.lowercased(), default: 0] += 1 }
         text += "Elements (kind, label, centre point in picture pixels). Name one by its label; an [id] is given only where labels repeat:\n"
@@ -613,7 +637,7 @@ let toolList: [[String: Any]] = [
         "app": ["type": "string", "description": "Optional: a shared app to switch to first, so switching and the steps are one call (no use_app needed when you already know its labels)"],
         "steps": ["type": "array", "items": stepSchema]], "required": ["steps"]]],
     ["name": "use_app",
-     "description": "Switch to another app the person shared (it is opened if needed) and see it. Only apps on the shared list work.",
+     "description": anyApp ? "Switch to any app on this Mac by its name (it is opened if needed) and see it. Terminals and password managers are refused." : "Switch to another app the person shared (it is opened if needed) and see it. Only apps on the shared list work.",
      "inputSchema": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"]]],
 ]
 let serverInstructions =
@@ -663,6 +687,7 @@ func runMCP(_ s: Session) {
                 var steps = a["steps"] as? [[String: Any]] ?? []
                 if steps.isEmpty, let str = a["steps"] as? String, let d = str.data(using: .utf8) { steps = (try? JSONSerialization.jsonObject(with: d) as? [[String: Any]]) ?? [] }
                 if steps.isEmpty { content.append(["type": "text", "text": "do needs a list of steps."]); isError = true; break }
+                if s.shared.isEmpty && ((a["app"] as? String) ?? "").isEmpty { content.append(["type": "text", "text": "Say which app: give do an app's name. Nothing was done."]); isError = true; break }
                 if let app = a["app"] as? String, !app.isEmpty, app.lowercased() != s.appName.lowercased() {
                     if let why = s.useApp(app) { content.append(["type": "text", "text": why + " Nothing was done."]); isError = true; break }
                 }
@@ -1520,7 +1545,7 @@ func sharedArgs() -> [Shared] {
         }
         i += 1
     }
-    if out.isEmpty { FileHandle.standardError.write("need --app \"Name\" or --pid P\n".data(using: .utf8)!); exit(2) }
+    if out.isEmpty && !anyApp { FileHandle.standardError.write("need --app \"Name\", --pid P or --any\n".data(using: .utf8)!); exit(2) }
     return out
 }
 var fixtureDelegate: Fixture?
