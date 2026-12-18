@@ -37,6 +37,19 @@ func claudePath() -> String? {
 func larynxPath() -> String? {
     firstExisting([userHome + "/Applications/Larynx.app/Contents/MacOS/larynx", "/Applications/Larynx.app/Contents/MacOS/larynx"])
 }
+/// macOS 26 and later turn speech into words on the Mac itself (ears --serve), so Larynx is only needed before that.
+var builtInSpeech: Bool { if #available(macOS 26, *) { return true } else { return false } }
+/// Signed in to Claude Code? Only the loggedIn field of `claude auth status` is read; nothing else is kept.
+func claudeSignedIn() -> Bool {
+    guard let c = claudePath() else { return false }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: c); p.arguments = ["auth", "status", "--json"]
+    let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+    var env = ProcessInfo.processInfo.environment; env.removeValue(forKey: "CLAUDECODE"); p.environment = env
+    do { try p.run() } catch { return false }
+    let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+    return ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["loggedIn"] as? Bool ?? false
+}
+var translocated: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
 /// /usr/bin/python3 is only a stand-in until Apple's command line tools are installed.
 func pythonReady() -> Bool {
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["-p"]
@@ -72,6 +85,171 @@ let settingEnv: [(key: String, env: String)] = [
     ("yes", "VD_YES"), ("confirmS", "VD_CONFIRM_S"),
 ]
 let settingFlags: [(key: String, env: String)] = [("glow", "VD_GLOW"), ("sounds", "VD_SOUNDS")]   // on unless turned off
+
+// ---------------------------------------------------------------- the first-run window
+/// One window, every step on it, each turning green by itself (checked every second), so nobody has to come back to a
+/// menu after each one. Steps that download (Apple's tools, Claude Code) come first so they run while the rest is done.
+final class Setup: ObservableObject {
+    struct Step: Identifiable { let id: String; let title: String; let why: String; let button: String; var done: Bool; var busy = false }
+    @Published var steps: [Step] = []
+    var timer: Timer?
+    var signedIn = false, lastSignInCheck = Date.distantPast
+    var installing = false
+    var allDone: Bool { steps.allSatisfy(\.done) }
+    /// "Set up everything": macOS asks for each permission on its own, so the walk opens the next one by itself as soon
+    /// as the one before turns green. It survives Screen Recording's "Quit & Reopen" (kept in the settings).
+    @Published var walking = defaults.bool(forKey: "setupWalking")
+    var waitingOn: String?
+    var onAllDone: (() -> Void)?
+    init() { refresh(); timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() } }
+    func setUpEverything() {
+        walking = true; defaults.set(true, forKey: "setupWalking"); waitingOn = nil
+        // The two downloads start together and run while the permissions are done.
+        for id in ["tools", "claude"] where steps.first(where: { $0.id == id })?.done == false { act(id) }
+        advance()
+    }
+    func advance() {
+        guard walking else { return }
+        if allDone {
+            walking = false; defaults.set(false, forKey: "setupWalking"); waitingOn = nil
+            onAllDone?(); return
+        }
+        if let w = waitingOn, steps.first(where: { $0.id == w })?.done == false { return }   // still on this one
+        // Next: a permission, then the sign-in once Claude Code is there. Downloads are already running.
+        let order = ["move", "mic", "ax", "screen", "signin", "larynx"]
+        guard let next = order.first(where: { id in
+            guard let st = steps.first(where: { $0.id == id }), !st.done else { return false }
+            return id != "signin" || claudePath() != nil
+        }) else { waitingOn = nil; return }
+        waitingOn = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.walking, self.waitingOn == next else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.act(next)
+        }
+    }
+    func refresh() {
+        if !signedIn, Date().timeIntervalSince(lastSignInCheck) > 3 { lastSignInCheck = Date(); signedIn = claudeSignedIn() }
+        var s: [Step] = []
+        if translocated {
+            s.append(Step(id: "move", title: "Move Wilco to Applications", why: "macOS runs apps opened from Downloads in a locked copy, which forgets its permissions.", button: "Move it", done: false))
+        }
+        s.append(Step(id: "tools", title: "Apple's command line tools", why: "Free from Apple; Wilco's listening runs on them. The download takes a few minutes, so it goes first.", button: "Install", done: pythonReady()))
+        s.append(Step(id: "claude", title: "Claude Code", why: "The free app from Anthropic that does the work. Your Claude plan pays for it, not Wilco.", button: installing ? "Installing…" : "Install", done: claudePath() != nil, busy: installing))
+        s.append(Step(id: "signin", title: "Sign in to Claude", why: "Opens your browser to sign in with your own Claude account. Wilco never sees your password.", button: "Sign in", done: claudePath() != nil && signedIn))
+        if !builtInSpeech {
+            s.append(Step(id: "larynx", title: "Larynx", why: "Free; turns your speech into words on this Mac (macOS 26 has this built in).", button: "Get Larynx", done: larynxPath() != nil))
+        }
+        s.append(Step(id: "mic", title: "Microphone", why: "So Wilco can hear you. What you say is turned into words on this Mac.", button: "Allow", done: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized))
+        s.append(Step(id: "ax", title: "Accessibility", why: "So Wilco can press buttons and type for you. Turn Wilco on in the list that opens.", button: "Allow", done: AXIsProcessTrusted()))
+        s.append(Step(id: "screen", title: "Screen Recording", why: "So Wilco can see the window it is working in, and nothing else. Turn Wilco on in the list that opens; if macOS offers Quit & Reopen, choose it and setup carries on.", button: "Allow", done: CGPreflightScreenCaptureAccess()))
+        steps = s
+        advance()
+    }
+    func act(_ id: String) {
+        switch id {
+        case "move": moveToApplications()
+        case "tools":
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["--install"]; try? p.run()
+        case "claude":
+            // Anthropic's own installer (https://claude.ai/install.sh), run as the person, into ~/.local/bin.
+            installing = true; refresh()
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = ["-c", "curl -fsSL https://claude.ai/install.sh | bash"]
+            let log = home + "/install-claude.log"; fm.createFile(atPath: log, contents: nil)
+            if let fh = FileHandle(forWritingAtPath: log) { p.standardOutput = fh; p.standardError = fh }
+            p.terminationHandler = { [weak self] q in DispatchQueue.main.async {
+                self?.installing = false; self?.refresh()
+                if q.terminationStatus != 0 {
+                    let a = NSAlert(); a.messageText = "Claude Code did not install"
+                    a.informativeText = "Check your internet connection and try again. Details are in \(log)."; a.runModal()
+                }
+            } }
+            do { try p.run() } catch { installing = false }
+        case "signin":
+            // Claude's own sign-in, in Terminal so its browser step and messages show. Wilco reads only "signed in: yes or no".
+            let cmd = home + "/sign-in-to-claude.command"
+            try? "#!/bin/zsh\nclear\necho 'Signing in to Claude. Your browser will open: sign in there, then come back to Wilco.'\n\"\(claudePath() ?? "claude")\" auth login\necho\necho 'Done. You can close this window.'\n".write(toFile: cmd, atomically: true, encoding: .utf8)
+            chmod(cmd, 0o755)
+            NSWorkspace.shared.open(URL(fileURLWithPath: cmd))
+            lastSignInCheck = .distantPast
+        case "larynx": NSWorkspace.shared.open(URL(string: "https://github.com/StopBanning/larynx#install")!)
+        case "mic":
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
+            else { openPane("Privacy_Microphone") }
+        case "ax":
+            _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+            openPane("Privacy_Accessibility")
+        case "screen":
+            _ = CGRequestScreenCaptureAccess(); openPane("Privacy_ScreenCapture")
+        default: break
+        }
+    }
+    func openPane(_ pane: String) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!) }
+    func moveToApplications() {
+        let dest = "/Applications/Wilco.app"
+        do {
+            if fm.fileExists(atPath: dest) { try fm.trashItem(at: URL(fileURLWithPath: dest), resultingItemURL: nil) }
+            try fm.copyItem(atPath: Bundle.main.bundlePath, toPath: dest)
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-n", dest]; try p.run()
+            NSApp.terminate(nil)
+        } catch {
+            let a = NSAlert(); a.messageText = "Drag Wilco into Applications"
+            a.informativeText = "Wilco could not move itself (\(error.localizedDescription)). In Finder, drag Wilco into the Applications folder, then open it from there."
+            a.runModal()
+        }
+    }
+}
+
+struct SetupView: View {
+    @ObservedObject var setup: Setup
+    let start: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Set up Wilco").font(.title2.bold())
+                    Text("A few minutes, once. Each step turns green by itself.").foregroundStyle(.secondary)
+                }
+            }
+            ForEach(Array(setup.steps.enumerated()), id: \.element.id) { i, st in
+                HStack(alignment: .top, spacing: 12) {
+                    ZStack {
+                        Circle().fill(st.done ? Color.green : Color.secondary.opacity(0.18)).frame(width: 26, height: 26)
+                        if st.done { Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(.white) }
+                        else { Text("\(i + 1)").font(.system(size: 13, weight: .semibold)) }
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(st.title).font(.headline)
+                        Text(st.why).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if st.done { Text("Done").foregroundStyle(.green).font(.callout.weight(.semibold)).padding(.top, 3) }
+                    else if st.busy { ProgressView().controlSize(.small).padding(.top, 3) }
+                    else { Button(st.button) { setup.act(st.id) }.controlSize(.large) }
+                }
+                .accessibilityElement(children: .combine)
+            }
+            Divider()
+            HStack {
+                Text(setup.allDone ? "All set. Wilco may use any app except terminals and password managers, and asks before it buys, sends or deletes."
+                     : setup.walking ? "Each step opens by itself when the one before is done. Turn Wilco on in each list that opens."
+                     : "One button does it all: each step opens by itself, one after another. Or press a step's own button.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if setup.allDone {
+                    Button("Start Wilco") { start() }.keyboardShortcut(.defaultAction).controlSize(.large)
+                } else {
+                    Button(setup.walking ? "Setting up…" : "Set up everything") { setup.setUpEverything() }
+                        .keyboardShortcut(.defaultAction).controlSize(.large).disabled(setup.walking)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+    }
+}
 
 // ---------------------------------------------------------------- the Settings window
 struct SettingsView: View {
@@ -217,7 +395,10 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, let s = note.object as? String, let d = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] else { return }
             if let st = d["status"] as? String, !st.isEmpty, d["level"] == nil { self.setStatus(st) }
         }
-        if !missing().isEmpty { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.welcome() } }
+        if translocated || !missing().isEmpty || !defaults.bool(forKey: "setUp") || defaults.bool(forKey: "setupWalking") {
+            defaults.set(true, forKey: "setUp")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.welcome() }
+        }
     }
 
     func setStatus(_ s: String) {
@@ -303,7 +484,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.isEnabled = Bundle.main.bundleIdentifier != nil
         menu.addItem(login)
         add(menu, "Settings…", #selector(showSettings), key: ",")
-        add(menu, "Check setup…", #selector(welcome))
+        add(menu, "Setup…", #selector(welcome))
         add(menu, "Show what it heard (log)", #selector(openLog))
         menu.addItem(.separator())
         add(menu, "Quit Wilco", #selector(quit), key: "q")
@@ -335,7 +516,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.openSettings("Privacy_ScreenCapture")
             })
         }
-        if larynxPath() == nil {
+        if !builtInSpeech && larynxPath() == nil {
             out.append(Need(what: "Larynx", fix: "free, turns your speech into words on this Mac") {
                 NSWorkspace.shared.open(URL(string: "https://github.com/StopBanning/larynx/releases/latest")!)
             })
@@ -344,6 +525,9 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             out.append(Need(what: "Claude Code", fix: "does the work; signs in with your Claude account") {
                 NSWorkspace.shared.open(URL(string: "https://docs.claude.com/en/docs/claude-code/setup")!)
             })
+        }
+        if claudePath() != nil && !claudeSignedIn() {
+            out.append(Need(what: "Sign in to Claude", fix: "with your own Claude account") { self.welcome() })
         }
         if !pythonReady() {
             out.append(Need(what: "Apple's command line tools", fix: "Wilco's listening runs on them") {
@@ -356,31 +540,21 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!)
     }
 
+    var setupWindow: NSWindow?
+    var setupModel: Setup?
     @objc func welcome() {
+        if setupWindow == nil {
+            let m = Setup(); setupModel = m
+            m.onAllDone = { [weak self] in self?.setupWindow?.close(); self?.start() }
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(setup: m) { [weak self] in
+                self?.setupWindow?.close(); self?.start()
+            }))
+            w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
+            setupWindow = w
+        }
+        setupModel?.refresh()
         NSApp.activate(ignoringOtherApps: true)
-        let needs = missing()
-        let a = NSAlert()
-        a.icon = NSApp.applicationIconImage
-        if needs.isEmpty && (anyApp || !chosenApps.isEmpty) {
-            a.messageText = "Wilco is ready"
-            a.informativeText = (anyApp ? "It may use any app except terminals and password managers" : "It may use: " + chosenApps.joined(separator: ", ")) + ".\n\nChoose Start listening in the menu bar, then just talk. When you pause, what you said is sent. Say \u{201C}stop\u{201D} at any time. Anything that spends, sends or deletes waits for your yes."
-            a.addButton(withTitle: run == nil ? "Start listening" : "OK"); a.addButton(withTitle: "Close")
-            if a.runModal() == .alertFirstButtonReturn && run == nil { start() }
-            return
-        }
-        if let n = needs.first {
-            a.messageText = needs.count == 1 ? "One thing before Wilco can work" : "\(needs.count) things before Wilco can work"
-            a.informativeText = needs.map { "\u{2022} \($0.what): \($0.fix)" }.joined(separator: "\n")
-                + "\n\nNext: \(n.what). Come back to this from the menu bar (Check setup…) after each one."
-            a.addButton(withTitle: "Set up \(n.what)"); a.addButton(withTitle: "Later")
-            if a.runModal() == .alertFirstButtonReturn { n.act() }
-            return
-        }
-        a.messageText = "Which apps may Wilco use?"
-        a.informativeText = "Wilco only touches the apps you choose, under \u{201C}Apps Wilco may use\u{201D} in its menu. Pick one or two to start, for example your web browser."
-        a.addButton(withTitle: "OK")
-        a.runModal()
-        item.button?.performClick(nil)
+        setupWindow?.center(); setupWindow?.makeKeyAndOrderFront(nil)
     }
 
     // ---- choices
@@ -456,7 +630,12 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func start() {
         guard run == nil else { return }
         let needs = missing()
-        if !needs.isEmpty || (!anyApp && chosenApps.isEmpty) { welcome(); return }
+        if !needs.isEmpty { welcome(); return }
+        if !anyApp && chosenApps.isEmpty {
+            let a = NSAlert(); a.messageText = "Choose an app first"
+            a.informativeText = "Wilco is set to use only the apps you choose. Pick some under \u{201C}Apps Wilco may use\u{201D} in its menu, or turn on Any app."
+            a.runModal(); item.button?.performClick(nil); return
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = [helpers + "/talk.sh"] + (anyApp ? [] : chosenApps)
@@ -520,18 +699,25 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-if CommandLine.arguments.contains("--check") {
+if let i = CommandLine.arguments.firstIndex(of: "--check-file"), i + 1 < CommandLine.arguments.count {
+    // open Wilco.app --args --check-file f: the same report, written to a file, as the app (not the terminal) sees it.
+    freopen(CommandLine.arguments[i + 1], "w", stdout)
+}
+if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("--check-file") {
     // Wilco --check: what is missing, in words, and nothing on screen (for tests and for help by email).
     print("helpers: \(helpers)")
     print("home: \(home)")
     print("claude: \(claudePath() ?? "missing")")
-    print("larynx: \(larynxPath() ?? "missing")")
+    print("speech: \(builtInSpeech ? "built into macOS" : larynxPath() ?? "missing: Larynx")")
+    print("signed in to Claude: \(claudeSignedIn() ? "yes" : "no")")
+    print("translocated: \(translocated ? "yes" : "no")")
     print("python: \(pythonReady() ? "ready" : "missing")")
     print("microphone: \(["not asked", "restricted", "denied", "allowed"][AVCaptureDevice.authorizationStatus(for: .audio).rawValue])")
     print("accessibility: \(AXIsProcessTrusted() ? "allowed" : "not allowed")")
     print("screen recording: \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")")
     print("apps: \(chosenApps.joined(separator: ", "))")
     print("good voices: \(goodVoices().joined(separator: ", "))")
+    fflush(stdout)
     exit(0)
 }
 let app = NSApplication.shared

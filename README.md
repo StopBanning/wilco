@@ -15,35 +15,53 @@ because there is no "us" to have an account with.
 
 ## What it costs
 
-Wilco itself costs nothing. Your words are turned into text on your Mac, by Larynx (free, offline). The thinking is
+Wilco itself costs nothing. Your words are turned into text on your Mac: by Larynx (free, offline) if you have it, otherwise by the Mac's own speech recognition (macOS 26 and later). The thinking is
 done by Claude Code on your own Claude plan. Claude Code needs a paid plan (Pro or higher); the Free plan does not
 include it. One request is usually a few seconds of the model's time. Wilco falls asleep when it hears speech that
 isn't meant for it, such as a meeting, so it doesn't spend your plan on that.
 
 ## What you need
 
-- A Mac with macOS 26 or later (older versions work but get a plain dark pill instead of the glass one).
-- [Larynx](https://github.com/StopBanning/larynx), installed in Applications. Wilco uses its speech engine.
-- [Claude Code](https://claude.com/claude-code), signed in on a paid plan, with `claude` on your PATH.
-- Xcode's command line tools, to build the two small helpers: `xcode-select --install`.
+- A Mac with macOS 26 or later. macOS 14 and 15 work too, with [Larynx](https://github.com/StopBanning/larynx) for
+  the speech, and a plain dark pill instead of the glass one.
+- A Claude plan that includes Claude Code (Pro or higher).
 
-## Set up
+## Install
+
+1. Download **Wilco.zip** from the [latest release](https://github.com/StopBanning/wilco/releases/latest) and open it.
+2. Drag **Wilco** into your Applications folder, then open it.
+3. Wilco isn't signed by Apple yet, so the first time macOS says it can't check it. Open **System Settings > Privacy &
+   Security**, scroll down, and choose **Open Anyway** next to Wilco.
+4. The **Set up Wilco** window lists everything it needs, each with one button: Apple's free command line tools,
+   Claude Code and your Claude sign-in, then three permissions (Microphone, Accessibility, Screen Recording). Each
+   step turns green by itself. When they are all green, press **Start Wilco**.
+
+Wilco then lives in the menu bar (the W mark, filled while it listens). Its menu starts, pauses and stops listening,
+and **Settings…** changes its name, voice, model, how patiently it listens, the pill's look and more. **Setup…** brings
+the setup window back, for example after a macOS update asks for permissions again.
+
+### From the source
 
 ```bash
 git clone https://github.com/StopBanning/wilco.git && cd wilco && ./build.sh
+./make-app.sh    # builds dist/Wilco.app and dist/Wilco.zip
 ```
 
-The first time it runs, macOS asks for three permissions for the app you start it from (Terminal, for example):
-Microphone, Accessibility (to press and type) and Screen Recording (to see the app's window). Grant them in System
-Settings > Privacy & Security.
+Or run it from the terminal without the app: `./listen.sh` (below). Then macOS asks for the three permissions for the
+app you start it from (Terminal, for example).
 
 ## Use it
 
+From the menu bar, or from the terminal:
+
 ```bash
-./listen.sh "Google Chrome" "Calculator"
+VD_ANY=1 ./listen.sh                       # any app
+./listen.sh "Google Chrome" "Calculator"   # only these apps
 ```
 
-Name the apps Wilco may use. It cannot touch any other app, and it cannot add one itself.
+By default Wilco may use any app, opening it by name when you ask, except terminals and password managers, which it
+always refuses. Or name the apps it may use (in the menu, untick Any app and choose them): then it cannot touch any
+other app, and it cannot add one itself.
 
 Then talk. When you pause, what you said is sent. If it sounds unfinished ("open Wikipedia and search for..."), it waits
 a moment for the rest, so you can stop to find a word or take a breath. A small pill at the top of the screen shows that it heard you, what
@@ -62,7 +80,8 @@ it is doing, and its answer. Answers are also read out loud.
 
 ## Safety
 
-- It only uses the apps you named when you started it.
+- It never touches terminals (where one misheard word would run a command) or password managers. With a list of apps,
+  it touches only those.
 - Anything that spends, sends or deletes waits for your yes: it asks out loud and on screen, and nothing happens
   until you say "yes" or press Yes. Silence, "no" or "stop" means it isn't done. `VD_YES=named` makes you name the
   action ("yes, delete") instead of a plain "yes".
@@ -72,7 +91,7 @@ it is doing, and its answer. Answers are also read out loud.
 
 ## Privacy
 
-- Your voice never leaves your Mac. Each piece of sound is turned into text by Larynx and deleted at once.
+- Your voice never leaves your Mac. Each piece of sound is turned into text on the Mac (Larynx, or macOS's own recognizer) and deleted at once.
 - What you say goes to Claude, through Claude Code, only while Wilco is awake. Asleep, nothing is sent anywhere: it
   only listens on your Mac for "Hey Wilco".
 - It keeps a timing log of each request on your Mac (`run/hear-live.jsonl`). `VD_NO_LOG=1` turns it off.
