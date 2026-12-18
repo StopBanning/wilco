@@ -27,9 +27,10 @@ let pauseMs = Int(opt("--pause") ?? "800") ?? 800        // this much quiet ends
 // and keep listening. The listener sends it if it reads as a finished sentence; if it was sent, the final piece
 // carries only what came after it ("rest"). 0 = off.
 let earlyMs = Int(opt("--early") ?? "0") ?? 0
-let startMs = 120                                        // this much sound starts one
+let startMs = 80                                         // this much sound, within startWindowMs, starts one
+let startWindowMs = 120                                  // (18 Dec: was 120 ms with no dip allowed; a soft "Yes." was never heard)
 let preRollMs = 250                                      // kept from just before the sound started
-let minSpeechMs = 120                                    // as much as starts a piece: a soft "Stop." has ~0.15 s of loud sound; a cough is dropped later as empty or filler
+let minSpeechMs = 80                                     // as much as starts a piece: a soft "Stop." has ~0.15 s of loud sound; a cough is dropped later as empty or filler
 let maxPieceMs = 30_000                                  // a piece never runs longer than this
 let outDir = opt("--out") ?? NSTemporaryDirectory()
 try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
@@ -40,6 +41,7 @@ final class Cutter {
     var floor: Float = 0.003            // the room's quiet level, moved slowly
     var inSpeech = false
     var loudRun = 0, quietRun = 0, speechFrames = 0
+    var recent: [Bool] = []             // loud or not, for the last startWindowMs
     var ring: [Float] = []              // the last preRollMs of sound, while nothing is being kept
     var piece: [Float] = []
     var count = 0
@@ -67,14 +69,18 @@ final class Cutter {
             DistributedNotificationCenter.default().postNotificationName(Notification.Name(overlayName), object: "{\"level\":\(rms)}", userInfo: nil, deliverImmediately: true)
         }
         // Speech is well above the floor and above an absolute minimum; the floor follows quiet stretches only.
-        let loud = rms > max(floor * 3.2, 0.006)
+        // 18 Dec: 2.8x and 0.004 (were 3.2x and 0.006). Measured on recorded short answers made 26 dB quieter over
+        // light room noise: a soft "Yes." peaked at 0.0069 and "Stop." at 0.0056, so the old minimum missed them.
+        let loud = rms > max(floor * 2.8, 0.004)
         if !loud { floor = floor * 0.995 + rms * 0.005; floor = max(0.0008, min(floor, 0.05)) }
         if !inSpeech {
             ring.append(contentsOf: f)
             if ring.count > Int(rate) * preRollMs / 1000 { ring.removeFirst(ring.count - Int(rate) * preRollMs / 1000) }
-            loudRun = loud ? loudRun + 1 : 0
-            if loudRun * 10 >= startMs {
-                inSpeech = true; piece = ring; ring = []; quietRun = 0; speechFrames = loudRun
+            recent.append(loud)
+            if recent.count > startWindowMs / 10 { recent.removeFirst() }
+            loudRun = recent.filter { $0 }.count                 // loud frames in the window: a short dip no longer resets it
+            if loud && loudRun * 10 >= startMs {
+                inSpeech = true; piece = ring; ring = []; quietRun = 0; speechFrames = loudRun; recent = []
                 say(["event": "speech"])
             }
             return
@@ -91,7 +97,7 @@ final class Cutter {
     }
     func close() {
         guard inSpeech else { return }
-        inSpeech = false; loudRun = 0
+        inSpeech = false; loudRun = 0; recent = []
         // Keep a little of the quiet at the end; the speech model likes a clean stop.
         let keepTail = Int(rate) * 300 / 1000
         let trailing = quietRun * frame
@@ -105,7 +111,7 @@ final class Cutter {
         piece = []; speechFrames = 0; quietRun = 0; earlyAt = nil; speechAtEarly = 0
     }
     func setMuted(_ m: Bool) {
-        if m { close(); ring = []; loudRun = 0 }
+        if m { close(); ring = []; loudRun = 0; recent = [] }
         muted = m
         say(["event": m ? "muted" : "listening"])
     }
@@ -219,9 +225,31 @@ guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
     say(["event": "error", "message": "no microphone permission for the app this was started from (System Settings > Privacy & Security > Microphone)"]); exit(3)
 }
 let engine = AVAudioEngine()
-let input = engine.inputNode
-let format = input.outputFormat(forBus: 0)
-input.installTap(onBus: 0, bufferSize: 1600, format: format) { buf, _ in audioQueue.async { feeder.take(buf) } }
-do { try engine.start() } catch { say(["event": "error", "message": "the microphone would not start: \(error.localizedDescription)"]); exit(4) }
+func startMicrophone() -> Error? {
+    let input = engine.inputNode
+    input.removeTap(onBus: 0)
+    let format = input.outputFormat(forBus: 0)
+    input.installTap(onBus: 0, bufferSize: 1600, format: format) { buf, _ in audioQueue.async { feeder.take(buf) } }
+    do { try engine.start() } catch { return error }
+    return nil
+}
+if let error = startMicrophone() { say(["event": "error", "message": "the microphone would not start: \(error.localizedDescription)"]); exit(4) }
 say(["event": "ready", "source": "microphone", "pauseMs": pauseMs, "device": AVCaptureDevice.default(for: .audio)?.localizedName ?? "?"])
+// 18 Dec: AirPods connecting, or another microphone becoming the default, stops the audio engine, and nothing said
+// so: Wilco went deaf while the pill still said Listening. Start again on the new microphone, or say it failed.
+NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in
+    audioQueue.sync { cutter.close(); feeder.converter = nil; feeder.carry = [] }
+    engine.stop()
+    var lastError: Error?
+    for attempt in 0..<5 {
+        if attempt > 0 { Thread.sleep(forTimeInterval: 0.4) }        // a new device can take a moment to settle
+        lastError = startMicrophone()
+        if lastError == nil { break }
+    }
+    if let error = lastError {
+        say(["event": "error", "message": "the microphone changed and would not start again: \(error.localizedDescription)"])
+    } else {
+        say(["event": "ready", "source": "microphone", "pauseMs": pauseMs, "device": AVCaptureDevice.default(for: .audio)?.localizedName ?? "?", "restarted": true])
+    }
+}
 RunLoop.main.run()
