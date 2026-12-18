@@ -351,7 +351,8 @@ def read_claude():
             pending[0] = 0
             busy.clear()
             said = (m.get("result") or "").strip()
-            log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0])
+            log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
+                cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
             if said in ("-", "…", "...", ""):
                 if not stop_seen[0]:
                     ignored_run[0] += 1
@@ -417,9 +418,18 @@ UNFINISHED = {"and", "then", "so", "but", "or", "to", "the", "a", "an", "um", "u
 # longer sentence cut at a hesitation ("Um, what's, ... sixteen times three?"), not a request: it never goes early.
 OPENERS = {"what", "what's", "whats", "how", "how's", "why", "where", "where's", "who", "who's", "which", "when",
            "wait", "huh", "hmm", "hey", "so", "can", "could", "would", "will", "do", "does", "is", "are"}
+# "First name Sam. Last name." | "Rivera": a field's name said alone is followed by what goes in it (18 Dec: the
+# form got "Sam", then a question, because "Last name." was sent before "Rivera" came).
+FIELD_NAME = re.compile(r"(?:(?:first|last|full|middle|user) ?name|e-?mail(?: address)?|(?:home |street |current )?address"
+                        r"|(?:phone|mobile|cell)(?: number)?|city|state|county|country|zip(?: code)?|post ?code"
+                        r"|date of birth|birthday|subject|title|company|message)\W*$", re.I)
+def names_a_field(text):
+    last = re.split(r"(?<=[.?!])\s+", text.strip())[-1]
+    return word_count(last) <= 3 and FIELD_NAME.fullmatch(last.strip()) is not None
+
 def finished(text):
     t = text.strip()
-    if not t or FILLER.match(t) or t[-1] not in ".?!":
+    if not t or FILLER.match(t) or t[-1] not in ".?!" or names_a_field(t):
         return False
     ws = [re.sub(r"[^\w']", "", w.lower()) for w in t.split()]
     ws = [w for w in ws if w not in ("um", "uh", "erm", "")]
@@ -478,7 +488,7 @@ agent_asked = [0.0]           # when the agent last ended what it said with a qu
 
 def sure_done(text):
     """Finished, and long enough (or a known instant command) that more is unlikely to follow."""
-    if choppy(text):
+    if choppy(text) or names_a_field(text):
         return False
     # Just after the agent asked something, a short answer is the whole answer: "Yes.", "Do it.", "The second one."
     if time.time() - agent_asked[0] < 60 and text.rstrip()[-1:] in ".!?" and not FILLER.match(text):
@@ -505,7 +515,7 @@ def _arm_held_timer():
     joined = " ".join(t for _, t in held if t)
     # A reply of one or two words with an end mark ("No.", "Do it.") is short, not cut off: the grace, not the
     # 2 s wait (18 Dec: those words are on the unfinished and opener lists, which are for longer sentences).
-    short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?"
+    short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?" and not names_a_field(joined)
     wait = 0.0 if sure_done(joined) else GRACE if (finished(joined) or short_reply) and not choppy(joined) else PATIENCE
     if wait <= 0:
         threading.Thread(target=flush_held, daemon=True).start()
@@ -778,6 +788,13 @@ def handle_words():
         if hit is None and a.instant != "0" and not busy.is_set() and last_instant[0] and time.time() - last_instant[0][0] < 15 \
                 and AGAIN.fullmatch(low) and any("scroll" in st for st in last_instant[0][1][1]):
             hit = last_instant[0][1]
+        # "Go to openstreetmap.org." ... "Search for the Golden Gate Bridge.": that site's own search, by the AI, not
+        # a Google search in a new tab (18 Dec: the map site was left behind).
+        li = last_instant[0]
+        if hit and hit[2].startswith("Searched Google") and not re.search(r"\bgoogle\b", low) and li \
+                and time.time() - li[0] < 600 and li[1][2].startswith("Opened ") and li[1][2] != "Opened a new tab" \
+                and "google." not in li[1][2]:
+            hit = None
         if hit and run_instant(hit, text):
             continue
         pill(state="busy", status=text[:60])

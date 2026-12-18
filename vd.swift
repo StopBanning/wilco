@@ -172,7 +172,7 @@ func capture(windowID: CGWindowID, size: CGSize) -> Data? {
 // ---------------------------------------------------------------- one session = the apps the person shared
 // Words that spend, send or delete: they wait for the person's yes (or are refused when no one can be asked).
 let askFirst = try! NSRegularExpression(
-    pattern: "\\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|subscribe|unsubscribe|send|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
+    pattern: "\\b(delete|erase|remove|uninstall|trash|empty|discard|archive|buy|pay|purchase|order|subscribe|unsubscribe|send|submit|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
     options: [.caseInsensitive])
 let composeWords = try! NSRegularExpression(pattern: "\\b(message|reply|comment|compose|chat|write|post|tweet|email|mail|say something|send)\\b", options: [.caseInsensitive])
 let closeWords = try! NSRegularExpression(pattern: "\\b(quit|close|shut down|restart|force quit|log out|lock screen|sleep)\\b", options: [.caseInsensitive])
@@ -513,7 +513,7 @@ final class Session {
             landed = (attr(item.el, kAXValueAttribute) as? String) == text
         }
         if !ok || !landed {  // the field did not take it: select what is there and type it key by key
-            _ = key("cmd+a"); usleep(60_000); typeKeys(text); how = "keys"
+            _ = key("cmd+a"); usleep(60_000); keyboardHere(); typeKeys(text); how = "keys"
             var now = ""
             for _ in 0..<8 { usleep(60_000); now = (attr(item.el, kAXValueAttribute) as? String) ?? ""; if now == text { break } }
             ok = now == text || now.hasSuffix(text) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
@@ -562,6 +562,7 @@ final class Session {
                 return (why, false)
             }
         }
+        keyboardHere()
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
             e?.flags = flags
@@ -643,6 +644,7 @@ final class Session {
     /// without opening the menu. Most things a person does with the mouse have a menu command.
     func postKey(_ code: CGKeyCode) { for d in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: d)?.postToPid(pid) } }
     func menu(_ asked: String) -> (String, Bool) {
+        keyboardHere()   // a background app's menus grey out: they act on the front window
         let app = AXUIElementCreateApplication(pid)
         guard let bar = attr(app, kAXMenuBarAttribute) else { return ("\(appName) has no menu bar", false) }
         let want = asked.split(separator: ">").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
@@ -865,6 +867,26 @@ final class Session {
     }
     /// A real mouse event lands on whatever window is on top at that point, so before one is sent the app is brought
     /// to the front (through accessibility, which works from the background) and the point is checked to be its own.
+    /// Keys go to the app in front: macOS drops most key presses sent to an app behind others, and its menus grey
+    /// out (18 Dec: typing "hello world" into a background TextEdit gave "he", and Select All and Undo did nothing).
+    /// So before keys or a menu choice, the app the person is working in comes to the front, as it would for them.
+    @discardableResult
+    func keyboardHere() -> Bool {
+        // Asked of Accessibility, not NSWorkspace: a command-line run has no run loop, so NSWorkspace never sees
+        // the change (18 Dec: TextEdit came to the front but the wait ran out, and the keys went too soon).
+        func frontPid() -> pid_t? {
+            guard let f = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) else { return nil }
+            var p: pid_t = 0
+            return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
+        }
+        if frontPid() == pid { return true }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let t = targetWindow(pid: pid) { AXUIElementPerformAction(t.ax, kAXRaiseAction as CFString) }
+        for _ in 0..<12 { usleep(50_000); if frontPid() == pid { usleep(120_000); return true } }
+        log("keyboard", ["front": false])
+        return false
+    }
     func frontAt(_ at: CGPoint) -> Bool {
         func owner() -> pid_t? {
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -953,6 +975,7 @@ final class Session {
                 return ("Refused: the box with the keyboard is a password field. The person types passwords themselves.", false)
             }
         }
+        keyboardHere()
         typeKeys(text)
         log("type", ["where": "focused", "chars": text.count])
         return ("typed \(text.count) characters where the keyboard is", true)
