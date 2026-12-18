@@ -380,7 +380,7 @@ larynx = subprocess.Popen(SPEECH_CMD, stdin=subprocess.PIPE, stdout=subprocess.P
                           stderr=subprocess.DEVNULL, text=True, bufsize=1)
 ears_cmd = [a.ears or os.path.join(HERE, "ears"), "--pause", a.pause, "--early", a.early, "--out", SPOOL]
 if a.feed:
-    ears_cmd += ["--feed", a.feed, "--pace"]
+    ears_cmd += ["--feed-dir", a.feed] if os.path.isdir(a.feed) else ["--feed", a.feed, "--pace"]
 OVERLAY_ENV = dict(os.environ, VD_OVERLAY=a.overlay_id) if a.overlay_id else None   # the pill's waveform and pointer
 ears = None                      # runs only while listening, so the microphone is closed the rest of the time
 listening = threading.Event()
