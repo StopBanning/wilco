@@ -8,6 +8,7 @@
 // The pause rule is plain sound level against a moving floor.
 import AVFoundation
 import Foundation
+import Speech
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let args = CommandLine.arguments
@@ -181,6 +182,59 @@ let feeder = Feeder()
 let audioQueue = DispatchQueue(label: "ears")   // the cutter is touched only from here
 
 
+if args.contains("--serve") {
+  if #unavailable(macOS 26) { say(["event": "error", "message": "speech to text needs macOS 26 or later; install Larynx"]); exit(5) }
+  if #available(macOS 26, *) {
+    // ears --serve (18 Dec): speech to text with the Mac's own on-device recognizer (SpeechAnalyzer, macOS 26+), so
+    // Wilco needs no other app. The same JSON lines as `larynx serve`: {"cmd":"transcribe","path":...,"id":n} in,
+    // {"id":n,"text":...} out. The English model is part of macOS; if it is missing it is downloaded once.
+    let locale = Locale(identifier: ProcessInfo.processInfo.environment["VD_LOCALE"] ?? "en-US")
+    let ready = DispatchSemaphore(value: 0)
+    var failure: String?
+    Task {
+        do {
+            let probe = SpeechTranscriber(locale: locale, preset: .transcription)
+            if let req = try await AssetInventory.assetInstallationRequest(supporting: [probe]) {
+                say(["event": "installing", "what": "the Mac's English speech model"])
+                try await req.downloadAndInstall()
+            }
+        } catch { failure = "\(error)" }
+        ready.signal()
+    }
+    ready.wait()
+    if let f = failure { say(["event": "error", "message": "speech recognition is not available: \(f)"]); exit(5) }
+    say(["event": "ready", "engine": "apple"])
+    while let line = readLine() {
+        guard let d = line.data(using: .utf8), let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let path = m["path"] as? String else { continue }
+        let id = m["id"] ?? 0
+        let done = DispatchSemaphore(value: 0)
+        var text = "", err: String?
+        let t0 = Date()
+        Task {
+            do {
+                let tr = SpeechTranscriber(locale: locale, preset: .transcription)
+                let analyzer = SpeechAnalyzer(modules: [tr])
+                let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+                async let words: String = {
+                    var s = ""
+                    for try await r in tr.results { s += String(r.text.characters) }
+                    return s
+                }()
+                if let last = try await analyzer.analyzeSequence(from: file) { try await analyzer.finalizeAndFinish(through: last) }
+                else { await analyzer.cancelAndFinishNow() }
+                text = try await words
+            } catch { err = "\(error)" }
+            done.signal()
+        }
+        done.wait()
+        var out: [String: Any] = ["id": id, "text": text.trimmingCharacters(in: .whitespaces), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+        if let e = err { out["error"] = e }
+        say(out)
+    }
+    exit(0)
+  }
+}
 if args.contains("--status") {
     // Never prompts: only reads what macOS already decided for the app this was started from.
     print(["notDetermined", "restricted", "denied", "authorized"][AVCaptureDevice.authorizationStatus(for: .audio).rawValue],

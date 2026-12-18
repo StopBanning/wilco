@@ -372,7 +372,11 @@ def read_claude():
     os._exit(0)
 
 # ---- the ears and the words
-larynx = subprocess.Popen([LARYNX, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+# Speech to text: Larynx when it is installed (VD_SPEECH=larynx), else the Mac's own recognizer inside ears
+# (VD_SPEECH=apple): nothing else to install.
+SPEECH = os.environ.get("VD_SPEECH") or ("larynx" if os.path.exists(LARYNX) else "apple")
+SPEECH_CMD = [LARYNX, "serve"] if SPEECH == "larynx" else [a.ears or os.path.join(HERE, "ears"), "--serve"]
+larynx = subprocess.Popen(SPEECH_CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, bufsize=1)
 ears_cmd = [a.ears or os.path.join(HERE, "ears"), "--pause", a.pause, "--early", a.early, "--out", SPOOL]
 if a.feed:
@@ -407,7 +411,8 @@ def larynx_ready():
 # Early send: a piece cut after a short quiet goes at once only when it reads as a finished sentence.
 UNFINISHED = {"and", "then", "so", "but", "or", "to", "the", "a", "an", "um", "uh", "with", "of", "for", "because",
               "like", "plus", "minus", "times", "divided", "by", "into", "on", "in", "at", "my", "your", "is", "no",
-              "what's", "whats", "it's", "and,", "if", "that", "this", "open", "go", "search"}
+              "what's", "whats", "it's", "and,", "if", "that", "this", "open", "go", "search",
+              "says", "say", "called", "named", "labeled", "labelled", "titled"}   # "the button that says ... Place order"
 # A very short piece that opens with a question word ("What?", "How?", "Wait,") is almost always the start of a
 # longer sentence cut at a hesitation ("Um, what's, ... sixteen times three?"), not a request: it never goes early.
 OPENERS = {"what", "what's", "whats", "how", "how's", "why", "where", "where's", "who", "who's", "which", "when",
@@ -463,7 +468,11 @@ def choppy(text):
     """Words said one at a time, with pauses between them: the speech model then ends almost every word with a full
     stop ("Search. Wikipedia. 4."). That is someone speaking slowly, not several finished sentences."""
     parts = [p for p in re.split(r"[.!?]+", text) if p.strip()]
-    return len(parts) >= 2 and word_count(text) / len(parts) < 2
+    if len(parts) >= 2 and word_count(text) / len(parts) < 2:
+        return True
+    # The Mac's own recognizer marks slow speech with commas instead ("Search, Wikipedia, four, red, pandas.").
+    bits = [p for p in re.split(r"[.,!?]+", text) if p.strip()]
+    return len(bits) >= 4 and word_count(text) / len(bits) < 1.5
 
 agent_asked = [0.0]           # when the agent last ended what it said with a question
 
