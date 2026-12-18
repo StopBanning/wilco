@@ -699,6 +699,72 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
+    // Wilco --snapshot <folder>: pictures of the setup and Settings windows, light and dark, for the README. Drawn off
+    // screen; nothing is shown and nothing is asked.
+    let dir = CommandLine.arguments[i + 1]
+    _ = NSApplication.shared
+    func shoot<V: View>(_ view: V, title: String, dark: Bool, file: String) {
+        NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let host = NSHostingView(rootView: view.environment(\.colorScheme, dark ? .dark : .light)
+            .background(dark ? Color(white: 0.17) : Color(white: 0.97)))
+        host.appearance = NSApp.appearance
+        let size = host.fittingSize
+        let bar: CGFloat = 32, pad: CGFloat = 40, radius: CGFloat = 12, scale: CGFloat = 2
+        let win = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: size.width, height: size.height),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = host.appearance
+        win.contentView = host; host.frame = NSRect(origin: .zero, size: size); host.layoutSubtreeIfNeeded()
+        let content = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+        host.cacheDisplay(in: host.bounds, to: content)
+        let full = NSSize(width: size.width + pad * 2, height: size.height + bar + pad * 2)
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(full.width * scale), pixelsHigh: Int(full.height * scale),
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                   bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = full
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let frame = NSRect(x: pad, y: pad, width: size.width, height: size.height + bar)
+        let shape = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
+        let shadow = NSShadow(); shadow.shadowBlurRadius = 24; shadow.shadowOffset = NSSize(width: 0, height: -8)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(dark ? 0.55 : 0.22)
+        NSGraphicsContext.saveGraphicsState(); shadow.set()
+        (dark ? NSColor(white: 0.17, alpha: 1) : NSColor(white: 0.97, alpha: 1)).setFill(); shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSGraphicsContext.saveGraphicsState(); shape.addClip()
+        (dark ? NSColor(white: 0.12, alpha: 1) : NSColor(white: 0.93, alpha: 1)).setFill()
+        NSRect(x: frame.minX, y: frame.maxY - bar, width: frame.width, height: bar).fill()
+        content.draw(in: NSRect(x: pad, y: pad, width: size.width, height: size.height))
+        NSGraphicsContext.restoreGraphicsState()
+        for (k, c) in [NSColor(red: 1, green: 0.37, blue: 0.34, alpha: 1), NSColor(red: 1, green: 0.74, blue: 0.18, alpha: 1),
+                       NSColor(red: 0.16, green: 0.78, blue: 0.25, alpha: 1)].enumerated() {
+            c.setFill(); NSBezierPath(ovalIn: NSRect(x: frame.minX + 14 + CGFloat(k) * 20, y: frame.maxY - bar / 2 - 6, width: 12, height: 12)).fill()
+        }
+        let t = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                                                                .foregroundColor: dark ? NSColor(white: 0.85, alpha: 1) : NSColor(white: 0.25, alpha: 1)])
+        t.draw(at: NSPoint(x: frame.midX - t.size().width / 2, y: frame.maxY - bar / 2 - t.size().height / 2))
+        (dark ? NSColor(white: 1, alpha: 0.12) : NSColor(white: 0, alpha: 0.12)).setStroke(); shape.lineWidth = 1; shape.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/" + file))
+    }
+    // The pictures show Wilco as it comes, not this Mac's own choices.
+    UserDefaults.standard.setVolatileDomain(["anyApp": true, "model": "sonnet", "voice": "", "rate": "", "name": "",
+                                             "theme": "glass", "textScale": "1"], forName: UserDefaults.argumentDomain)
+    let setup = Setup(); setup.timer?.invalidate()
+    // A first run part of the way through: the downloads and the microphone done, Claude Code installing.
+    for (k, st) in setup.steps.enumerated() {
+        setup.steps[k].done = ["tools", "mic"].contains(st.id)
+        setup.steps[k].busy = st.id == "claude"
+        if st.id == "move" { setup.steps[k].done = true }
+    }
+    setup.steps.removeAll { $0.id == "move" || $0.id == "larynx" }
+    setup.walking = true
+    for dark in [false, true] {
+        shoot(SetupView(setup: setup) {}, title: "Wilco", dark: dark, file: "setup-\(dark ? "dark" : "light").png")
+        shoot(SettingsView(voices: goodVoices()) {}.frame(height: 492, alignment: .top).clipped(), title: "Wilco Settings", dark: dark, file: "settings-\(dark ? "dark" : "light").png")
+    }
+    exit(0)
+}
 if let i = CommandLine.arguments.firstIndex(of: "--check-file"), i + 1 < CommandLine.arguments.count {
     // open Wilco.app --args --check-file f: the same report, written to a file, as the app (not the terminal) sees it.
     freopen(CommandLine.arguments[i + 1], "w", stdout)
