@@ -3,3 +3,6 @@
 pub mod mic;
 pub mod apps;
 pub mod picture;
+pub mod uia;
+pub mod overlay;
+pub mod vd_main;
