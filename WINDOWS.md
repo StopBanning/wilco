@@ -19,7 +19,7 @@ run on a PC yet. Expect a first round of fixes on the first PC test. The Mac ver
 ### Safety gates (all kept)
 
 Each gate has the same rule as on the Mac. The portable ones are covered by tests that run on any machine
-(`cargo test`, 36 tests):
+(`cargo test`, 49 tests):
 
 - **Only the apps the person allows.** A window shared by its process is never swapped for another window with the
   same name.
@@ -38,12 +38,27 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
 - **Focus that cannot be read counts against it.** Return asks first, and typing key by key is refused.
 - **Keys and raw clicks go only to the shared app.** On Windows a key goes to whatever window is in front, so Wilco
   brings the app to the front first. If the app will not come to the front, the step is refused.
-- **Only the Mac's key list is offered.** Keys keep their Mac names: cmd+t is Ctrl+T, and cmd+[ / cmd+] are Alt+Left
-  / Alt+Right. The Windows names (ctrl+t, alt+left) are accepted for the same keys and no others.
+- **Any key, but closing, sending and deleting shortcuts ask first** (vd.swift 07ab7be). The risky list is the
+  Windows one: Alt+F4, Ctrl+W, Ctrl+Shift+W, Ctrl+F4, Ctrl+Q, Ctrl+Enter, Alt+S (Outlook's send), Ctrl+D (Outlook's
+  delete), Shift+Del, Ctrl+Shift+Del and Alt+Space (the window menu, with Close). Plain Delete asks unless a text box
+  has the focus, because in File Explorer it deletes the selected file. The Mac's key words still work: cmd is Ctrl,
+  option is Alt, and Mac-only shortcuts become their Windows twins (cmd+[ is Alt+Left, option+left is Ctrl+Left,
+  cmd+q is Alt+F4, ctrl+cmd+f is F11).
+- **Never pressed:** the Windows key (Win+R is the Run box, Win+X reaches the admin terminal), Ctrl+Shift+Esc (Task
+  Manager can run any program), Ctrl+Esc (the Start menu) and Ctrl+Alt+Del.
+- **Menu commands that quit, close or exit ask,** as well as those that spend, send or delete. File > Exit is how a
+  Windows app quits.
+- **A real mouse event (right-click, double-click, drag) goes only onto the app's own window, in front.** A drag
+  checks both ends; a password field is never the spot; a double-click or drop on a risky label asks.
+- **`text` types only where this app's keyboard focus is,** never into a password field or a field that cannot be
+  read, and never with a line break (Return keeps its own gate).
+- **`open` opens only websites (http and https), files and folders that are not programs, and apps by name.**
+  Programs, scripts and shortcuts (.exe, .bat, .ps1, .lnk, .url and others) are refused as files, and so are
+  network paths and other links (ms-settings:, shell:, file:). An app goes through use_app, so the never-list holds.
 
 ## What was checked on the Mac
 
-- **`cargo test`:** 36 tests of the cut rules, WAV files, gates, confirm files, MCP and the session (with a fake
+- **`cargo test`:** 49 tests of the cut rules, WAV files, gates, confirm files, MCP and the session (with a fake
   screen) all pass.
 - **ears:** `ears.exe --feed` (built for the Mac) and the Swift `ears --feed` give the same events, fields and piece
   lengths on two recordings, with and without `--early`. The pieces of one recording are identical byte for byte.
@@ -54,6 +69,17 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
   change, apart from timestamps.
 - **plat.py:** with the Windows branches forced on, it builds the expected commands.
 - **The PowerShell scripts:** never run. This Mac has no PowerShell.
+
+## The full-use steps (vd.swift 07ab7be), on Windows
+
+| Step | How on Windows |
+|---|---|
+| `menu` | An open right-click or popup menu first (UI Automation). Then a classic menu bar, read through its HMENU without opening it, and chosen by posting its command to the window. A greyed-out command gets the menu's "opening" message first and is chosen only if it then turns on. Then a menu bar the app draws itself (XAML, as in the new Notepad), opened one menu at a time. Chrome, Edge and Office have no menu bar: the agent presses their menu button and then uses `menu` on the open menu |
+| `window` | Left and right halves and center of the display's work area, by SetWindowPos (the invisible border allowed for); fill is maximize; next display keeps a maximized window maximized; full screen is F11 through the key gate, pressed only when the window is not already that way; minimize |
+| `right_click`, `double_click`, `drag` | SendInput, after the app is brought to the front and the spot is checked to be its own window |
+| `text` | Unicode key presses where the keyboard is |
+| `open` | A website in a new tab of the browser in use (Ctrl+T, the address, Return), else ShellExecute; files and folders by ShellExecute; apps by name |
+| `volume` | The default output's own volume control (IAudioEndpointVolume): up and down by 12, mute, unmute, a level |
 
 ## Not tested, most likely to need fixes first
 
@@ -76,8 +102,18 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
    Windows, but this has not been tried. If they do not match, the sum goes to the agent and is still answered.
 9. **Pictures:** PrintWindow's full-content mode. Some apps that draw with the GPU may come out black.
 10. **Sounds:** Windows' own wav files play at full volume. On the Mac they play at 0.3, cut to 0.5 s.
+11. **The full-use steps (all untested on a PC):**
+    - Finding open menus: right-click menus and Chrome's menus as their own windows.
+    - An app-drawn menu bar opening and shutting by UI Automation.
+    - WM_INITMENUPOPUP sent to an app whose menu is not on screen.
+    - Moving windows onto a display with another scale.
+    - F11 detection of full screen.
+    - Punctuation keys on non-US keyboards: they are the US keys' codes.
 
 ## Not done yet (TODO)
+
+- **Merging `first-version`:** hear.py conflicts (d79ca55 changed its speech-to-text start, where plat.py's
+  `stt_cmd` goes). prompt.txt is not changed here; talk.ps1 rewrites the Mac words of both its versions.
 
 - **In the pill:** the pointer that shows where Wilco presses, the glow around the screen's edge (`VD_GLOW`), the
   level meter and `VD_MARK`.
@@ -132,6 +168,18 @@ Open Notepad, then (backslash-quotes as written: this is Windows PowerShell 5.1)
 - The first lists Notepad's elements and writes a picture of only its window. Open the picture to check it.
 - The second types into Notepad. Use the editor's label as `look` shows it.
 - The third must say `Refused: Wilco never uses …`.
+
+The full-use steps, in Notepad (classic or new) with a second display if there is one:
+
+```
+.\vd.exe do --app Notepad --steps '[{\"menu\":\"Format > Word Wrap\"},{\"window\":\"left\"},{\"window\":\"next display\"},{\"volume\":\"down\"}]'
+.\vd.exe do --app Notepad --steps '[{\"right_click\":[300,300]},{\"key\":\"escape\"},{\"key\":\"win+r\"},{\"open\":\"C:\\Windows\\System32\\cmd.exe\"}]'
+```
+
+- The first turns word wrap on or off by its menu, snaps the window left, moves it to the other display and turns
+  the sound down.
+- The second lists the right-click menu, closes it, then must stop at `Refused: Wilco never presses the Windows key`.
+  Run the open step alone too: it must say `Refused: opening "cmd.exe" would run a program`.
 
 The pill, and the confirm protocol:
 

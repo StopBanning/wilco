@@ -60,12 +60,13 @@ if ($Pill -ne '0') {   # the pill; it ends when this script ends
 $Names = @($Rest | ForEach-Object { if ($_ -match '^pid:[^=]*=(.*)$') { $Matches[1] } else { $_ } })
 $AppsText = if ($Any) { 'any app on this PC (open one by giving do or look its name), except terminals and password managers, which are refused' } else { $Names -join ', ' }
 $Prompt = [IO.File]::ReadAllText((Join-Path $Here 'prompt.txt'), $Utf8).Trim()
-$Prompt = $Prompt.Replace('Mac apps', 'Windows apps').Replace('{APPS}', $AppsText)
+# prompt.txt is written for the Mac: its Mac words, in the old version and the new (07ab7be), said for Windows.
+$Prompt = $Prompt.Replace('Mac apps', 'Windows apps').Replace('use the Mac', 'use the PC').Replace('ctrl+cmd+f, option+left, f5', 'ctrl+shift+t, alt+left, f5').Replace('{APPS}', $AppsText)
 Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue
 
 if ($env:VD_LISTEN -eq '1') {
     # Hands-free (hear.py): what you say is sent when you pause. Speech may not all be meant for it, so it is told so.
-    $Prompt += ' You hear the person through a microphone that is always on, cut into messages where they pause. Some of what arrives may not be meant for you (they are talking to someone else, or the TV is on), and a long sentence may arrive in two parts. Act only on clear requests about the shared apps. If a message is not a request for you, or is plainly the first half of one, reply with just - and do nothing.'
+    $Prompt += ' You hear the person through a microphone that is always on, cut into messages where they pause. Some of what arrives may not be meant for you (they are talking to someone else, or the TV is on), and a long sentence may arrive in two parts. Act only on clear requests for you. If a message is not a request for you, or is plainly the first half of one, reply with just - and do nothing.'
     $PromptFile = Join-Path $Tmp 'prompt.txt'
     Write-Utf8 $PromptFile $Prompt
     $Extra = @()

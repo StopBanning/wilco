@@ -8,15 +8,20 @@
 
 use super::apps;
 use crate::gates::{Focused, Key};
-use crate::session::{AppInfo, Backend, Item, Rect, Win};
+use crate::gates::menu_norm;
+use crate::session::{AppInfo, Backend, Item, MenuCmd, MenuFound, Rect, Vol, Win};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use windows::core::{BSTR, PCWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{BSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_R8};
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetMenu, GetMenuItemCount, GetMenuItemInfoW, PostMessageW, SendMessageTimeoutW, HMENU, MENUITEMINFOW,
+    MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SMTO_ABORTIFHUNG,
+    WM_CANCELMODE, WM_COMMAND, WM_INITMENUPOPUP,
+};
 
 /// A value read from a VARIANT, after the VARIANT is cleared.
 enum Var {
@@ -93,6 +98,18 @@ pub struct Uia {
     one: IUIAutomationCacheRequest,
     handles: HashMap<u64, IUIAutomationElement>,
     next: u64,
+    /// Where each command the last menu_find offered lives.
+    menu_refs: HashMap<u64, MenuRef>,
+    /// Menus menu_find opened to read them (an app-drawn menu bar's), to shut again.
+    expanded: Vec<IUIAutomationElement>,
+}
+
+/// A menu command found by menu_find.
+enum MenuRef {
+    /// In a classic Win32 menu bar: chosen by sending its command to the window, so nothing opens on the screen.
+    /// `menu` is the menu it is in, `pos` its place there, `index` that menu's place in the one above it.
+    Win32 { hwnd: HWND, menu: HMENU, pos: u32, id: u32, index: u32 },
+    Uia(IUIAutomationElement),
 }
 
 impl Uia {
@@ -106,7 +123,7 @@ impl Uia {
                 one.AddProperty(*p)?;
             }
             kids.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
-            Ok(Uia { auto, kids, one, handles: HashMap::new(), next: 1 })
+            Ok(Uia { auto, kids, one, handles: HashMap::new(), next: 1, menu_refs: HashMap::new(), expanded: vec![] })
         }
     }
 
@@ -260,6 +277,206 @@ impl Uia {
                 .filter_map(|i| arr.GetElement(i).ok())
                 .filter_map(|e| Self::screen_rect(&e).map(|r| (r.w * r.h, e)))
                 .collect()
+        }
+    }
+}
+
+// ---- menus (vd.swift 07ab7be): an open right-click or popup menu, a classic menu bar, an app-drawn menu bar.
+impl Uia {
+    fn int_cond(&self, prop: UIA_PROPERTY_ID, value: i32) -> Option<IUIAutomationCondition> {
+        unsafe {
+            let mut v = VARIANT::default();
+            (*v.Anonymous.Anonymous).vt = VT_I4;
+            (*v.Anonymous.Anonymous).Anonymous.lVal = value;
+            self.auto.CreatePropertyCondition(prop, &v).ok()
+        }
+    }
+
+    fn keep_menu(&mut self, r: MenuRef) -> u64 {
+        let h = self.next;
+        self.next += 1;
+        self.menu_refs.insert(h, r);
+        h
+    }
+
+    fn name(el: &IUIAutomationElement) -> String {
+        bstr(unsafe { el.CachedName() })
+    }
+
+    fn enabled(el: &IUIAutomationElement) -> bool {
+        unsafe { el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true) }
+    }
+
+    /// The app's open menus: a right-click menu, a popup from a menu button, the menu a menu bar opened. Win32 and
+    /// Chromium menus are windows of their own; XAML ones are popups, also their own windows. In the app's main
+    /// window only its direct children are searched (a web page's whole tree would be slow).
+    fn open_menus(&self, pid: u32) -> Vec<IUIAutomationElement> {
+        let (Some(by_pid), Some(menu)) = (self.int_cond(UIA_ProcessIdPropertyId, pid as i32), self.int_cond(UIA_ControlTypePropertyId, UIA_MenuControlTypeId.0)) else { return vec![] };
+        let main = apps::main_window(pid).map(|w| w.hwnd);
+        let mut out = vec![];
+        unsafe {
+            let Ok(root) = self.auto.GetRootElement() else { return vec![] };
+            let Ok(tops) = root.FindAllBuildCache(TreeScope_Children, &by_pid, &self.one) else { return vec![] };
+            for i in 0..tops.Length().unwrap_or(0) {
+                let Ok(top) = tops.GetElement(i) else { continue };
+                let is_main = top.CurrentNativeWindowHandle().ok().is_some_and(|h| Some(HWND(h.0 as _)) == main);
+                let scope = if is_main { TreeScope(TreeScope_Element.0 | TreeScope_Children.0) } else { TreeScope_Subtree };
+                let Ok(found) = top.FindAllBuildCache(scope, &menu, &self.one) else { continue };
+                for j in 0..found.Length().unwrap_or(0) {
+                    if let Ok(m) = found.GetElement(j) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A menu's commands, shown ones only.
+    fn menu_items(&self, menu: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+        let Some(cond) = self.int_cond(UIA_ControlTypePropertyId, UIA_MenuItemControlTypeId.0) else { return vec![] };
+        unsafe {
+            let Ok(arr) = menu.FindAllBuildCache(TreeScope_Descendants, &cond, &self.one) else { return vec![] };
+            (0..arr.Length().unwrap_or(0))
+                .filter_map(|i| arr.GetElement(i).ok())
+                .filter(|e| !cached_bool(e, UIA_IsOffscreenPropertyId) && !Self::name(e).trim().is_empty())
+                .collect()
+        }
+    }
+
+    /// A classic menu bar (GetMenu), read item by item without opening it. Commands only, not the menus that hold
+    /// them; separators and pictures are skipped. True when the command asked for is found.
+    #[allow(clippy::too_many_arguments)]
+    fn win32_menu(&mut self, hwnd: HWND, menu: HMENU, index: u32, path: &mut Vec<String>, depth: usize, want: &[String], found: &mut MenuFound) -> bool {
+        if depth > 5 {
+            return false;
+        }
+        let n = unsafe { GetMenuItemCount(Some(menu)) };
+        for pos in 0..n.max(0) as u32 {
+            let mut buf = [0u16; 260];
+            let mut mi = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STRING | MIIM_ID | MIIM_SUBMENU | MIIM_STATE | MIIM_FTYPE,
+                dwTypeData: PWSTR(buf.as_mut_ptr()),
+                cch: buf.len() as u32 - 1,
+                ..Default::default()
+            };
+            if unsafe { GetMenuItemInfoW(menu, pos, true, &mut mi) }.is_err() {
+                continue;
+            }
+            if mi.fType.0 & (MFT_SEPARATOR.0 | MFT_OWNERDRAW.0) != 0 || mi.cch == 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&buf[..(mi.cch as usize).min(buf.len())]);
+            path.push(name);
+            let stop = if !mi.hSubMenu.0.is_null() {
+                self.win32_menu(hwnd, mi.hSubMenu, pos, path, depth + 1, want, found)
+            } else {
+                let greyed = mi.fState.0 & MFS_DISABLED.0 != 0;
+                let h = self.keep_menu(MenuRef::Win32 { hwnd, menu, pos, id: mi.wID, index });
+                found.offer(path, greyed, h, want)
+            };
+            path.pop();
+            if stop {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A menu bar the app draws itself (XAML, as in the new Notepad), found within a few levels of its window (not in
+    /// a web page), never the window's own system menu.
+    fn uia_menu_bar(&self, pid: u32) -> Option<IUIAutomationElement> {
+        let (_, root) = self.root(pid)?;
+        let mut queue = std::collections::VecDeque::from([(root, 0usize)]);
+        let mut seen = 0;
+        while let Some((el, depth)) = queue.pop_front() {
+            seen += 1;
+            if seen > 1500 {
+                break;
+            }
+            let ct = unsafe { el.CachedControlType().unwrap_or_default() };
+            let id = bstr(unsafe { el.CachedAutomationId() });
+            if ct == UIA_MenuBarControlTypeId && id != "SystemMenuBar" && !Self::is_caption(&el) {
+                return Some(el);
+            }
+            if depth < 6 && !Self::is_page(&el) && !Self::is_caption(&el) {
+                for k in self.children(&el) {
+                    queue.push_back((k, depth + 1));
+                }
+            }
+        }
+        None
+    }
+
+    fn expand(el: &IUIAutomationElement) -> bool {
+        let Ok(p) = (unsafe { el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) }) else { return false };
+        let p = Mta(p);
+        let r = with_timeout(600, move || {
+            let p = p;
+            unsafe { p.0.Expand() }
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        r.is_ok()
+    }
+
+    fn collapse(el: &IUIAutomationElement) {
+        if let Ok(p) = unsafe { el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) } {
+            let _ = unsafe { p.Collapse() };
+        }
+    }
+
+    /// Opens each menu of an app-drawn menu bar in turn (only the one named first, when a path is given), reads it,
+    /// and one level of submenu named in the path; shuts what it opened unless the command is found there.
+    fn search_uia_bar(&mut self, pid: u32, bar: &IUIAutomationElement, want: &[String], found: &mut MenuFound) {
+        found.has_menus = true;
+        let item_type = |e: &IUIAutomationElement| unsafe { e.CachedControlType().unwrap_or_default() } == UIA_MenuItemControlTypeId;
+        let tops: Vec<IUIAutomationElement> = self.children(bar).into_iter().filter(item_type).collect();
+        let named: Vec<IUIAutomationElement> = tops.iter().filter(|t| want.len() >= 2 && menu_norm(&Self::name(t)) == want[0]).cloned().collect();
+        let tops = if named.is_empty() { tops } else { named };
+        let t0 = Instant::now();
+        for top in tops {
+            if t0.elapsed() > Duration::from_secs(4) {
+                break;
+            }
+            let top_name = Self::name(&top);
+            if !Self::expand(&top) {
+                // A command on the bar itself.
+                let h = self.keep_menu(MenuRef::Uia(top.clone()));
+                if found.offer(&[top_name], !Self::enabled(&top), h, want) {
+                    return;
+                }
+                continue;
+            }
+            self.expanded.push(top.clone());
+            let first = self.open_menus(pid);
+            for m in &first {
+                for it in self.menu_items(m) {
+                    let name = Self::name(&it);
+                    let h = self.keep_menu(MenuRef::Uia(it.clone()));
+                    if found.offer(&[top_name.clone(), name.clone()], !Self::enabled(&it), h, want) {
+                        return;
+                    }
+                    // A submenu named in the path ("Font" in "Format > Font > Bold"): open it and read it too.
+                    if want.len() >= 2 && menu_norm(&name) == want[want.len() - 2] && Self::expand(&it) {
+                        self.expanded.push(it.clone());
+                        for sub in self.open_menus(pid) {
+                            if first.iter().any(|f| unsafe { self.auto.CompareElements(f, &sub).map(|b| b.as_bool()).unwrap_or(false) }) {
+                                continue;
+                            }
+                            for s2 in self.menu_items(&sub) {
+                                let h = self.keep_menu(MenuRef::Uia(s2.clone()));
+                                if found.offer(&[top_name.clone(), name.clone(), Self::name(&s2)], !Self::enabled(&s2), h, want) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for e in self.expanded.drain(..).rev() {
+                Self::collapse(&e);
+            }
         }
     }
 }
@@ -513,5 +730,132 @@ impl Backend for Uia {
 
     fn keep_only(&mut self, handles: &HashSet<u64>) {
         self.handles.retain(|h, _| handles.contains(h));
+    }
+
+    fn menu_find(&mut self, pid: u32, want: &[String]) -> MenuFound {
+        self.menu_refs.clear();
+        let mut found = MenuFound::default();
+        // An open menu first: a right-click menu, or the one a "More" button opened.
+        for m in self.open_menus(pid) {
+            for it in self.menu_items(&m) {
+                let name = Self::name(&it);
+                let h = self.keep_menu(MenuRef::Uia(it.clone()));
+                if found.offer(&["open menu".to_string(), name], !Self::enabled(&it), h, want) {
+                    return found;
+                }
+            }
+        }
+        // A classic menu bar, read without opening it.
+        if let Some(w) = apps::main_window(pid) {
+            let bar = unsafe { GetMenu(w.hwnd) };
+            if !bar.0.is_null() {
+                let mut path = vec![];
+                self.win32_menu(w.hwnd, bar, 0, &mut path, 0, want, &mut found);
+                return found;
+            }
+        }
+        // A menu bar the app draws itself.
+        if let Some(bar) = self.uia_menu_bar(pid) {
+            self.search_uia_bar(pid, &bar, want, &mut found);
+        }
+        found
+    }
+
+    fn menu_choose(&mut self, _pid: u32, cmd: &MenuCmd) -> bool {
+        match self.menu_refs.get(&cmd.h) {
+            Some(MenuRef::Win32 { hwnd, menu, pos, id, index }) => {
+                let (hwnd, menu, pos, id, index) = (*hwnd, *menu, *pos, *id, *index);
+                if cmd.greyed {
+                    // Apps work out which commands are on as a menu opens (Chrome on the Mac did too): tell it the
+                    // menu is opening, then read the command again. Still greyed out: not chosen.
+                    unsafe {
+                        let _ = SendMessageTimeoutW(hwnd, WM_INITMENUPOPUP, WPARAM(menu.0 as usize), LPARAM(index as isize), SMTO_ABORTIFHUNG, 300, None);
+                        let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_STATE, ..Default::default() };
+                        if GetMenuItemInfoW(menu, pos, true, &mut mi).is_err() || mi.fState.0 & MFS_DISABLED.0 != 0 {
+                            return false;
+                        }
+                    }
+                }
+                unsafe { PostMessageW(Some(hwnd), WM_COMMAND, WPARAM((id & 0xFFFF) as usize), LPARAM(0)).is_ok() }
+            }
+            Some(MenuRef::Uia(el)) => {
+                let el = el.clone();
+                if !Self::enabled(&el) {
+                    return false;
+                }
+                let item = Item { n: 0, el: 0, role: "menu item".into(), label: String::new(), value: None, rect: Rect::default(), secure: false };
+                let h = self.keep(el);
+                let ok = self.press(&Item { el: h, ..item }).is_ok();
+                self.handles.remove(&h);
+                if ok {
+                    self.expanded.clear(); // a chosen command shuts its menus
+                }
+                ok
+            }
+            None => false,
+        }
+    }
+
+    fn close_menus(&mut self, pid: u32) {
+        for e in self.expanded.drain(..).rev() {
+            Self::collapse(&e);
+        }
+        // A right-click menu ends when its window is told to cancel; one that stays open gets Escape, only when this
+        // app is in front.
+        if let Some(w) = apps::main_window(pid) {
+            unsafe {
+                let _ = PostMessageW(Some(w.hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        if !self.open_menus(pid).is_empty() && apps::foreground_pid() == Some(pid) {
+            apps::send_key(Key { vk: crate::gates::VK_ESCAPE, ctrl: false, shift: false, alt: false });
+        }
+    }
+
+    fn open_menu(&mut self, pid: u32) -> Option<Vec<String>> {
+        let names: Vec<String> = self.open_menus(pid).iter().flat_map(|m| self.menu_items(m)).map(|e| crate::gates::menu_label(&Self::name(&e))).collect();
+        (!names.is_empty()).then_some(names)
+    }
+
+    fn displays(&mut self) -> Vec<Rect> {
+        apps::displays().into_iter().map(|r| Rect { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }).collect()
+    }
+
+    fn set_frame(&mut self, pid: u32, r: Rect) -> bool {
+        let r = RECT { left: r.x.round() as i32, top: r.y.round() as i32, right: (r.x + r.w).round() as i32, bottom: (r.y + r.h).round() as i32 };
+        apps::set_frame(pid, r)
+    }
+
+    fn maximize(&mut self, pid: u32) -> bool {
+        apps::show(pid, true)
+    }
+
+    fn minimize(&mut self, pid: u32) -> bool {
+        apps::show(pid, false)
+    }
+
+    fn is_maximized(&mut self, pid: u32) -> bool {
+        apps::is_maximized(pid)
+    }
+
+    fn is_full_screen(&mut self, pid: u32) -> Option<bool> {
+        apps::is_full_screen(pid)
+    }
+
+    fn mouse(&mut self, x: f64, y: f64, right: bool, clicks: u32) {
+        apps::mouse(x, y, right, clicks)
+    }
+
+    fn drag(&mut self, from: (f64, f64), to: (f64, f64)) {
+        apps::drag(from, to)
+    }
+
+    fn shell_open(&mut self, what: &str) -> bool {
+        apps::shell_open(what)
+    }
+
+    fn volume(&mut self, v: Vol) -> Option<u32> {
+        super::volume::change(v)
     }
 }

@@ -369,13 +369,143 @@ pub fn point_owner(x: f64, y: f64) -> Option<u32> {
 }
 
 pub fn mouse_click(x: f64, y: f64) {
+    mouse(x, y, false, 1)
+}
+
+fn mouse_input(f: MOUSE_EVENT_FLAGS, dx: i32, dy: i32) {
+    let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: OURS } } };
+    unsafe { SendInput(&[i], std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// Moves the pointer as a real mouse would (an absolute move over all displays), so a drag in progress follows it.
+fn move_to(x: f64, y: f64) {
+    let (vx, vy, vw, vh) = unsafe {
+        (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2))
+    };
+    let nx = ((x - vx as f64) * 65535.0 / (vw - 1) as f64).round() as i32;
+    let ny = ((y - vy as f64) * 65535.0 / (vh - 1) as f64).round() as i32;
+    mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny);
+}
+
+/// A click at a screen point: the right button once, or the left `clicks` times (two is a double-click).
+pub fn mouse(x: f64, y: f64, right: bool, clicks: u32) {
+    let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
     unsafe {
         let _ = SetCursorPos(x as i32, y as i32);
-        let mk = |f: MOUSE_EVENT_FLAGS| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: OURS } } };
-        SendInput(&[mk(MOUSEEVENTF_LEFTDOWN)], std::mem::size_of::<INPUT>() as i32);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        SendInput(&[mk(MOUSEEVENTF_LEFTUP)], std::mem::size_of::<INPUT>() as i32);
     }
+    ms(30);
+    let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
+    for _ in 0..clicks.max(1) {
+        mouse_input(down, 0, 0);
+        ms(20);
+        mouse_input(up, 0, 0);
+        ms(40);
+    }
+}
+
+/// A drag with the left button, in small steps, as a hand would.
+pub fn drag(from: (f64, f64), to: (f64, f64)) {
+    let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
+    move_to(from.0, from.1);
+    ms(40);
+    mouse_input(MOUSEEVENTF_LEFTDOWN, 0, 0);
+    ms(120);
+    for i in 1..=12 {
+        let f = i as f64 / 12.0;
+        move_to(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+        ms(25);
+    }
+    ms(120);
+    mouse_input(MOUSEEVENTF_LEFTUP, 0, 0);
+}
+
+/// Every display's work area (without the taskbar), in screen pixels.
+pub fn displays() -> Vec<RECT> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let v = unsafe { &mut *(data.0 as *mut Vec<RECT>) };
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool() {
+            v.push(mi.rcWork);
+        }
+        true.into()
+    }
+    let mut v: Vec<RECT> = vec![];
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut v as *mut Vec<RECT> as isize));
+    }
+    v
+}
+
+/// Moves and sizes the app's main window so its visible frame is `r` (left, top, right, bottom). A maximized or
+/// minimized window is restored first. False when Windows refuses (an app run as administrator).
+pub fn set_frame(pid: u32, r: RECT) -> bool {
+    let Some(w) = main_window(pid) else { return false };
+    let h = w.hwnd;
+    unsafe {
+        if IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        // The visible frame sits inside the window's rectangle by an invisible resize border: add it back.
+        let mut outer = RECT::default();
+        if GetWindowRect(h, &mut outer).is_err() {
+            return false;
+        }
+        let vis = frame(h).unwrap_or(outer);
+        let (l, t, rr, b) = (vis.left - outer.left, vis.top - outer.top, outer.right - vis.right, outer.bottom - vis.bottom);
+        let place = || SetWindowPos(h, None, r.left - l, r.top - t, r.right - r.left + l + rr, r.bottom - r.top + t + b, SWP_NOZORDER | SWP_NOACTIVATE);
+        let ok = place().is_ok();
+        // Onto a display with another scale the size changes as the window arrives: set it once more there.
+        let _ = place();
+        ok
+    }
+}
+
+/// Shows the app's main window maximized or minimized, and says whether it is now.
+pub fn show(pid: u32, maximize: bool) -> bool {
+    let Some(w) = main_window(pid) else { return false };
+    unsafe {
+        let _ = ShowWindowAsync(w.hwnd, if maximize { SW_MAXIMIZE } else { SW_MINIMIZE });
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if (maximize && IsZoomed(w.hwnd).as_bool()) || (!maximize && IsIconic(w.hwnd).as_bool()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_maximized(pid: u32) -> bool {
+    main_window(pid).map(|w| unsafe { IsZoomed(w.hwnd).as_bool() }).unwrap_or(false)
+}
+
+/// Full screen: the window covers its whole display, with no title bar.
+pub fn is_full_screen(pid: u32) -> Option<bool> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let w = main_window(pid)?;
+    unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(w.hwnd, &mut r).ok()?;
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return None;
+        }
+        let m = mi.rcMonitor;
+        let covers = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+        let caption = (GetWindowLongW(w.hwnd, GWL_STYLE) as u32 & WS_CAPTION.0) == WS_CAPTION.0;
+        Some(covers && !caption)
+    }
+}
+
+/// Opens a website, file or folder in the app Windows uses for it. The session has already checked it is not a
+/// program, a script or a link that starts one.
+pub fn shell_open(what: &str) -> bool {
+    let t = wide(what);
+    let open = wide("open");
+    let h = unsafe { ShellExecuteW(None, PCWSTR(open.as_ptr()), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    h.0 as isize > 32
 }
 
 /// Screen coordinates in real pixels on every monitor, the same as UI Automation's.
