@@ -172,11 +172,18 @@ func capture(windowID: CGWindowID, size: CGSize) -> Data? {
 // ---------------------------------------------------------------- one session = the apps the person shared
 // Words that spend, send or delete: they wait for the person's yes (or are refused when no one can be asked).
 let askFirst = try! NSRegularExpression(
-    pattern: "\\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|checkout|subscribe|unsubscribe|send|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
+    pattern: "\\b(delete|erase|remove|uninstall|trash|empty|discard|archive|buy|pay|purchase|order|subscribe|unsubscribe|send|submit|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
     options: [.caseInsensitive])
 let composeWords = try! NSRegularExpression(pattern: "\\b(message|reply|comment|compose|chat|write|post|tweet|email|mail|say something|send)\\b", options: [.caseInsensitive])
 let closeWords = try! NSRegularExpression(pattern: "\\b(quit|close|shut down|restart|force quit|log out|lock screen|sleep)\\b", options: [.caseInsensitive])
-func needsPerson(_ label: String) -> Bool { askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil }
+/// Words of the checks that ask whether a person is there ("I am human", "I'm not a robot", "Verify you are human").
+let humanCheckWords = try! NSRegularExpression(pattern: #"\b(human|robot|captcha|not a bot|real person|are you a person)\b"#, options: [.caseInsensitive])
+func humanCheck(_ s: String) -> Bool { humanCheckWords.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
+/// Steps on these wait for the person's yes: spend, send, delete, and a box asking whether a person is there (their
+/// spoken yes is their own click on it).
+func needsPerson(_ label: String) -> Bool {
+    askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil || humanCheck(label)
+}
 
 let keyCodes: [String: CGKeyCode] = [
     "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
@@ -222,6 +229,11 @@ func parseKey(_ k: String) -> (CGKeyCode, CGEventFlags, String)? {
     if flags.contains(.maskSecondaryFn) { names.append("fn") }
     return (code, flags, (names + [keyName]).joined(separator: "+"))
 }
+/// Browsers, by the name macOS gives them.
+let browserNames: Set<String> = ["google chrome", "safari", "arc", "firefox", "microsoft edge", "brave browser", "opera", "vivaldi", "orion", "zen"]
+/// Apps where Return in the message box sends the message.
+let chatApps: Set<String> = ["messages", "mail", "slack", "discord", "whatsapp", "telegram", "signal", "microsoft teams", "zoom.us",
+                             "zoom", "skype", "messenger", "outlook", "microsoft outlook", "spark", "airmail", "superhuman", "element", "beeper"]
 /// Shortcuts that quit, close, send or delete at once, in most Mac apps: they wait for the person's yes.
 let riskyKeys: [String: String] = [
     "cmd+q": "quits the app", "cmd+w": "closes the window or tab", "shift+cmd+w": "closes the window",
@@ -457,6 +469,13 @@ final class Session {
         // A popup or menu button runs its menu inside the press, so the call would not come back until the menu
         // closes: give it a short limit and take "no answer" as "the menu is open".
         if let c = screenCenter(item.el) { tellOverlay(["point": c, "press": true]) }
+        if humanCheck(item.label), let c = screenCenter(item.el) {   // the person said yes (find asked): their click
+            let pt = CGPoint(x: c[0], y: c[1])
+            guard frontAt(pt) else { return ("the box is covered by another window", false) }
+            mouse(pt, right: false, clicks: 1)
+            log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": true, "how": "person's click"])
+            return ("ticked \"\(item.label)\" with the person's yes", true)
+        }
         let opensMenu = item.role == "popup" || item.role == "menu button"
         let app = AXUIElementCreateApplication(pid)
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0.35) }
@@ -494,7 +513,7 @@ final class Session {
             landed = (attr(item.el, kAXValueAttribute) as? String) == text
         }
         if !ok || !landed {  // the field did not take it: select what is there and type it key by key
-            _ = key("cmd+a"); usleep(60_000); typeKeys(text); how = "keys"
+            _ = key("cmd+a"); usleep(60_000); keyboardHere(); typeKeys(text); how = "keys"
             var now = ""
             for _ in 0..<8 { usleep(60_000); now = (attr(item.el, kAXValueAttribute) as? String) ?? ""; if now == text { break } }
             ok = now == text || now.hasSuffix(text) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
@@ -514,7 +533,9 @@ final class Session {
             log("key", ["key": name, "refused": "unknown"])
             return ("No key \"\(name)\". Write it like cmd+shift+t, ctrl+cmd+f, option+left, f5, return.", false)
         }
-        if let risk = riskyKeys[canon], let why = askOrRefuse("Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
+        // Closing a browser tab the person asked to close needs no second yes: a tab comes back with shift+cmd+t.
+        let tabClose = canon == "cmd+w" && browserNames.contains(appName.lowercased())
+        if !tabClose, let risk = riskyKeys[canon], let why = askOrRefuse("Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
             log("key", ["key": canon, "refused": "risky"]); return (why, false)
         }
         if ["return", "enter", "space"].contains(k), let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
@@ -527,9 +548,13 @@ final class Session {
             }
             let role = str(el, kAXRoleAttribute) ?? ""
             let isField = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role)
-            // Return in a message or comment box sends it. Search and address fields are fine.
+            // Return in a message or comment box sends it. Search and address fields are fine, and so is a document
+            // (TextEdit, Pages, Notes): there Return is a new line. A multi-line box counts as a message box only in
+            // a browser (a web chat or comment box) or a chat or mail app.
+            let app = appName.lowercased()
             let sends = k != "space" && isField && !label.lowercased().contains("search") && !label.lowercased().contains("address")
-                && (role == "AXTextArea" || composeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil)
+                && ((role == "AXTextArea" && (browserNames.contains(app) || chatApps.contains(app)))
+                    || composeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil)
             if needsPerson(label) || sends,
                let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it" : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
                                      at: screenCenter(el), label: label) {
@@ -537,6 +562,7 @@ final class Session {
                 return (why, false)
             }
         }
+        keyboardHere()
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
             e?.flags = flags
@@ -618,6 +644,7 @@ final class Session {
     /// without opening the menu. Most things a person does with the mouse have a menu command.
     func postKey(_ code: CGKeyCode) { for d in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: d)?.postToPid(pid) } }
     func menu(_ asked: String) -> (String, Bool) {
+        keyboardHere()   // a background app's menus grey out: they act on the front window
         let app = AXUIElementCreateApplication(pid)
         guard let bar = attr(app, kAXMenuBarAttribute) else { return ("\(appName) has no menu bar", false) }
         let want = asked.split(separator: ">").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
@@ -753,6 +780,12 @@ final class Session {
         if looksWeb {
             if !w.hasPrefix("http") { w = "https://" + w }
             let browsers = ["google chrome", "safari", "arc", "firefox", "microsoft edge", "brave browser", "opera", "vivaldi", "orion", "zen"]
+            // In another app (TextEdit, say) with a browser among the chosen apps: the website goes to that browser,
+            // not to the Mac's default one, which may be a browser (or a window) the person never chose.
+            if !shared.isEmpty, !browsers.contains(appName.lowercased()),
+               let b = shared.first(where: { browsers.contains($0.name.lowercased()) }) {
+                if let why = useApp(b.name) { return (why, false) }
+            }
             if !shared.isEmpty, browsers.contains(appName.lowercased()), pid > 0 {
                 // In the browser window in use, by its own keys: `open -a` would hand it to whichever copy of the
                 // browser macOS picks, which may be another window or profile than the one shared.
@@ -834,6 +867,26 @@ final class Session {
     }
     /// A real mouse event lands on whatever window is on top at that point, so before one is sent the app is brought
     /// to the front (through accessibility, which works from the background) and the point is checked to be its own.
+    /// Keys go to the app in front: macOS drops most key presses sent to an app behind others, and its menus grey
+    /// out (18 Dec: typing "hello world" into a background TextEdit gave "he", and Select All and Undo did nothing).
+    /// So before keys or a menu choice, the app the person is working in comes to the front, as it would for them.
+    @discardableResult
+    func keyboardHere() -> Bool {
+        // Asked of Accessibility, not NSWorkspace: a command-line run has no run loop, so NSWorkspace never sees
+        // the change (18 Dec: TextEdit came to the front but the wait ran out, and the keys went too soon).
+        func frontPid() -> pid_t? {
+            guard let f = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) else { return nil }
+            var p: pid_t = 0
+            return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
+        }
+        if frontPid() == pid { return true }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let t = targetWindow(pid: pid) { AXUIElementPerformAction(t.ax, kAXRaiseAction as CFString) }
+        for _ in 0..<12 { usleep(50_000); if frontPid() == pid { usleep(120_000); return true } }
+        log("keyboard", ["front": false])
+        return false
+    }
     func frontAt(_ at: CGPoint) -> Bool {
         func owner() -> pid_t? {
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -922,6 +975,7 @@ final class Session {
                 return ("Refused: the box with the keyboard is a password field. The person types passwords themselves.", false)
             }
         }
+        keyboardHere()
         typeKeys(text)
         log("type", ["where": "focused", "chars": text.count])
         return ("typed \(text.count) characters where the keyboard is", true)
@@ -1983,6 +2037,39 @@ case "do":
     // --no-look: a key or a page change needs no read-back (Chrome's full list costs about a second).
     if !CommandLine.arguments.contains("--no-look"), let (text, _) = s.look() { print(text) }
     exit(good ? 0 : 1)
+case "own-click":
+    // The person's own click, said out loud ("click I am human"), for the checks that ask whether a person is there.
+    // The agent never ticks those itself, and this is not one of its tools: only Wilco's listening runs it, straight
+    // from the person's own words. It moves the real pointer and clicks, as Apple's Voice Control does.
+    //   vd own-click --app A [--pid P=Name] [--any] --label "I am human" [--log f]
+    guard AXIsProcessTrusted() else { print("no Accessibility permission"); exit(3) }
+    guard let said = opt("--label"), humanCheck(said) else { print("Only for a box that asks whether you are a person."); exit(2) }
+    let s = Session(shared: sharedArgs(), logPath: opt("--log"))
+    var names = s.shared.map(\.name)
+    if let f = NSWorkspace.shared.frontmostApplication?.localizedName, anyApp, !names.contains(f) { names.insert(f, at: 0) }
+    let want = said.lowercased()
+    for name in names {
+        if name.lowercased() != s.appName.lowercased() || s.pid <= 0, s.useApp(name) != nil { continue }
+        s.reread()
+        let usable = s.live.filter { !$0.secure }
+        // The box itself, by its own words; else the words beside it, and the checkbox or button nearest to them.
+        var hit = usable.first { ["checkbox", "button", "switch", "radio"].contains($0.role) && humanCheck($0.label) }
+        if hit == nil, let words = usable.first(where: { humanCheck($0.label) && ($0.label.lowercased().contains(want) || want.contains($0.label.lowercased())) }) {
+            let near = usable.filter { ["checkbox", "button"].contains($0.role) }
+                .min { hypot($0.rect.midX - words.rect.midX, $0.rect.midY - words.rect.midY) < hypot($1.rect.midX - words.rect.midX, $1.rect.midY - words.rect.midY) }
+            if let n = near, hypot(n.rect.midX - words.rect.midX, n.rect.midY - words.rect.midY) < 400 * s.scale { hit = n } else { hit = words }
+        }
+        guard let it = hit, let c = screenCenter(it.el) else { continue }
+        let pt = CGPoint(x: c[0], y: c[1])
+        tellOverlay(["point": c, "press": true])
+        guard s.frontAt(pt) else { print("The box is covered by another window."); exit(1) }
+        s.mouse(pt, right: false, clicks: 1)
+        s.log("own_click", ["said": said, "label": it.label, "role": it.role, "app": s.appName])
+        print("clicked \"\(it.label)\" in \(s.appName)")
+        exit(0)
+    }
+    print("No box asking whether you are a person was found.")
+    exit(1)
 case "mcp":
     guard AXIsProcessTrusted() else { FileHandle.standardError.write("no Accessibility permission\n".data(using: .utf8)!); exit(3) }
     runMCP(Session(shared: sharedArgs(), logPath: opt("--log")))

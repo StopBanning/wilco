@@ -241,6 +241,30 @@ if args.contains("--status") {
           AVCaptureDevice.default(for: .audio)?.localizedName ?? "no microphone")
     exit(0)
 }
+if let dir = opt("--feed-dir") {
+    // Tests: a folder that recordings are dropped into one at a time, like a person who speaks, waits for the answer,
+    // then speaks again. Between recordings it hears real-time silence. Each one is renamed .played once heard, so a
+    // restart of ears (hear.py mutes it while it speaks) never hears it twice. A file named STOP ends it.
+    say(["event": "ready", "source": "folder", "pauseMs": pauseMs])
+    let fmt = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+    let quiet = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 1600)!; quiet.frameLength = 1600
+    while !FileManager.default.fileExists(atPath: dir + "/STOP") {
+        let next = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".wav") }.sorted().first
+        if let n = next, let file = try? AVAudioFile(forReading: URL(fileURLWithPath: dir + "/" + n)) {
+            try? FileManager.default.moveItem(atPath: dir + "/" + n, toPath: dir + "/" + n + ".played")
+            let chunk = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
+            while let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk), (try? file.read(into: buf)) != nil, buf.frameLength > 0 {
+                audioQueue.sync { feeder.take(buf) }
+                Thread.sleep(forTimeInterval: Double(buf.frameLength) / file.processingFormat.sampleRate)
+            }
+        } else {
+            audioQueue.sync { feeder.take(quiet) }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+    say(["event": "end"])
+    exit(0)
+}
 if let feed = opt("--feed") {
     // A recording, read in 100 ms chunks as fast as possible.
     guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: feed)) else { say(["event": "error", "message": "cannot read \(feed)"]); exit(2) }

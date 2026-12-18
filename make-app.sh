@@ -38,7 +38,23 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHumanReadableCopyright</key><string>MIT License</string>
 </dict></plist>
 PLIST
-# Signed on this Mac only (no Apple developer account yet): the first open needs right-click > Open.
-codesign --force --deep --sign - "$APP"
+# Signed with Wilco's own key when it is on this Mac (~/work/wilco-signing, or WILCO_SIGN_DIR). macOS ties a person's
+# permissions to the key, so they carry over to every update. Without the key, it is signed for this Mac only, and
+# every update needs the permissions again. Either way Apple hasn't checked it, so a browser download asks once.
+SIGN_DIR="${WILCO_SIGN_DIR:-$HOME/work/wilco-signing}"
+KC="$SIGN_DIR/wilco-signing.keychain-db"
+if [[ -f "$KC" ]]; then
+  security unlock-keychain -p "$(cat "$SIGN_DIR/keychain-password.txt")" "$KC"
+  ID="$(security find-identity -p codesigning "$KC" | awk '/"Wilco Code Signing"/ {print $2; exit}')"
+  for f in "$APP/Contents/Resources/wilco/vd" "$APP/Contents/Resources/wilco/ears"; do
+    codesign --force --keychain "$KC" --sign "$ID" -i "io.github.stopbanning.wilco.$(basename "$f")" "$f"
+  done
+  codesign --force --keychain "$KC" --sign "$ID" "$APP"
+  echo "signed with Wilco's key ($ID)"
+else
+  echo "note: Wilco's signing key isn't on this Mac; signing for this Mac only (updates will need permissions again)"
+  codesign --force --deep --sign - "$APP"
+fi
+codesign --verify --strict "$APP"
 ( cd "$OUT" && rm -f Wilco.zip && ditto -c -k --keepParent Wilco.app Wilco.zip )
 echo "made: $APP and $OUT/Wilco.zip ($(du -sh "$OUT/Wilco.zip" | cut -f1))"
