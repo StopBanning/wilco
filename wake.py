@@ -1,0 +1,105 @@
+"""wake.py: hears the assistant's name at the start of what was said, by sound, for any name the person picks.
+
+The speech model writes a name the way it hears it ("Wilco", "Wilko", "we'll go"), so an exact match misses. The
+words after a greeting ("hey", "okay"...) are compared with the name by a rough sound-alike key and an edit distance.
+Without a greeting, the name must be followed by a comma or by "wake up", so a sentence that merely starts with a
+sound-alike ("We'll go over the slides") does not wake it. "Wake up" on its own always wakes it.
+
+    match(text, name) -> the rest of the sentence after the wake phrase ("" if nothing), or None.
+    python3 wake.py            runs the checks below.
+"""
+import re
+
+GREETINGS = {"hey", "hi", "hay", "hai", "high", "a", "eh", "hei", "okay", "ok", "yo", "hello", "oi"}   # never "he", "I" or "they": "I will go..." is everyday speech
+WORD = re.compile(r"[A-Za-z0-9']+")
+
+
+def key(s):
+    """A rough sound-alike spelling: letters only, c/k/g/q alike, f/ph/v alike, s/z alike, doubled letters once."""
+    s = re.sub(r"[^a-z]", "", s.lower())
+    for a, b in (("ph", "f"), ("ck", "k"), ("qu", "kw"), ("x", "ks"), ("q", "k"), ("c", "k"), ("g", "k"),
+                 ("v", "f"), ("z", "s"), ("y", "i"), ("wh", "w")):
+        s = s.replace(a, b)
+    return re.sub(r"(.)\1+", r"\1", s)
+
+
+def similar(a, b):
+    """1.0 for the same sound key, falling with each letter that differs."""
+    a, b = key(a), key(b)
+    if not a or not b:
+        return 0.0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return 1 - prev[-1] / max(len(a), len(b))
+
+
+def _rest(text, end):
+    return text[end:].lstrip(" ,.!?;:-—").strip()
+
+
+def match(text, name, need=0.75):
+    text = (text or "").strip()
+    m = re.match(r"^\W*wake up\b[\s,.!?]*", text, re.I)
+    if m:
+        return _rest(text, m.end())
+    words = list(WORD.finditer(text))
+    if not words:
+        return None
+    n = max(1, min(3, len(name.split()) + 1))           # a name may be heard as up to one word more than it has
+    start = 1 if words[0].group().lower() in GREETINGS else 0
+    best, best_end = 0.0, None
+    for k in range(1, n + 1):
+        if start + k > len(words):
+            break
+        heard = "".join(w.group() for w in words[start:start + k])
+        s = similar(heard, name)
+        if s > best:
+            best, best_end = s, words[start + k - 1].end()
+    # a greeting run together with the name ("Heinova", "Hein over"): the first one or two words against "hey" + name
+    if start == 0:
+        for k in (1, 2):
+            if k > len(words):
+                break
+            heard = "".join(w.group() for w in words[:k])
+            for g in ("hey", "hi", "okay"):
+                s = similar(heard, g + name)
+                if s >= need + 0.05 and s > best:
+                    return _rest(text, words[k - 1].end())
+    if best_end is None:
+        return None
+    if start == 1:
+        return _rest(text, best_end) if best >= need else None
+    # no greeting: the name alone, then a comma or "wake up"
+    after = text[best_end:]
+    if best < need or (best < max(need, 0.85) and not re.match(r"^[\s,]*wake up\b", after, re.I)):
+        return None
+    wu = re.match(r"^[\s,]*wake up\b", after, re.I)
+    if wu and best >= need:
+        return _rest(text, best_end + wu.end())
+    if after.lstrip().startswith(",") or not after.strip(" .!?"):
+        return _rest(text, best_end)
+    return None
+
+
+if __name__ == "__main__":
+    wakes = [("Hey Wilco.", ""), ("Hey Wilko, open a new tab.", "open a new tab."), ("Okay Wilco, what's 12 times 12?", "what's 12 times 12?"),
+             ("Wilko, wake up.", ""), ("Hey we'll go.", ""), ("Wilco.", ""), ("wake up", ""), ("Hi Will co, scroll down", "scroll down"),
+             ("Hey Jarvis, open Notes.", "open Notes.", "Jarvis"), ("Okay Jarvis.", "", "Jarvis"), ("Hey Nova, new tab", "new tab", "Nova")]
+    stays = ["Hey welcome.", "Hey, welcome everyone.", "We'll go over the slides now.", "Will, come here for a second.",
+             "Hey Will, can you share your screen?", "Welcome back, everyone.", "Okay, let's get started.", "Hey Willow, good morning.",
+             ("Hey Jason, are you there?", "Jarvis"), ("Hey, no, that's fine.", "Nova"), "Will go later.", "Hey Mike."]
+    bad = 0
+    for row in wakes:
+        t, want, name = (row + ("Wilco",))[:3]
+        got = match(t, name)
+        if got != want:
+            bad += 1; print("SHOULD WAKE", repr(t), name, "got", repr(got))
+    for row in stays:
+        t, name = (row, "Wilco") if isinstance(row, str) else row
+        if match(t, name) is not None:
+            bad += 1; print("SHOULD NOT WAKE", repr(t), name)
+    print("failures:", bad)
