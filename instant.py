@@ -146,11 +146,18 @@ def match(text, apps):
         if m and (site := site_of(m.group(1))):
             return br, [{"key": "cmd+t"}, {"key": "cmd+l"}, {"type": "Address and search bar", "text": site},
                         {"key": "return"}], f"Opened {site}"
-    if re.fullmatch(r"scroll (down|up)(?: a bit| some)?", low):
+    # 18 Dec: "a little", "more", "again" and "page down" went to the AI (6 to 9 s) for a one-step scroll.
+    m = re.fullmatch(r"(?:scroll|page|go) (down|up)(?: (?:a (?:little )?bit|a little|some|more|again|a bit more|further))?"
+                     r"(?: please)?", low) or re.fullmatch(r"(?:scroll )?(?:a (?:little )?bit |a little )?(down|up) (?:a (?:little )?bit|a little|more|again)", low)
+    if m:
         app = br or (apps[0] if apps else None)
         if app:
-            d = re.fullmatch(r"scroll (down|up).*", low).group(1)
-            return app, [{"scroll": d}], f"Scrolled {d}"
+            return app, [{"scroll": m.group(1)}], f"Scrolled {m.group(1)}"
+    if br:
+        if re.fullmatch(r"(?:go to |switch to |show me )?(?:the )?next tab(?: please)?|(?:switch|change) tabs?", low):
+            return br, [{"key": "ctrl+tab"}], "Next tab"
+        if re.fullmatch(r"(?:go to |switch to |go back to |show me )?(?:the )?(?:previous|last|other) tab(?: please)?|(?:go )?back a tab", low):
+            return br, [{"key": "ctrl+shift+tab"}], "Previous tab"
     if not calc and answer(text) is not None:
         return None, [], "It's " + answer(text)
     if calc:
@@ -177,12 +184,15 @@ if __name__ == "__main__":
            "Google best pizza near me.": "q=best+pizza+near+me", "What seven times eight?": "Multiply",
            "What's eighty-one divided by nine?": "Divide", "Two thousand one hundred twelve minus twelve twenty-one": None, "Look up red pandas on Wikipedia.": "search=red+pandas",
            "Um, what's, what's fifteen, no, sixteen times three?": "'1', '6', 'Multiply', '3'",
-           "What's 15? No, 16 times three?": "'1', '6', 'Multiply', '3'", "What is 7 times 8, sorry, 9 times 8": "'9', 'Multiply', '8'"}
+           "What's 15? No, 16 times three?": "'1', '6', 'Multiply', '3'", "What is 7 times 8, sorry, 9 times 8": "'9', 'Multiply', '8'",
+           "Scroll down a little.": "down", "Scroll up a bit.": "up", "Page down.": "down", "Scroll down again.": "down",
+           "Next tab.": "ctrl+tab", "Go to the previous tab.": "ctrl+shift+tab"}
     no = ["Now multiply that by 3.", "Hey, we're getting there, big dog.",
           "Go to example.com and follow the more information link on it.", "Can you do 500 times 632 for me and then go to Wikipedia?",
           "What's 12 times 4, no, 5?", "Open the settings.", "Go back to the main agent.",
           "That was awesome, I went back to the main agent.", "Open my email and delete everything.", "Open a new tab and search for cats.",
-          "Search for cats and then open the first one.", "Look up how to delete my account and do it."]
+          "Search for cats and then open the first one.", "Look up how to delete my account and do it.", "Scroll down to the reviews.", "Open the next tab with Gmail.",
+          "Go back to the last tab I had open and close it."]
     bad = 0
     for t, want in yes.items():
         if want is None: continue

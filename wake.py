@@ -63,6 +63,11 @@ def match(text, name, need=0.75, also=()):
     names = [name, *[v for v in also if v]]
     n = max(1, min(3, max(len(v.split()) for v in names) + 1))   # a name may be heard as up to one word more than it has
     start = 1 if words[0].group().lower() in GREETINGS else 0
+    # A stutter before the name ("Hey Wil- Wilco, ..."): skip the cut-off start of it (18 Dec).
+    if start + 1 < len(words):
+        part, nk = key(words[start].group()), key(name)
+        if 2 <= len(part) < len(nk) and nk.startswith(part) and similar(words[start + 1].group(), name) >= need:
+            start += 1
     best, best_end = 0.0, None
     for k in range(1, n + 1):
         if start + k > len(words):
@@ -95,16 +100,27 @@ def match(text, name, need=0.75, also=()):
         return _rest(text, best_end + wu.end())
     if after.lstrip().startswith(",") or not after.strip(" .!?"):
         return _rest(text, best_end)
+    # The name written as one word, exactly, then a request with no comma: "Wilco open a new tab." (18 Dec). A
+    # name heard as two words ("Will go open it") still needs the comma.
+    nxt = WORD.match(after.lstrip())
+    if best_end == words[0].end() and key(words[0].group()) == key(name) and nxt and nxt.group().lower() in VERBS:
+        return _rest(text, best_end)
     return None
+
+
+VERBS = {"open", "go", "search", "scroll", "type", "press", "click", "show", "find", "play", "read", "close", "new",
+         "what's", "whats", "what", "switch", "take", "pull", "look", "reload", "refresh", "clear", "stop", "wake"}
 
 
 if __name__ == "__main__":
     wakes = [("Hey Wilco.", ""), ("Hey Wilko, open a new tab.", "open a new tab."), ("Okay Wilco, what's 12 times 12?", "what's 12 times 12?"),
              ("Wilko, wake up.", ""), ("Hey we'll go.", ""), ("Wilco.", ""), ("wake up", ""), ("Hi Will co, scroll down", "scroll down"),
-             ("Hey Jarvis, open Notes.", "open Notes.", "Jarvis"), ("Okay Jarvis.", "", "Jarvis"), ("Hey Nova, new tab", "new tab", "Nova")]
+             ("Hey Jarvis, open Notes.", "open Notes.", "Jarvis"), ("Okay Jarvis.", "", "Jarvis"), ("Hey Nova, new tab", "new tab", "Nova"),
+             ("Hey Wil- Wilco, open a new tab.", "open a new tab."), ("Wilco open a new tab.", "open a new tab."),
+             ("Hey Wilco open a new tab.", "open a new tab.")]
     stays = ["Hey welcome.", "Hey, welcome everyone.", "We'll go over the slides now.", "Will, come here for a second.",
              "Hey Will, can you share your screen?", "Welcome back, everyone.", "Okay, let's get started.", "Hey Willow, good morning.",
-             ("Hey Jason, are you there?", "Jarvis"), ("Hey, no, that's fine.", "Nova"), "Will go later.", "Hey Mike."]
+             ("Hey Jason, are you there?", "Jarvis"), ("Hey, no, that's fine.", "Nova"), "Will go later.", "Hey Mike.", "Will go open the door later.", "We'll go search for it tomorrow."]
     bad = 0
     for row in wakes:
         t, want, name = (row + ("Wilco",))[:3]
