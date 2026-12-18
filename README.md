@@ -32,8 +32,10 @@ isn't meant for it, such as a meeting, so it doesn't spend your plan on that.
 
 1. Download **Wilco.zip** from the [latest release](https://github.com/StopBanning/wilco/releases/latest) and open it.
 2. Drag **Wilco** into your Applications folder, then open it.
-3. Wilco isn't signed by Apple yet, so the first time macOS says it can't check it. Open **System Settings > Privacy &
-   Security**, scroll down, and choose **Open Anyway** next to Wilco.
+3. Wilco isn't signed by Apple yet, so the first time macOS shows **"Wilco.app" Not Opened** ("Apple could not verify
+   ... is free of malware"). That is expected: press **Done** (not Move to Trash). Then open **System Settings >
+   Privacy & Security**, scroll down to Security, choose **Open Anyway** next to Wilco, and confirm. You only do this
+   once. (The code is all here if you would rather build it yourself: see From the source below.)
 4. The **Set up Wilco** window lists everything it needs, each with one button: Apple's free command line tools,
    Claude Code and your Claude sign-in, then three permissions (Microphone, Accessibility, Screen Recording). Each
    step turns green by itself. When they are all green, press **Start Wilco**.
