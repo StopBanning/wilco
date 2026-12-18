@@ -913,7 +913,7 @@ final class MarkView: NSView {
     init() {
         super.init(frame: .zero); wantsLayer = true
         shape.contents = markImage; shape.contentsGravity = .resizeAspect
-        tint.mask = shape; layer?.addSublayer(tint); mood = "ready"
+        tint.mask = shape; layer?.addSublayer(tint); mood = "ready"; apply()   // didSet does not run inside init
     }
     required init?(coder: NSCoder) { nil }
     override func setFrameSize(_ s: NSSize) {
