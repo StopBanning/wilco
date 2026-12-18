@@ -65,6 +65,16 @@ aloud.
 [Larynx](https://github.com/StopBanning/larynx) for the speech) and a Claude plan that includes Claude Code (Pro or
 higher).
 
+> [!TIP]
+> **Setting it up for someone, or comfortable with Terminal?** This one line downloads Wilco, puts it in Applications
+> and opens it, without the macOS warning in step 3. It only does what [install.sh](install.sh) shows.
+>
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/StopBanning/wilco/main/install.sh | bash
+> ```
+>
+> Then carry on from step 4.
+
 1. Download **Wilco.zip** from the [latest release](https://github.com/StopBanning/wilco/releases/latest) and open it.
 2. Drag **Wilco** into your Applications folder, then open it.
 3. Wilco isn't signed by Apple yet, so the first time macOS shows **"Wilco.app" Not Opened** ("Apple could not verify
