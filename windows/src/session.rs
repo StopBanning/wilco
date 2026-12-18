@@ -218,6 +218,14 @@ impl MenuFound {
     }
 }
 
+/// Text typed key by key with a control character in it (a line break presses Return, a tab moves the focus, maybe
+/// into a password field): refused, with what to do instead.
+pub fn typed_keys_refusal(text: &str) -> Option<String> {
+    text.chars().any(char::is_control).then(|| {
+        "the text has a line break, tab or other control key in it, and typed key by key that would press it: type each piece, with {\"key\": \"return\"} or {\"key\": \"tab\"} between them".to_string()
+    })
+}
+
 /// How a window step moves the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -309,6 +317,9 @@ impl Vol {
 }
 
 pub const WALK_LIMIT: usize = 400;
+const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf", "waterfox", "thorium"];
+/// Programs whose F11 is full screen.
+const F11_APPS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf", "waterfox", "thorium", "explorer", "vlc"];
 pub const STEP_KINDS: &str = "press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait";
 /// The picture must reach the model at the size the elements were measured in. Vision models shrink anything over
 /// about 1.15 megapixels or 1568 pixels on its long side, which would shift every click point: stay under both.
@@ -705,6 +716,10 @@ impl<B: Backend> Session<B> {
         if !ok || !landed {
             // The field did not take it: select what is there and type it key by key. Keys go to the window in front,
             // so only into this app, and only when what has the focus is not a password field.
+            if let Some(why) = typed_keys_refusal(text) {
+                self.log("type", json!({"element": n, "label": item.label, "ok": false, "how": "keys", "refused": "control character"}));
+                return (format!("the field \"{}\" did not take the text, and {why}. Nothing was typed", item.label), false);
+            }
             let pid = self.pid();
             if !self.b.front(pid) {
                 self.log("type", json!({"element": n, "label": item.label, "ok": false, "how": "keys", "refused": "not in front"}));
@@ -928,8 +943,12 @@ impl<B: Backend> Session<B> {
                 if self.b.is_full_screen(pid) == Some(on) {
                     return (format!("the window is {} full screen already", if on { "in" } else { "out of" }), true);
                 }
-                // There is no full screen for every app on Windows: F11 is browsers', File Explorer's and most
-                // players' own. It goes through the key step, so only to this app, in front.
+                // There is no full screen for every app on Windows. F11 is browsers', File Explorer's and VLC's;
+                // elsewhere it does something else (a chart sheet in Excel, the next field in Word). It goes through
+                // the key step, so only to this app, in front.
+                if !F11_APPS.contains(&self.exe_stem(pid).as_str()) {
+                    return (format!("{} has no full screen that Wilco knows of; try window fill (it fills the screen) or its View menu", self.app_name()), false);
+                }
                 let (r, ok) = self.key("f11");
                 if !ok {
                     return (r, false);
@@ -1085,8 +1104,8 @@ impl<B: Backend> Session<B> {
     /// {"text": "00:15:15:00"} with no field: typed key by key wherever the keyboard is (a timecode box, a value just
     /// clicked, a dialog), only in this app, in front, and never into a password field or one that cannot be read.
     pub fn type_here(&mut self, text: &str) -> (String, bool) {
-        if text.contains(['\n', '\r']) {
-            return ("text with a line break would press Return: type each line, with {\"key\": \"return\"} between them".into(), false);
+        if let Some(why) = typed_keys_refusal(text) {
+            return (why, false);
         }
         let pid = self.pid();
         if !self.b.front(pid) {
@@ -1135,13 +1154,16 @@ impl<B: Backend> Session<B> {
         r
     }
 
-    fn open_web(&mut self, url: &str) -> (String, bool) {
-        const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf", "waterfox", "thorium"];
-        let pid = self.pid();
+    /// The app's program file without its folder or ".exe", lower case ("chrome").
+    fn exe_stem(&mut self, pid: u32) -> String {
         let exe = if pid > 0 { self.b.identity(pid).0 } else { String::new() };
         let stem = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
-        let stem = stem.trim_end_matches(".exe");
-        if !self.shared.is_empty() && BROWSERS.contains(&stem) {
+        stem.trim_end_matches(".exe").to_string()
+    }
+
+    fn open_web(&mut self, url: &str) -> (String, bool) {
+        let pid = self.pid();
+        if !self.shared.is_empty() && BROWSERS.contains(&self.exe_stem(pid).as_str()) {
             // In the browser window in use, by its own keys: the system's way would hand it to whichever window the
             // browser picks. Every key goes through the key step's rules (this app, in front).
             let (r, ok) = self.key("ctrl+t");
@@ -1772,6 +1794,8 @@ mod tests {
         s.b.focus = Some(Focused { label: "Message".into(), text_box: true, ..Default::default() });
         let (r, ok) = s.run(&[json!({"text": "hi\nthere"})]);
         assert!(!ok && r.contains("line break"), "{r}");
+        let (r, ok) = s.run(&[json!({"text": "user\thunter2"})]);
+        assert!(!ok && r.contains("tab"), "{r}");
         assert_eq!(s.b.done, vec!["typed 00:15:15:00"]);
     }
 
@@ -1786,6 +1810,13 @@ mod tests {
         let (r, ok) = s.run(&[json!({"window": "next display"})]);
         assert!(ok, "{r}");
         assert!(s.b.done[0].starts_with("frame 19") && s.b.done[1] == "maximize", "{:?}", s.b.done);
+        s.b.full = Some(false);
+        let (r, ok) = s.run(&[json!({"window": "full screen"})]);
+        assert!(!ok && r.contains("no full screen that Wilco knows of"), "{r}");
+        s.b.apps[0].2 = r"C:\Program Files\Mozilla Firefox\firefox.exe".into();
+        s.b.done.clear();
+        let (r, _) = s.run(&[json!({"window": "full screen"})]);
+        assert!(s.b.done.first().is_some_and(|d| d.contains("122")), "{r} {:?}", s.b.done);
         s.b.full = Some(true);
         let (r, ok) = s.run(&[json!({"window": "full screen"})]);
         assert!(ok && r.contains("already"), "{r}");

@@ -502,6 +502,17 @@ pub fn is_full_screen(pid: u32) -> Option<bool> {
 /// Opens a website, file or folder in the app Windows uses for it. The session has already checked it is not a
 /// program, a script or a link that starts one.
 pub fn shell_open(what: &str) -> bool {
+    // Windows' own list of dangerous file types, behind the session's: a file of one is not opened.
+    let low = what.to_lowercase();
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        let leaf = what.rsplit(['\\', '/']).next().unwrap_or("");
+        if let Some((_, ext)) = leaf.rsplit_once('.') {
+            let e = wide(&format!(".{ext}"));
+            if unsafe { windows::Win32::UI::Shell::AssocIsDangerous(PCWSTR(e.as_ptr())) }.as_bool() {
+                return false;
+            }
+        }
+    }
     let t = wide(what);
     let open = wide("open");
     let h = unsafe { ShellExecuteW(None, PCWSTR(open.as_ptr()), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };

@@ -17,6 +17,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_R8};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetMenu, GetMenuItemCount, GetMenuItemInfoW, PostMessageW, SendMessageTimeoutW, HMENU, MENUITEMINFOW,
     MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SMTO_ABORTIFHUNG,
@@ -745,13 +746,16 @@ impl Backend for Uia {
                 }
             }
         }
-        // A classic menu bar, read without opening it.
+        // A classic menu bar, read without opening it. One whose commands cannot be read (drawn by the app) is
+        // searched the UI Automation way below.
         if let Some(w) = apps::main_window(pid) {
             let bar = unsafe { GetMenu(w.hwnd) };
             if !bar.0.is_null() {
                 let mut path = vec![];
                 self.win32_menu(w.hwnd, bar, 0, &mut path, 0, want, &mut found);
-                return found;
+                if found.has_menus {
+                    return found;
+                }
             }
         }
         // A menu bar the app draws itself.
@@ -765,18 +769,20 @@ impl Backend for Uia {
         match self.menu_refs.get(&cmd.h) {
             Some(MenuRef::Win32 { hwnd, menu, pos, id, index }) => {
                 let (hwnd, menu, pos, id, index) = (*hwnd, *menu, *pos, *id, *index);
-                if cmd.greyed {
-                    // Apps work out which commands are on as a menu opens (Chrome on the Mac did too): tell it the
-                    // menu is opening, then read the command again. Still greyed out: not chosen.
-                    unsafe {
-                        let _ = SendMessageTimeoutW(hwnd, WM_INITMENUPOPUP, WPARAM(menu.0 as usize), LPARAM(index as isize), SMTO_ABORTIFHUNG, 300, None);
-                        let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_STATE, ..Default::default() };
-                        if GetMenuItemInfoW(menu, pos, true, &mut mi).is_err() || mi.fState.0 & MFS_DISABLED.0 != 0 {
-                            return false;
-                        }
+                unsafe {
+                    // A window with a dialog open over it takes no menu commands from the person: none from Wilco.
+                    if !IsWindowEnabled(hwnd).as_bool() {
+                        return false;
                     }
+                    // Apps work out which commands are on only as a menu opens (Paste with nothing copied, Undo with
+                    // nothing to undo): tell it the menu is opening, then read the command again. Greyed out: not chosen.
+                    let _ = SendMessageTimeoutW(hwnd, WM_INITMENUPOPUP, WPARAM(menu.0 as usize), LPARAM(index as isize), SMTO_ABORTIFHUNG, 300, None);
+                    let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_STATE, ..Default::default() };
+                    if GetMenuItemInfoW(menu, pos, true, &mut mi).is_err() || mi.fState.0 & MFS_DISABLED.0 != 0 {
+                        return false;
+                    }
+                    PostMessageW(Some(hwnd), WM_COMMAND, WPARAM((id & 0xFFFF) as usize), LPARAM(0)).is_ok()
                 }
-                unsafe { PostMessageW(Some(hwnd), WM_COMMAND, WPARAM((id & 0xFFFF) as usize), LPARAM(0)).is_ok() }
             }
             Some(MenuRef::Uia(el)) => {
                 let el = el.clone();

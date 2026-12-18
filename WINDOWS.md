@@ -74,10 +74,10 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
 
 | Step | How on Windows |
 |---|---|
-| `menu` | An open right-click or popup menu first (UI Automation). Then a classic menu bar, read through its HMENU without opening it, and chosen by posting its command to the window. A greyed-out command gets the menu's "opening" message first and is chosen only if it then turns on. Then a menu bar the app draws itself (XAML, as in the new Notepad), opened one menu at a time. Chrome, Edge and Office have no menu bar: the agent presses their menu button and then uses `menu` on the open menu |
-| `window` | Left and right halves and center of the display's work area, by SetWindowPos (the invisible border allowed for); fill is maximize; next display keeps a maximized window maximized; full screen is F11 through the key gate, pressed only when the window is not already that way; minimize |
+| `menu` | An open right-click or popup menu first (UI Automation). Then a classic menu bar, read through its HMENU without opening it, and chosen by posting its command to the window. Every command gets its menu's "opening" message first (apps work out which commands are on only then) and is chosen only if it is on; nothing is chosen while a dialog is open over the window. Then a menu bar the app draws itself (XAML, as in the new Notepad), opened one menu at a time. Chrome, Edge and Office have no menu bar: the agent presses their menu button and then uses `menu` on the open menu |
+| `window` | Left and right halves and center of the display's work area, by SetWindowPos (the invisible border allowed for); fill is maximize; next display keeps a maximized window maximized; full screen is F11 through the key gate, only in browsers, File Explorer and VLC (elsewhere F11 does other things), and only when the window is not already that way; minimize |
 | `right_click`, `double_click`, `drag` | SendInput, after the app is brought to the front and the spot is checked to be its own window |
-| `text` | Unicode key presses where the keyboard is |
+| `text` | Unicode key presses where the keyboard is; never a line break, tab or other control key (the same for `type` when it falls back to keys) |
 | `open` | A website in a new tab of the browser in use (Ctrl+T, the address, Return), else ShellExecute; files and folders by ShellExecute; apps by name |
 | `volume` | The default output's own volume control (IAudioEndpointVolume): up and down by 12, mute, unmute, a level |
 
@@ -112,6 +112,13 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
 
 ## Not done yet (TODO)
 
+- **Known gaps in the gates:**
+  - A double-click (or press) on a program in File Explorer runs it. `open` refuses programs, but Explorer hides
+    extensions, so a label cannot tell.
+  - A Start-menu shortcut to a terminal whose name is not on the never-list ("Developer Command Prompt", "Anaconda
+    Prompt", "Git CMD") opens before the identity check refuses its window. Fix: resolve the `.lnk` target and check
+    it against the never-list before opening. This was there before the full-use steps.
+  - The keyboard route to File > Exit (Alt+F, then X) does not ask, as `menu` would.
 - **Merging `first-version`:** hear.py conflicts (d79ca55 changed its speech-to-text start, where plat.py's
   `stt_cmd` goes). prompt.txt is not changed here; talk.ps1 rewrites the Mac words of both its versions.
 
