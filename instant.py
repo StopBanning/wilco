@@ -4,6 +4,7 @@ that by 3"), goes to the agent as usual. The steps go through `vd do`, the same 
 
 match(text, apps) -> (app, steps, said) or None
 """
+import os
 import re
 from urllib.parse import quote_plus
 
@@ -58,6 +59,15 @@ def browser_of(apps):
 
 def calc_of(apps):
     return next((a for a in apps if a.lower() == "calculator"), None)
+
+
+# Windows Calculator names its buttons in words ("One", "Multiply by"); macOS's Calculator in digits and verbs.
+WIN_CALC = {"0": "Zero", "1": "One", "2": "Two", "3": "Three", "4": "Four", "5": "Five", "6": "Six", "7": "Seven",
+            "8": "Eight", "9": "Nine", "Decimal": "Decimal separator", "Add": "Plus", "Subtract": "Minus",
+            "Multiply": "Multiply by", "Divide": "Divide by"}
+
+def calc_names(keys):
+    return [WIN_CALC.get(k, k) for k in keys] if os.name == "nt" else keys
 
 
 def digits(n):
@@ -168,7 +178,7 @@ def match(text, apps):
             a, op, b = digits(m.group(1)), OPS[m.group(2)], digits(m.group(3))
             if a is not None and b is not None:
                 # Escape twice clears whatever is there (the key reads "AC" or "C" depending on the display).
-                return calc, [{"key": "escape"}, {"key": "escape"}, {"press": a + [op] + b + ["Equals"]}], None
+                return calc, [{"key": "escape"}, {"key": "escape"}, {"press": calc_names(a + [op] + b + ["Equals"])}], None
     return None
 
 

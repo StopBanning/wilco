@@ -76,7 +76,15 @@ pub fn steps_in_words(steps: &[Value]) -> String {
         })
     };
     let ends = ["Equals", "All Clear", "Clear", "AC", "C", "Clear entry"];
-    let digit = |p: &str| p.chars().count() == 1 && p.chars().next().unwrap().is_ascii_digit();
+    // Windows Calculator names its digit buttons in words ("One").
+    const WORDS: [&str; 10] = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+    let digit_of = |p: &str| -> Option<char> {
+        if p.chars().count() == 1 && p.chars().next().unwrap().is_ascii_digit() {
+            return p.chars().next();
+        }
+        WORDS.iter().position(|w| *w == p).map(|i| (b'0' + i as u8) as char)
+    };
+    let digit = |p: &str| digit_of(p).is_some();
     let calcish = presses.iter().all(|p| digit(p) || op(p).is_some() || ends.contains(&p.as_str()));
     if !presses.is_empty() && calcish && presses.iter().any(|p| digit(p)) {
         let mut sum = String::new();
@@ -84,7 +92,7 @@ pub fn steps_in_words(steps: &[Value]) -> String {
             match op(p) {
                 Some(".") => sum.push('.'),
                 Some(o) => sum.push_str(&format!(" {o} ")),
-                None => sum.push_str(p),
+                None => sum.extend(digit_of(p)),
             }
         }
         return clip(&format!("Working out {}", sum.trim()), 46);
@@ -106,6 +114,8 @@ mod tests {
     fn sums_and_typing() {
         let s = json!([{"press": ["1", "2", "Multiply", "1", "2", "Equals"]}]);
         assert_eq!(steps_in_words(s.as_array().unwrap()), "Working out 12 \u{00D7} 12");
+        let s = json!([{"press": ["One", "Two", "Multiply by", "Three", "Decimal separator", "Five", "Equals"]}]);
+        assert_eq!(steps_in_words(s.as_array().unwrap()), "Working out 12 \u{00D7} 3.5");
         let s = json!([{"key": "cmd+t"}, {"type": "Address", "text": "red pandas"}, {"key": "return"}]);
         assert_eq!(steps_in_words(s.as_array().unwrap()), "Typing \u{201C}red pandas\u{201D}");
         let s = json!([{"key": "cmd+t"}]);

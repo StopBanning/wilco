@@ -16,13 +16,15 @@ Test mode: --feed file.wav plays a recording in real time instead of the microph
 import argparse, json, os, re, subprocess, sys, tempfile, threading, time, queue, wave
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import instant
+import plat
 import wake as wakeword
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--mcp-config", required=True)
 ap.add_argument("--settings", required=True)
 ap.add_argument("--model", default="sonnet")
-ap.add_argument("--prompt", required=True, help="the system prompt, as text")
+ap.add_argument("--prompt", default="", help="the system prompt, as text")
+ap.add_argument("--prompt-file", default="", help="the system prompt, in a file (talk.ps1)")
 ap.add_argument("--overlay-id", default="")
 ap.add_argument("--pause", default="800")
 ap.add_argument("--early", default="400", help="send a finished sentence after this much quiet (ms); 0 = off")
@@ -34,6 +36,11 @@ ap.add_argument("--feed", default="")
 ap.add_argument("--log", default="")
 ap.add_argument("--quiet", action="store_true", help="no terminal chatter (tests)")
 a = ap.parse_args()
+if not a.prompt and a.prompt_file:
+    with open(a.prompt_file, encoding="utf-8") as fh:
+        a.prompt = fh.read()
+if not a.prompt:
+    ap.error("--prompt or --prompt-file is needed")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Where a run leaves its logs and sound pieces: next to the scripts, or VD_HOME (the Mac app sets it, since an app's
@@ -66,7 +73,7 @@ def pill(**d):
     """18 Dec: was a vd launch the caller waited for (about 40 ms each, several per request, one just before the
     request went to the agent). Now in order, on its own thread."""
     if a.overlay_id:
-        args = [os.path.join(HERE, "vd"), "show", "--id", a.overlay_id]
+        args = [plat.exe(HERE, "vd"), "show", "--id", a.overlay_id]
         for k, v in d.items():
             args += ["--" + k, v]
         pill_q.put(args)
@@ -83,10 +90,10 @@ threading.Thread(target=pill_worker, daemon=True).start()
 
 # ---- the agent: one open Claude Code session
 claude = None if a.dry else subprocess.Popen(
-    ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-chrome",
+    [plat.claude(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-chrome",
      "--mcp-config", a.mcp_config, "--strict-mcp-config", "--tools", "",
      "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
-     "--setting-sources", "project", "--settings", a.settings, "--model", a.model, "--system-prompt", a.prompt],
+     "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
     env={k: v for k, v in os.environ.items() if k != "CLAUDECODE"})
 busy = threading.Event()
@@ -96,7 +103,7 @@ pending = [0]
 last_out = [time.time()]
 
 # ---- stop: a spoken "stop" or the pill's stop button ends what the agent is doing, at once
-STOP_FILE = os.path.join(tempfile.gettempdir(), "vd-stop-" + a.overlay_id) if a.overlay_id else None
+STOP_FILE = os.path.join(plat.run_dir(), "vd-stop-" + a.overlay_id) if a.overlay_id else None
 STOP_WORDS = {"stop", "stop it", "stop that", "stop stop", "stop now", "cancel", "cancel that", "never mind", "nevermind",
               "wait stop", "no stop", "abort"}
 stop_seen = [False]
@@ -146,7 +153,7 @@ speaking = [None]
 speech_on = threading.Event()        # set while it speaks and for the echo's tail after
 
 def voiceover_on():
-    return subprocess.run(["pgrep", "-xq", "VoiceOver"]).returncode == 0
+    return plat.screen_reader_on()
 
 def for_speech(text):
     """The words worth saying: no markdown, the first sentence, and the next only while it all stays short (about
@@ -175,9 +182,7 @@ SOUNDS = os.environ.get("VD_SOUNDS", "1") != "0"
 SOUND_FILES = {"heard": "Tink", "needs": "Glass", "asleep": "Bottle", "awake": "Pop"}
 
 def sound_cmd(name):
-    # 18 Dec: Glass and Pop ring for 1.6 s, and the microphone is shut while they play, so a question waited 1.85 s
-    # behind its chime and words said just after a wake were lost. 0.5 s is enough to know the sound.
-    return ["afplay", "-v", "0.3"] + ([] if name == "heard" else ["-t", "0.5"]) + ["/System/Library/Sounds/%s.aiff" % SOUND_FILES[name]]
+    return plat.sound_cmd(name, SOUND_FILES[name])
 
 def earcon(name):
     if not SOUNDS:
@@ -232,8 +237,7 @@ def speaker():
             pill(json=json.dumps({"announce": text}))
             time.sleep(min(20, 0.6 + len(text.split()) / 2.6))      # VoiceOver gives no "done": a fair guess at its pace
         else:
-            cmd = ["say"] + (["-v", os.environ["VD_VOICE"]] if os.environ.get("VD_VOICE") else []) + \
-                  (["-r", os.environ["VD_RATE"]] if os.environ.get("VD_RATE") else []) + ["--", text]
+            cmd = plat.say_cmd(HERE, text)
             speaking[0] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             speaking[0].wait()
         time.sleep(0.3)                                             # the room's echo dies away
@@ -248,8 +252,8 @@ threading.Thread(target=speaker, daemon=True).start()
 # ---- asking first (17 Dec): the screen tool waits for the person's yes before anything that can spend, send or
 # delete. It writes the question to the confirm file; what the microphone hears next answers it. Only a whole short
 # "yes" counts as yes, never a sentence that has "yes" in it; anything that starts with no, don't, stop or cancel is no.
-CONFIRM_FILE = os.path.join(tempfile.gettempdir(), "vd-confirm-" + a.overlay_id) if a.overlay_id else None
-ANSWER_FILE = os.path.join(tempfile.gettempdir(), "vd-answer-" + a.overlay_id) if a.overlay_id else None
+CONFIRM_FILE = os.path.join(plat.run_dir(), "vd-confirm-" + a.overlay_id) if a.overlay_id else None
+ANSWER_FILE = os.path.join(plat.run_dir(), "vd-answer-" + a.overlay_id) if a.overlay_id else None
 confirm = [None]                     # the question waiting for an answer: {"nonce", "question"}
 YES = {"yes", "yeah", "yep", "yup", "yes please", "yes do it", "yes go ahead", "do it", "go ahead", "go for it", "sure",
        "okay", "ok", "yes okay", "confirm", "yes confirm", "press it", "yes press it", "correct", "that's right", "yes yes"}
@@ -281,7 +285,7 @@ def answer_confirm(ans, text):
         return
     tmp = ANSWER_FILE + ".tmp"
     open(tmp, "w").write(c["nonce"] + " " + ans)
-    os.replace(tmp, ANSWER_FILE)
+    plat.replace(tmp, ANSWER_FILE)
     confirm[0] = None
     log(event="confirm_answer", answer=ans, text=text)
     out("> " + text + ("   (yes: doing it)" if ans == "yes" else "   (no: not done)"))
@@ -372,9 +376,9 @@ def read_claude():
     os._exit(0)
 
 # ---- the ears and the words
-larynx = subprocess.Popen([LARYNX, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+larynx = subprocess.Popen(plat.stt_cmd(HERE, LARYNX), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, bufsize=1)
-ears_cmd = [a.ears or os.path.join(HERE, "ears"), "--pause", a.pause, "--early", a.early, "--out", SPOOL]
+ears_cmd = [a.ears or plat.exe(HERE, "ears"), "--pause", a.pause, "--early", a.early, "--out", SPOOL]
 if a.feed:
     ears_cmd += ["--feed", a.feed, "--pace"]
 OVERLAY_ENV = dict(os.environ, VD_OVERLAY=a.overlay_id) if a.overlay_id else None   # the pill's waveform and pointer
@@ -787,7 +791,7 @@ def apps_now():
         return APPS
     if time.time() - _apps_cache[0] > 5:
         try:
-            r = subprocess.run([a.vd or os.path.join(HERE, "vd"), "apps"], capture_output=True, text=True, timeout=5)
+            r = subprocess.run([a.vd or plat.exe(HERE, "vd"), "apps"], capture_output=True, text=True, timeout=5)
             _apps_cache[1] = [l.split("\t")[2] for l in r.stdout.splitlines() if l.count("\t") >= 2]
         except (subprocess.SubprocessError, OSError):
             pass
@@ -813,7 +817,7 @@ def run_instant(hit, text):
     if app is None:                                             # nothing shared to show it in: the answer is all
         done_here.append(f'told them {said} ("{text}")')
         return True
-    vd = a.vd or os.path.join(HERE, "vd")
+    vd = a.vd or plat.exe(HERE, "vd")
     try:
         r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps),
                             "--log", os.path.join(RUN, "instant.jsonl")] + (["--no-look"] if said else []),

@@ -9,3 +9,7 @@ __pycache__/
 /brand/explore/
 /dist/
 /Wilco
+# built Windows helpers (windows/build.ps1 makes them)
+/vd.exe
+/ears.exe
+/Wilco.exe
