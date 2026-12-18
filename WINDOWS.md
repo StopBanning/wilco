@@ -35,6 +35,7 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
   set or typed into.
 - **Return or Enter in a text box asks first,** unless the box is a search or address box. Windows fails closed: if
   the focused element cannot be read, it asks.
+- **Focus that cannot be read counts against it.** Return asks first, and typing key by key is refused.
 - **Keys and raw clicks go only to the shared app.** On Windows a key goes to whatever window is in front, so Wilco
   brings the app to the front first. If the app will not come to the front, the step is refused.
 - **Only the Mac's key list is offered.** Keys keep their Mac names: cmd+t is Ctrl+T, and cmd+[ / cmd+] are Alt+Left
@@ -111,7 +112,7 @@ This puts `ears.exe`, `vd.exe` and `Wilco.exe` next to `hear.py`. All 36 tests s
 **3. Check each part on its own.** The safe ones come first, and none of them opens the microphone.
 
 ```
-.\Wilco.exe --check                      # what is missing, in words
+.\Wilco.exe --check | Out-Host           # what is missing, in words (Out-Host makes PowerShell wait for it)
 .\ears.exe --status                      # "authorized <microphone>" (it opens the device and closes it at once)
 .\ears.exe --feed C:\path\talk.wav --out $env:TEMP\ears-test
 .\vd.exe apps

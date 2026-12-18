@@ -632,9 +632,28 @@ struct Need {
     url: &'static str,
 }
 
+fn reg_str(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let (k, n) = (wide(key), wide(name));
+    let mut buf = [0u16; 64];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(root, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).ok().ok()?;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// The privacy switches for the microphone (the whole PC, this person, and desktop apps), read without opening it
+/// (the Mac app only reads the permission too). A switch never set counts as on.
+fn mic_allowed() -> bool {
+    let base = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
+    let off = |root: HKEY, key: &str| reg_str(root, key, "Value").map(|v| v.eq_ignore_ascii_case("Deny")).unwrap_or(false);
+    !(off(HKEY_LOCAL_MACHINE, base) || off(HKEY_CURRENT_USER, base) || off(HKEY_CURRENT_USER, &format!("{base}\\NonPackaged")))
+}
+
 fn missing() -> Vec<Need> {
     let mut out = vec![];
-    if super::mic::check().is_err() {
+    if !mic_allowed() {
         out.push(Need { what: "Microphone", fix: "so Wilco can hear you (Settings > Privacy & security > Microphone: let desktop apps use it)", url: "ms-settings:privacy-microphone" });
     }
     if recognizer().is_none() {
@@ -848,7 +867,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TRAY => {
             // NOTIFYICON_VERSION_4: the event is in the low word of lParam (NIN_SELECT + 1 is NIN_KEYSELECT).
             let ev = (lp.0 & 0xFFFF) as u32;
-            if ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == NIN_SELECT + 1 || ev == WM_LBUTTONUP {
+            // A left click also sends WM_LBUTTONUP before NIN_SELECT: answering both would open the menu twice.
+            if ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == NIN_SELECT + 1 {
                 show_menu(hwnd);
             }
             LRESULT(0)
@@ -911,6 +931,7 @@ fn check() -> i32 {
     println!("claude: {}", show(claude_path()));
     println!("python: {}", show(python_path()));
     println!("speech to text: {}", recognizer().unwrap_or_else(|| "missing".into()));
+    println!("microphone switches: {}", if mic_allowed() { "on" } else { "off" });
     println!("microphone: {}", match super::mic::check() { Ok(n) => format!("allowed ({n})"), Err(e) => format!("not allowed ({e})") });
     println!("apps: {}", if any_app(&m) { "any".to_string() } else { chosen_apps(&m).join(", ") });
     let v: Vec<String> = super::vd_main::voices().into_iter().map(|(n, _)| n).collect();

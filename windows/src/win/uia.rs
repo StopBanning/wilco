@@ -447,12 +447,13 @@ impl Backend for Uia {
         }
     }
 
-    /// The focused element when it is this app's. Anything unreadable counts as a text box (asks before Return).
+    /// The focused element when it is this app's; None when it is another app's or cannot be read.
     fn focused(&mut self, pid: u32) -> Option<Focused> {
         let el = unsafe { self.auto.GetFocusedElementBuildCache(&self.one).ok()? };
         let owner = match cached(&el, UIA_ProcessIdPropertyId) {
             Var::Int(p) => p as u32,
-            _ => return Some(Focused { label: String::new(), text_box: true, search_kind: false, password: false }),
+            // Unreadable: None, which fails closed (Return asks first, typing key by key is refused).
+            _ => return None,
         };
         if owner != pid {
             return None;
@@ -462,7 +463,7 @@ impl Backend for Uia {
         let text_box = ct == UIA_EditControlTypeId || (ct == UIA_DocumentControlTypeId && editable) || (ct == UIA_ComboBoxControlTypeId && editable);
         let aria = bstr(unsafe { el.CachedAriaRole() }).to_lowercase();
         let kind = bstr(unsafe { el.CachedLocalizedControlType() }).to_lowercase();
-        let password = unsafe { el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false) };
+        let password = unsafe { el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true) };
         Some(Focused {
             label: bstr(unsafe { el.CachedName() }),
             text_box,
