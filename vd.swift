@@ -765,8 +765,24 @@ final class Session {
             }
             args = [w]
         } else if w.hasPrefix("/") || w.hasPrefix("~") {
-            w = (w as NSString).expandingTildeInPath
-            guard FileManager.default.fileExists(atPath: w) else { return ("no file or folder at \(w)", false) }
+            w = ((w as NSString).expandingTildeInPath as NSString).resolvingSymlinksInPath
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: w, isDirectory: &isDir) else { return ("no file or folder at \(w)", false) }
+            let ext = (w as NSString).pathExtension.lowercased()
+            // An app by its path goes through the same rules as an app by its name (never terminals or password
+            // managers; with a list, only the chosen apps).
+            if ext == "app" {
+                let name = Bundle(path: w)?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? ((w as NSString).lastPathComponent as NSString).deletingPathExtension
+                return open(name)
+            }
+            // Never a program or a script: opening one runs it (a .command file runs in Terminal).
+            let runs: Set<String> = ["command", "sh", "zsh", "bash", "csh", "tcsh", "ksh", "fish", "tool", "terminal", "workflow", "scpt",
+                                     "scptd", "applescript", "py", "rb", "pl", "php", "js", "jar", "pkg", "mpkg", "dmg", "action",
+                                     "osax", "prefpane", "bundle", "plugin", "kext", "webloc", "inetloc", "fileloc", "url"]
+            if runs.contains(ext) || (!isDir.boolValue && FileManager.default.isExecutableFile(atPath: w)) {
+                log("open", ["what": w, "refused": "runs"])
+                return ("Refused: opening \((w as NSString).lastPathComponent) would run it. Wilco opens documents, folders, websites and apps, never programs or scripts.", false)
+            }
             args = [w]
         } else {
             if neverApp(w) { return ("Refused: Wilco never opens \(w) (terminals and password managers are the person's alone).", false) }
