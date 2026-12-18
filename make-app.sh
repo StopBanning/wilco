@@ -31,7 +31,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSSpeechRecognitionUsageDescription</key><string>Wilco turns what you say into words on this Mac, with the Mac's own speech recognition.</string>
   <key>NSMicrophoneUsageDescription</key><string>Wilco listens for what you ask it to do. Your speech is turned into words on this Mac and the sound is not kept.</string>

@@ -24,8 +24,8 @@ isn't meant for it, such as a meeting, so it doesn't spend your plan on that.
 
 ## What you need
 
-- A Mac with macOS 26 or later. macOS 14 and 15 work too, with [Larynx](https://github.com/StopBanning/larynx) for
-  the speech, and a plain dark pill instead of the glass one.
+- A Mac with macOS 26 or later. macOS 15 works too on an Apple silicon Mac, with
+  [Larynx](https://github.com/StopBanning/larynx) for the speech, and a plain dark pill instead of the glass one.
 - A Claude plan that includes Claude Code (Pro or higher).
 
 ## Install
