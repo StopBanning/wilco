@@ -491,7 +491,10 @@ def _arm_held_timer():
     if not held:
         return
     joined = " ".join(t for _, t in held if t)
-    wait = 0.0 if sure_done(joined) else GRACE if finished(joined) and not choppy(joined) else PATIENCE
+    # A reply of one or two words with an end mark ("No.", "Do it.") is short, not cut off: the grace, not the
+    # 2 s wait (18 Dec: those words are on the unfinished and opener lists, which are for longer sentences).
+    short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?"
+    wait = 0.0 if sure_done(joined) else GRACE if (finished(joined) or short_reply) and not choppy(joined) else PATIENCE
     if wait <= 0:
         threading.Thread(target=flush_held, daemon=True).start()
     else:
