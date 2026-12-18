@@ -50,10 +50,12 @@ aloud.
 
 <table>
 <tr>
-<td align="center"><img src="docs/images/pill-hearing.png" alt="Pill: Listening" width="200"><br><sub>Listening</sub></td>
-<td align="center"><img src="docs/images/pill-busy.png" alt="Pill: working, with its steps" width="260"><br><sub>Working, step by step</sub></td>
-<td align="center"><img src="docs/images/pill-needs.png" alt="Pill: Waiting for your OK" width="200"><br><sub>Waiting for your yes</sub></td>
-<td align="center"><img src="docs/images/pill-asleep.png" alt="Pill: Asleep, say Wilco, wake up" width="200"><br><sub>Asleep</sub></td>
+<td align="center" width="50%"><img src="docs/images/pill-hearing.png" alt="Pill: Listening" width="232"><br><sub><b>Listening</b></sub></td>
+<td align="center" width="50%"><img src="docs/images/pill-busy.png" alt="Pill: working, with its steps listed" width="340"><br><sub><b>Working</b>, step by step</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/pill-needs.png" alt="Pill: Waiting for your OK" width="277"><br><sub><b>Waiting for your yes</b></sub></td>
+<td align="center"><img src="docs/images/pill-asleep.png" alt="Pill: Asleep, say Wilco, wake up" width="286"><br><sub><b>Asleep</b>, until you say its name</sub></td>
 </tr>
 </table>
 
