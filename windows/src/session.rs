@@ -125,9 +125,191 @@ pub trait Backend {
     fn screen_center(&mut self, item: &Item) -> Option<[f64; 2]>;
     /// Handles no longer needed can be let go.
     fn keep_only(&mut self, handles: &HashSet<u64>);
+
+    // ---- full use of the PC (vd.swift 07ab7be): menus, windows, the mouse, opening things, the volume. The gates
+    // stay in the session; these only do what they are told.
+
+    /// Looks for a command in the app's menus, an open right-click or popup menu first, then the menu bar, offering
+    /// each command to `found.offer`. It may open menus to read them; close_menus shuts them again.
+    fn menu_find(&mut self, _pid: u32, _want: &[String]) -> MenuFound {
+        MenuFound::default()
+    }
+    fn menu_choose(&mut self, _pid: u32, _cmd: &MenuCmd) -> bool {
+        false
+    }
+    fn close_menus(&mut self, _pid: u32) {}
+    /// The commands of the app's open right-click or popup menu, if one is open.
+    fn open_menu(&mut self, _pid: u32) -> Option<Vec<String>> {
+        None
+    }
+    /// The displays' work areas (without the taskbar), in screen pixels.
+    fn displays(&mut self) -> Vec<Rect> {
+        vec![]
+    }
+    /// Moves and sizes the app's window to this visible frame (a maximized window is restored first).
+    fn set_frame(&mut self, _pid: u32, _r: Rect) -> bool {
+        false
+    }
+    fn maximize(&mut self, _pid: u32) -> bool {
+        false
+    }
+    fn minimize(&mut self, _pid: u32) -> bool {
+        false
+    }
+    fn is_maximized(&mut self, _pid: u32) -> bool {
+        false
+    }
+    /// Whether the window covers its whole display, with no frame: full screen.
+    fn is_full_screen(&mut self, _pid: u32) -> Option<bool> {
+        None
+    }
+    /// A real mouse click at a screen point: the right button, or the left `clicks` times.
+    fn mouse(&mut self, _x: f64, _y: f64, _right: bool, _clicks: u32) {}
+    /// A real mouse drag between two screen points.
+    fn drag(&mut self, _from: (f64, f64), _to: (f64, f64)) {}
+    /// Opens a website, file or folder in the app the system uses for it.
+    fn shell_open(&mut self, _what: &str) -> bool {
+        false
+    }
+    /// Changes the sound volume; the level afterwards (0..100).
+    fn volume(&mut self, _v: Vol) -> Option<u32> {
+        None
+    }
+}
+
+/// A command in the app's menus: its path from the top ("View", "Zoom", "Zoom In"), whether it is greyed out now,
+/// and the backend's own handle to it.
+#[derive(Clone, Debug)]
+pub struct MenuCmd {
+    pub path: Vec<String>,
+    pub greyed: bool,
+    pub h: u64,
+}
+
+#[derive(Default, Debug)]
+pub struct MenuFound {
+    pub hit: Option<MenuCmd>,
+    /// Commands whose names hold what was asked: offered as close ones.
+    pub near: Vec<String>,
+    /// The app has a menu bar or an open menu at all.
+    pub has_menus: bool,
+}
+
+impl MenuFound {
+    /// Looks at one command (its path, own name last); true when it is the one asked for and the search can stop.
+    pub fn offer(&mut self, path: &[String], greyed: bool, h: u64, want: &[String]) -> bool {
+        self.has_menus = true;
+        let shown = || path.iter().map(|p| gates::menu_label(p)).collect::<Vec<_>>();
+        match gates::menu_match(path, want) {
+            gates::MenuMatch::Yes => {
+                if self.hit.is_none() {
+                    self.hit = Some(MenuCmd { path: shown(), greyed, h });
+                }
+                true
+            }
+            gates::MenuMatch::Near => {
+                if self.near.len() < 6 {
+                    self.near.push(shown().join(" > "));
+                }
+                false
+            }
+            gates::MenuMatch::No => false,
+        }
+    }
+}
+
+/// How a window step moves the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Left,
+    Right,
+    Fill,
+    Center,
+    NextDisplay,
+    FullScreen,
+    ExitFullScreen,
+    Minimize,
+}
+
+impl Place {
+    /// vd.swift's words, in its order (so "full screen" is not "fill" and "exit full screen" is not "full screen").
+    pub fn parse(how: &str) -> Option<Place> {
+        let h = how.to_lowercase();
+        Some(if h.contains("full screen") || h.contains("fullscreen") || h.contains("exit full") {
+            if h.contains("exit") || h.contains("leave") { Place::ExitFullScreen } else { Place::FullScreen }
+        } else if h.contains("minim") {
+            Place::Minimize
+        } else if ["next", "other", "display", "monitor", "screen"].iter().any(|w| h.contains(w)) {
+            Place::NextDisplay
+        } else if h.contains("left") {
+            Place::Left
+        } else if h.contains("right") {
+            Place::Right
+        } else if ["fill", "full", "max", "big"].iter().any(|w| h.contains(w)) {
+            Place::Fill
+        } else if h.contains("cent") {
+            Place::Center
+        } else {
+            return None;
+        })
+    }
+}
+
+/// Where a window goes: half of its display, the middle of it, or onto the next display at the same place.
+pub fn placement(frame: Rect, areas: &[Rect], how: Place) -> Result<Rect, String> {
+    if areas.is_empty() {
+        return Err("no display found".into());
+    }
+    let (mx, my) = frame.mid();
+    let here = areas.iter().position(|a| a.contains(mx, my)).unwrap_or(0);
+    let a = areas[here];
+    Ok(match how {
+        Place::Left => Rect { x: a.x, y: a.y, w: (a.w / 2.0).floor(), h: a.h },
+        Place::Right => Rect { x: a.x + (a.w / 2.0).floor(), y: a.y, w: a.w - (a.w / 2.0).floor(), h: a.h },
+        Place::Fill => a,
+        Place::Center => Rect { x: a.x + (a.w - frame.w) / 2.0, y: a.y + (a.h - frame.h) / 2.0, ..frame },
+        Place::NextDisplay => {
+            if areas.len() < 2 {
+                return Err("there is only one display".into());
+            }
+            let to = areas[(here + 1) % areas.len()];
+            let fx = (frame.x - a.x) / a.w.max(1.0);
+            let fy = (frame.y - a.y) / a.h.max(1.0);
+            let (w, h) = (frame.w.min(to.w), frame.h.min(to.h));
+            Rect { x: (to.x + fx * to.w).min(to.x + to.w - w).max(to.x), y: (to.y + fy * to.h).min(to.y + to.h - h).max(to.y), w, h }
+        }
+        _ => return Err("not a place".into()),
+    })
+}
+
+/// A volume step: up, down, mute, unmute, or a level 0..100.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vol {
+    Up,
+    Down,
+    Mute,
+    Unmute,
+    Set(u32),
+}
+
+impl Vol {
+    pub fn parse(v: &str) -> Option<Vol> {
+        let l = v.trim().to_lowercase();
+        Some(match l.as_str() {
+            "up" | "louder" => Vol::Up,
+            "down" | "quieter" | "softer" => Vol::Down,
+            "mute" | "off" => Vol::Mute,
+            "unmute" | "on" => Vol::Unmute,
+            _ => {
+                let digits: String = l.chars().filter(|c| c.is_ascii_digit()).collect();
+                Vol::Set(digits.parse::<u32>().ok()?.min(100))
+            }
+        })
+    }
 }
 
 pub const WALK_LIMIT: usize = 400;
+pub const STEP_KINDS: &str = "press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait";
 /// The picture must reach the model at the size the elements were measured in. Vision models shrink anything over
 /// about 1.15 megapixels or 1568 pixels on its long side, which would shift every click point: stay under both.
 pub fn picture_scale(w: f64, h: f64) -> f64 {
@@ -567,9 +749,14 @@ impl<B: Backend> Session<B> {
     }
 
     pub fn key(&mut self, name: &str) -> (String, bool) {
-        let Some((k, key)) = gates::key(name) else {
-            self.log("key", json!({"key": name, "refused": "not offered"}));
-            return (format!("Refused: the key \"{name}\" is not offered. Offered: {}.", gates::offered_keys()), false);
+        // Any key with any modifiers (vd.swift 07ab7be). Those that close, quit, send or delete at once wait for the
+        // person's yes, like a press of such a button; the Windows key, Task Manager and the Start menu never.
+        let (k, key) = match gates::parse_key(name) {
+            Ok(x) => x,
+            Err(why) => {
+                self.log("key", json!({"key": name, "refused": if why.starts_with("Refused") { "never" } else { "unknown" }}));
+                return (why, false);
+            }
         };
         let pid = self.pid();
         // Windows sends keys to the window in front, whatever it is: never press one unless it is this app's.
@@ -577,22 +764,30 @@ impl<B: Backend> Session<B> {
             self.log("key", json!({"key": k, "refused": "not in front"}));
             return (format!("Not done: {} is not the window in front, and a key goes to the window in front. Nothing was pressed. Tell the person.", self.app_name()), false);
         }
-        if ["return", "enter", "space"].contains(&k.as_str()) {
+        let mut ask: Option<(String, String)> = gates::risky_key(&k).map(|risk| (format!("Press {k} ({risk})"), format!("{k} {risk}")));
+        if ask.is_none() && k == "del" {
+            // The Delete key deletes the selected file in File Explorer, or the selected mail: it asks unless a text
+            // box has the focus (unreadable focus asks too).
+            match self.b.focused(pid) {
+                Some(f) if f.text_box && !f.password => {}
+                _ => ask = Some(("Press Delete (it can delete what is selected)".into(), "Delete".into())),
+            }
+        }
+        if ask.is_none() && (k == "return" || k == "space") {
             // Read what the key lands on: unreadable focus asks too (fails closed).
-            let f = self.b.focused(pid);
-            let (q, label) = match &f {
-                Some(f) => (gates::key_question(&k, f), f.label.clone()),
-                None => (Some(format!("Press {}", if k == "space" { "Space" } else { "Return" })), String::new()),
+            ask = match self.b.focused(pid) {
+                Some(f) => gates::key_question(&k, &f).map(|q| (q, f.label.clone())),
+                None => Some((format!("Press {}", if k == "space" { "Space" } else { "Return" }), String::new())),
             };
-            if let Some(q) = q {
-                if let Some(why) = self.ask_or_refuse(&q, None, &label) {
-                    self.log("key", json!({"key": name, "refused": label}));
-                    return (why, false);
-                }
-                // The yes took time: the person may have moved on. The key still goes only to this app.
-                if !self.b.front(pid) {
-                    return (format!("Not done: {} is no longer the window in front. Nothing was pressed.", self.app_name()), false);
-                }
+        }
+        if let Some((q, label)) = ask {
+            if let Some(why) = self.ask_or_refuse(&q, None, &label) {
+                self.log("key", json!({"key": k, "refused": label}));
+                return (why, false);
+            }
+            // The yes took time: the person may have moved on. The key still goes only to this app.
+            if !self.b.front(pid) {
+                return (format!("Not done: {} is no longer the window in front. Nothing was pressed.", self.app_name()), false);
             }
         }
         self.b.send_key(key);
@@ -673,6 +868,314 @@ impl<B: Backend> Session<B> {
         (format!("sent a mouse click to the point ({}, {}), where nothing is listed; check the window below", x as i64, y as i64), true)
     }
 
+    // ---- full use of the PC (vd.swift 07ab7be, Colin 18 Dec: "the people that need it the most will need that"):
+    // the app's own menus, moving and sizing windows, the mouse, opening things, the volume. The same rules hold:
+    // spend, send, delete, quit and close wait for the person's yes; password fields are never touched; a real
+    // mouse event goes only onto this app's own window, in front.
+
+    /// {"menu": "Zoom In"} or {"menu": "View > Zoom In"}: any command in the app's menus, or in its open right-click
+    /// menu. Modern apps (Chrome, Office's ribbon) have no menu bar: their "More" button opens one that this finds.
+    pub fn menu(&mut self, asked: &str) -> (String, bool) {
+        let want = gates::menu_want(asked);
+        if want.is_empty() {
+            return ("menu needs a command's name or path, like \"View > Zoom In\"".into(), false);
+        }
+        let pid = self.pid();
+        let found = self.b.menu_find(pid, &want);
+        let Some(cmd) = found.hit else {
+            self.b.close_menus(pid);
+            self.log("menu", json!({"asked": asked, "found": false}));
+            let app = self.app_name();
+            if !found.has_menus {
+                return (format!("{app} has no menu bar and no open menu. Try its shortcut (key), or press its menu button (often \"More options\" or \"Settings and more\") and then use menu"), false);
+            }
+            let near = if found.near.is_empty() { String::new() } else { format!(". Close ones: {}", found.near.join("; ")) };
+            return (format!("no menu command \"{asked}\" in {app}{near}"), false);
+        };
+        let label = cmd.path.join(" > ");
+        if gates::needs_person(&label) || gates::closes(&label) {
+            if let Some(why) = self.ask_or_refuse(&format!("Choose \u{201C}{}\u{201D}", clip(&label, 50)), None, &label) {
+                self.b.close_menus(pid);
+                self.log("menu", json!({"label": label, "refused": true}));
+                return (why, false);
+            }
+        }
+        let ok = self.b.menu_choose(pid, &cmd);
+        if !ok {
+            self.b.close_menus(pid);
+        }
+        self.log("menu", json!({"label": label, "ok": ok, "greyed": cmd.greyed}));
+        self.live.clear();
+        if ok {
+            (format!("chose {label}"), true)
+        } else {
+            (format!("could not choose {label}{}", if cmd.greyed { ": it is greyed out right now" } else { "" }), false)
+        }
+    }
+
+    /// {"window": "left" | "right" | "fill" | "center" | "next display" | "full screen" | "exit full screen" |
+    /// "minimize"}: moves the app's window. Fill is Windows' maximize; full screen is the app's own (F11).
+    pub fn window(&mut self, how: &str) -> (String, bool) {
+        let Some(place) = Place::parse(how) else {
+            return ("window takes left, right, fill, center, next display, full screen, exit full screen or minimize".into(), false);
+        };
+        let pid = self.pid();
+        let Some(w) = self.window_now() else { return (format!("{} has no window open", self.app_name()), false) };
+        self.live.clear();
+        let r = match place {
+            Place::FullScreen | Place::ExitFullScreen => {
+                let on = place == Place::FullScreen;
+                if self.b.is_full_screen(pid) == Some(on) {
+                    return (format!("the window is {} full screen already", if on { "in" } else { "out of" }), true);
+                }
+                // There is no full screen for every app on Windows: F11 is browsers', File Explorer's and most
+                // players' own. It goes through the key step, so only to this app, in front.
+                let (r, ok) = self.key("f11");
+                if !ok {
+                    return (r, false);
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                return match self.b.is_full_screen(pid) {
+                    Some(now) if now == on => (format!("{} full screen", if on { "made the window" } else { "left" }), true),
+                    Some(_) => (format!("pressed F11, but {} did not {} full screen: it may not have one", self.app_name(), if on { "go" } else { "leave" }), false),
+                    None => ("pressed F11 (full screen in most apps); look to check".into(), true),
+                };
+            }
+            Place::Minimize => {
+                let ok = self.b.minimize(pid);
+                (if ok { "minimized the window".into() } else { format!("could not minimize {}", self.app_name()) }, ok)
+            }
+            Place::Fill => {
+                let ok = self.b.maximize(pid);
+                (if ok { "the window fills the screen".into() } else { format!("{} did not let its window fill the screen", self.app_name()) }, ok)
+            }
+            _ => {
+                let areas = self.b.displays();
+                let to = match placement(w.frame, &areas, place) {
+                    Ok(r) => r,
+                    Err(why) => return (why, false),
+                };
+                let was_max = place == Place::NextDisplay && self.b.is_maximized(pid);
+                let mut ok = self.b.set_frame(pid, to);
+                if ok && was_max {
+                    ok = self.b.maximize(pid);
+                }
+                let h = how.to_lowercase();
+                (if ok { format!("moved the window ({h})") } else { format!("{} did not let its window move (an app run as administrator cannot be moved)", self.app_name()) }, ok)
+            }
+        };
+        self.log("window", json!({"how": how, "ok": r.1}));
+        r
+    }
+
+    /// Where a right-click, double-click or drag goes: [x, y] in picture pixels, or a label or id from the list.
+    /// The screen point and what is there, or why not. A password field is never the spot.
+    fn point_of(&mut self, v: &Value) -> Result<(f64, f64, String), String> {
+        if self.live.is_empty() {
+            self.reread();
+        }
+        if self.win.frame.w <= 0.0 {
+            return Err("the app has no window open".into());
+        }
+        let num = |v: Option<&Value>| -> Option<f64> {
+            match v? {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            }
+        };
+        if let Value::Array(a) = v {
+            let (Some(x), Some(y), 2) = (num(a.first()), num(a.get(1)), a.len()) else { return Err("a point is [x, y] in picture pixels".into()) };
+            let f = self.win.frame;
+            let (sx, sy) = (f.x + x / self.scale, f.y + y / self.scale);
+            if !f.contains(sx, sy) {
+                return Err("that point is outside the app's window".into());
+            }
+            let hit = self.live.iter().filter(|i| i.rect.contains(x, y))
+                .min_by(|a, b| (a.rect.w * a.rect.h).partial_cmp(&(b.rect.w * b.rect.h)).unwrap()).cloned();
+            if hit.as_ref().is_some_and(|h| h.secure) {
+                return Err("Refused: that point is on a password field.".into());
+            }
+            return Ok((sx, sy, hit.map(|h| h.label).filter(|l| !l.is_empty()).unwrap_or_else(|| format!("({}, {})", x as i64, y as i64))));
+        }
+        let item = self.find(v)?;
+        if item.secure {
+            return Err(format!("Refused: \"{}\" is a password field.", item.label));
+        }
+        let Some([x, y]) = self.b.screen_center(&item) else { return Err(format!("\"{}\" is not on the screen", item.label)) };
+        Ok((x, y, item.label))
+    }
+
+    /// A real mouse event lands on whatever window is on top at that point: the app is brought to the front and the
+    /// point checked to be its own window first.
+    fn front_at(&mut self, points: &[(f64, f64)]) -> bool {
+        let pid = self.pid();
+        self.b.front(pid) && points.iter().all(|&(x, y)| self.b.point_owner(x, y) == Some(pid))
+    }
+
+    /// {"right_click": "Clip 1" | [x, y]}: opens the right-click menu and lists its commands; choose one with menu.
+    pub fn right_click(&mut self, v: &Value) -> (String, bool) {
+        let (x, y, label) = match self.point_of(v) {
+            Ok(p) => p,
+            Err(why) => return (why, false),
+        };
+        if !self.front_at(&[(x, y)]) {
+            self.log("right_click", json!({"on": label, "refused": "not this app's window at that point"}));
+            return (format!("Not done: another window covers {} at that spot, or it is not in front. Nothing was clicked.", self.app_name()), false);
+        }
+        self.b.mouse(x, y, true, 1);
+        std::thread::sleep(Duration::from_millis(300));
+        self.live.clear();
+        let pid = self.pid();
+        self.log("right_click", json!({"on": label}));
+        match self.b.open_menu(pid) {
+            Some(items) if !items.is_empty() => (format!("right-clicked {label}; its menu has: {}. Choose one with a menu step, or key escape to close it.", items.into_iter().take(40).collect::<Vec<_>>().join(" | ")), true),
+            _ => (format!("right-clicked {label} (no menu showed; look to see what happened)"), true),
+        }
+    }
+
+    /// {"double_click": "report.pdf" | [x, y]}: opens a file, selects a word, edits a clip.
+    pub fn double_click(&mut self, v: &Value) -> (String, bool) {
+        let (x, y, label) = match self.point_of(v) {
+            Ok(p) => p,
+            Err(why) => return (why, false),
+        };
+        if gates::needs_person(&label) {
+            if let Some(why) = self.ask_or_refuse(&format!("Double-click \u{201C}{}\u{201D}", clip(&label, 40)), Some([x, y]), &label) {
+                return (why, false);
+            }
+        }
+        if !self.front_at(&[(x, y)]) {
+            self.log("double_click", json!({"on": label, "refused": "not this app's window at that point"}));
+            return (format!("Not done: another window covers {} at that spot, or it is not in front. Nothing was clicked.", self.app_name()), false);
+        }
+        self.b.mouse(x, y, false, 2);
+        self.log("double_click", json!({"on": label}));
+        self.live.clear();
+        (format!("double-clicked {label}"), true)
+    }
+
+    /// {"drag": [x1, y1, x2, y2]} in picture pixels: a real mouse drag inside the window, for what has no menu command
+    /// (a file, a slider, a selection). Both ends must be this app's own window; dropping on Delete or Send asks.
+    pub fn drag(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) -> (String, bool) {
+        let mut ends = vec![];
+        for (pt, name) in [((x1, y1), "start"), ((x2, y2), "drop")] {
+            match self.point_of(&json!([pt.0, pt.1])) {
+                Ok(p) => ends.push(p),
+                Err(why) if why.starts_with("Refused") => return (format!("Refused: the {name} point is on a password field."), false),
+                Err(_) => return ("a drag must start and end inside the window; nothing was dragged".into(), false),
+            }
+        }
+        let drop = ends[1].2.clone();
+        if gates::needs_person(&drop) {
+            if let Some(why) = self.ask_or_refuse(&format!("Drop onto \u{201C}{}\u{201D}", clip(&drop, 40)), Some([ends[1].0, ends[1].1]), &drop) {
+                return (why, false);
+            }
+        }
+        if !self.front_at(&[(ends[0].0, ends[0].1), (ends[1].0, ends[1].1)]) {
+            self.log("drag", json!({"from": [x1, y1], "to": [x2, y2], "refused": "not this app's window"}));
+            return (format!("Not done: another window covers {} at one end of the drag, or it is not in front. Nothing was dragged.", self.app_name()), false);
+        }
+        self.b.drag((ends[0].0, ends[0].1), (ends[1].0, ends[1].1));
+        self.log("drag", json!({"from": [x1, y1], "to": [x2, y2]}));
+        self.live.clear();
+        (format!("dragged from ({}, {}) to ({}, {})", x1 as i64, y1 as i64, x2 as i64, y2 as i64), true)
+    }
+
+    /// {"text": "00:15:15:00"} with no field: typed key by key wherever the keyboard is (a timecode box, a value just
+    /// clicked, a dialog), only in this app, in front, and never into a password field or one that cannot be read.
+    pub fn type_here(&mut self, text: &str) -> (String, bool) {
+        if text.contains(['\n', '\r']) {
+            return ("text with a line break would press Return: type each line, with {\"key\": \"return\"} between them".into(), false);
+        }
+        let pid = self.pid();
+        if !self.b.front(pid) {
+            return (format!("Not done: {} is not the window in front, and typing goes to the window in front. Nothing was typed.", self.app_name()), false);
+        }
+        match self.b.focused(pid) {
+            Some(f) if !f.password => {}
+            Some(_) => {
+                self.log("type", json!({"where": "focused", "refused": "password"}));
+                return ("Refused: the box with the keyboard is a password field. The person types passwords themselves.".into(), false);
+            }
+            None => {
+                self.log("type", json!({"where": "focused", "refused": "focus unreadable"}));
+                return (format!("Not done: what has the keyboard in {} cannot be read, so nothing was typed. Click or press the box first, or use type with its label.", self.app_name()), false);
+            }
+        }
+        self.b.type_text(text);
+        self.log("type", json!({"where": "focused", "chars": text.chars().count()}));
+        (format!("typed {} characters where the keyboard is", text.chars().count()), true)
+    }
+
+    /// {"open": "bbc.co.uk" | "~\\Documents\\notes.txt" | "Google Chrome"}: a website (in the browser in use when it is
+    /// one, else the usual browser), a file or folder (in its usual app), or an app. Nothing that runs a program.
+    pub fn open(&mut self, what: &str) -> (String, bool) {
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let env = |n: &str| std::env::var(n).ok();
+        let r = match gates::open_target(what, &home, &env) {
+            gates::OpenTarget::Refused(why) => (format!("Refused: {why}."), false),
+            gates::OpenTarget::App(name) => match self.use_app(&name) {
+                Some(why) => (why, false),
+                None => (format!("opened {}", self.app_name()), true),
+            },
+            gates::OpenTarget::Path(p) => {
+                if !std::path::Path::new(&p).exists() {
+                    (format!("no file or folder at {p}"), false)
+                } else if self.b.shell_open(&p) {
+                    (format!("opened {p}"), true)
+                } else {
+                    (format!("could not open {p}"), false)
+                }
+            }
+            gates::OpenTarget::Web(url) => self.open_web(&url),
+        };
+        self.log("open", json!({"what": what, "ok": r.1}));
+        self.live.clear();
+        r
+    }
+
+    fn open_web(&mut self, url: &str) -> (String, bool) {
+        const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf", "waterfox", "thorium"];
+        let pid = self.pid();
+        let exe = if pid > 0 { self.b.identity(pid).0 } else { String::new() };
+        let stem = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+        let stem = stem.trim_end_matches(".exe");
+        if !self.shared.is_empty() && BROWSERS.contains(&stem) {
+            // In the browser window in use, by its own keys: the system's way would hand it to whichever window the
+            // browser picks. Every key goes through the key step's rules (this app, in front).
+            let (r, ok) = self.key("ctrl+t");
+            if !ok {
+                return (r, false);
+            }
+            std::thread::sleep(Duration::from_millis(350));
+            match self.b.focused(pid) {
+                Some(f) if f.text_box && !f.password => {}
+                _ => return ("opened a new tab, but could not reach its address bar".into(), false),
+            }
+            self.b.type_text(url);
+            std::thread::sleep(Duration::from_millis(60));
+            let (r, ok) = self.key("return");
+            return if ok { (format!("opened {url} in a new tab"), true) } else { (r, false) };
+        }
+        if self.b.shell_open(url) {
+            (format!("opened {url} in the usual browser"), true)
+        } else {
+            (format!("could not open {url}"), false)
+        }
+    }
+
+    /// {"volume": "up" | "down" | "mute" | "unmute" | 0-100}
+    pub fn volume(&mut self, v: &str) -> (String, bool) {
+        let Some(vol) = Vol::parse(v) else { return ("volume takes up, down, mute, unmute or a number 0-100".into(), false) };
+        let now = self.b.volume(vol);
+        self.log("volume", json!({"to": v, "ok": now.is_some()}));
+        match now {
+            Some(n) => (format!("volume {} (now {n}%)", v.to_lowercase()), true),
+            None => ("could not change the volume".into(), false),
+        }
+    }
+
     /// Steps run strictly in the order given, one after another, and stop at the first one that fails.
     /// {"press": ["1", "2", "Multiply"]} is the same as three press steps.
     pub fn run(&mut self, given: &[Value]) -> (String, bool) {
@@ -706,6 +1209,16 @@ impl<B: Backend> Session<B> {
             } else if let Some(t) = st.get("type") {
                 let text = st.get("text").and_then(Value::as_str).unwrap_or("").to_string();
                 self.type_into(t, &text)
+            } else if let Some(t) = st.get("text").and_then(Value::as_str) {
+                pause = pause.max(Duration::from_millis(40));
+                is_async = true;
+                self.type_here(t)
+            } else if let Some(v) = st.get("right_click") {
+                self.right_click(v)
+            } else if let Some(v) = st.get("double_click") {
+                pause = pause.max(Duration::from_millis(150));
+                is_async = true;
+                self.double_click(v)
             } else if let Some(k) = st.get("key").and_then(Value::as_str) {
                 pause = pause.max(Duration::from_millis(40));
                 is_async = true;
@@ -717,18 +1230,42 @@ impl<B: Backend> Session<B> {
                         is_async = true;
                         self.click(x, y)
                     }
-                    _ => (format!("step {} is not one of press, type, key, click, scroll, wait", i + 1), false),
+                    _ => (format!("step {} is not one of {STEP_KINDS}", i + 1), false),
                 }
             } else if let Some(d) = st.get("scroll").and_then(Value::as_str) {
                 pause = pause.max(Duration::from_millis(60));
                 is_async = true;
                 self.scroll(d)
+            } else if let Some(o) = st.get("open").and_then(Value::as_str) {
+                pause = pause.max(Duration::from_millis(400));
+                is_async = true;
+                self.open(o)
+            } else if let Some(v) = st.get("volume") {
+                self.volume(&match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+            } else if let Some(m) = st.get("menu").and_then(Value::as_str) {
+                pause = pause.max(Duration::from_millis(150));
+                self.menu(m)
+            } else if let Some(w) = st.get("window").and_then(Value::as_str) {
+                pause = pause.max(Duration::from_millis(150));
+                self.window(w)
+            } else if let Some(Value::Array(d)) = st.get("drag") {
+                match (d.len(), num(d.first()), num(d.get(1)), num(d.get(2)), num(d.get(3))) {
+                    (4, Some(x1), Some(y1), Some(x2), Some(y2)) => {
+                        pause = pause.max(Duration::from_millis(150));
+                        is_async = true;
+                        self.drag(x1, y1, x2, y2)
+                    }
+                    _ => ("drag is [x1, y1, x2, y2] in picture pixels".into(), false),
+                }
             } else if let Some(w) = num(st.get("wait")) {
                 std::thread::sleep(Duration::from_millis(w.clamp(0.0, 3000.0) as u64));
                 pause = Duration::ZERO;
                 ("waited".into(), true)
             } else {
-                (format!("step {} is not one of press, type, key, click, scroll, wait", i + 1), false)
+                (format!("step {} is not one of {STEP_KINDS}", i + 1), false)
             };
             lines.push(format!("{}. {}", i + 1, r.0));
             if !r.1 {
@@ -792,6 +1329,14 @@ pub mod fake {
         pub focus: Option<Focused>,
         pub launched: Vec<String>,
         pub dead: Vec<u32>,
+        /// The app's menus: each command's path and whether it is greyed out.
+        pub menus: Vec<(Vec<String>, bool)>,
+        /// An open right-click menu's commands.
+        pub popup: Option<Vec<String>>,
+        /// Other apps' windows on top, as (screen rect, pid).
+        pub others: Vec<(Rect, u32)>,
+        pub full: Option<bool>,
+        pub maxed: bool,
     }
 
     pub fn el(role: &'static str, label: &str, x: f64, y: f64) -> El {
@@ -873,8 +1418,8 @@ pub mod fake {
         fn scroll(&mut self, _pid: u32, up: bool) -> Option<f64> {
             Some(if up { 0.0 } else { 25.0 })
         }
-        fn point_owner(&mut self, _x: f64, _y: f64) -> Option<u32> {
-            Some(1)
+        fn point_owner(&mut self, x: f64, y: f64) -> Option<u32> {
+            Some(self.others.iter().find(|(r, _)| r.contains(x, y)).map(|o| o.1).unwrap_or(1))
         }
         fn mouse_click(&mut self, x: f64, y: f64) {
             self.done.push(format!("mouse {x} {y}"));
@@ -884,6 +1429,67 @@ pub mod fake {
             Some([x, y])
         }
         fn keep_only(&mut self, _h: &HashSet<u64>) {}
+        fn menu_find(&mut self, _pid: u32, want: &[String]) -> MenuFound {
+            let mut f = MenuFound::default();
+            let popup: Vec<(Vec<String>, bool)> = self.popup.iter().flatten().map(|t| (vec!["right-click menu".to_string(), t.clone()], false)).collect();
+            for (i, (path, greyed)) in popup.iter().chain(self.menus.iter()).enumerate() {
+                if f.offer(path, *greyed, i as u64, want) {
+                    break;
+                }
+            }
+            f
+        }
+        fn menu_choose(&mut self, _pid: u32, cmd: &MenuCmd) -> bool {
+            if cmd.greyed {
+                return false;
+            }
+            self.done.push(format!("menu {}", cmd.path.join(" > ")));
+            true
+        }
+        fn close_menus(&mut self, _pid: u32) {
+            self.popup = None;
+        }
+        fn open_menu(&mut self, _pid: u32) -> Option<Vec<String>> {
+            self.popup.clone()
+        }
+        fn displays(&mut self) -> Vec<Rect> {
+            vec![Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 }, Rect { x: 1920.0, y: 0.0, w: 1280.0, h: 984.0 }]
+        }
+        fn set_frame(&mut self, _pid: u32, r: Rect) -> bool {
+            self.done.push(format!("frame {} {} {} {}", r.x, r.y, r.w, r.h));
+            true
+        }
+        fn maximize(&mut self, _pid: u32) -> bool {
+            self.done.push("maximize".into());
+            true
+        }
+        fn minimize(&mut self, _pid: u32) -> bool {
+            self.done.push("minimize".into());
+            true
+        }
+        fn is_maximized(&mut self, _pid: u32) -> bool {
+            self.maxed
+        }
+        fn is_full_screen(&mut self, _pid: u32) -> Option<bool> {
+            self.full
+        }
+        fn mouse(&mut self, x: f64, y: f64, right: bool, clicks: u32) {
+            self.done.push(format!("{} {x} {y}", if right { "right".to_string() } else { format!("left x{clicks}") }));
+            if right && self.popup.is_none() {
+                self.popup = Some(vec!["Copy".into(), "Delete".into(), "Rename".into()]);
+            }
+        }
+        fn drag(&mut self, from: (f64, f64), to: (f64, f64)) {
+            self.done.push(format!("drag {} {} {} {}", from.0, from.1, to.0, to.1));
+        }
+        fn shell_open(&mut self, what: &str) -> bool {
+            self.done.push(format!("open {what}"));
+            true
+        }
+        fn volume(&mut self, v: Vol) -> Option<u32> {
+            self.done.push(format!("volume {v:?}"));
+            Some(40)
+        }
     }
 }
 
@@ -998,7 +1604,33 @@ mod tests {
         assert!(!ok && r.contains("not the window in front"), "{r}");
         s.b.in_front = true;
         let (r, ok) = s.run(&[json!({"key": "cmd+t"}), json!({"key": "cmd+w"})]);
-        assert!(!ok && r.contains("1. key cmd+t") && r.contains("Refused: the key \"cmd+w\" is not offered"), "{r}");
+        assert!(!ok && r.contains("1. key ctrl+t") && r.contains("Refused: \"ctrl+w closes the window or tab\""), "{r}");
+        assert_eq!(s.b.done.len(), 1, "{:?}", s.b.done);
+    }
+
+    #[test]
+    fn any_key_but_closing_ones_wait_for_a_yes() {
+        let mut s = session("anykey", "ov4");
+        let (r, ok) = s.run(&[json!({"key": "ctrl+shift+t"}), json!({"key": "f5"}), json!({"key": "option+left"})]);
+        assert!(ok, "{r}");
+        let h = answer_next(&s.sig, true);
+        let (r, ok) = s.run(&[json!({"key": "alt+f4"})]);
+        assert_eq!(h.join().unwrap(), "Press alt+f4 (closes the window or quits the app) in Test?");
+        assert!(ok, "{r}");
+        let (r, ok) = s.run(&[json!({"key": "win+r"})]);
+        assert!(!ok && r.contains("never presses the Windows key"), "{r}");
+        assert_eq!(s.b.done.len(), 4, "{:?}", s.b.done);
+    }
+
+    #[test]
+    fn the_delete_key_asks_outside_a_text_box() {
+        let mut s = session("del", "");
+        s.b.focus = Some(Focused { label: "report.pdf".into(), ..Default::default() });
+        let (r, ok) = s.run(&[json!({"key": "del"})]);
+        assert!(!ok && r.contains("Refused"), "{r}");
+        s.b.focus = Some(Focused { label: "Notes".into(), text_box: true, ..Default::default() });
+        let (r, ok) = s.run(&[json!({"key": "del"})]);
+        assert!(ok, "{r}");
     }
 
     #[test]
@@ -1067,6 +1699,146 @@ mod tests {
         let (r, ok) = s.run(&[json!({"press": "e5"})]);
         assert!(!ok && r.contains("Element e5 changed"), "{r}");
         assert!(s.b.done.is_empty());
+    }
+
+    #[test]
+    fn menus_by_name_and_path_and_closing_ones_ask() {
+        let mut s = session("menu", "");
+        let p = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        s.b.menus = vec![(p(&["&File", "E&xit"]), false), (p(&["&View", "&Zoom", "Zoom &In\tCtrl+Plus"]), false),
+                         (p(&["&Edit", "Zoom In"]), false), (p(&["&Edit", "Paste"]), true)];
+        let (r, ok) = s.run(&[json!({"menu": "View > Zoom In"})]);
+        assert!(ok && r.contains("chose View > Zoom > Zoom In"), "{r}");
+        let (r, ok) = s.run(&[json!({"menu": "Exit"})]);
+        assert!(!ok && r.contains("Refused: \"File > Exit\""), "{r}");
+        let (r, ok) = s.run(&[json!({"menu": "Paste"})]);
+        assert!(!ok && r.contains("greyed out"), "{r}");
+        let (r, ok) = s.run(&[json!({"menu": "Zoom"})]);
+        assert!(!ok && r.contains("Close ones: View > Zoom > Zoom In"), "{r}");
+        s.b.menus.clear();
+        let (r, ok) = s.run(&[json!({"menu": "Bold"})]);
+        assert!(!ok && r.contains("has no menu bar"), "{r}");
+        assert_eq!(s.b.done, vec!["menu View > Zoom > Zoom In"]);
+    }
+
+    #[test]
+    fn right_click_lists_its_menu_then_menu_chooses() {
+        let mut s = session("rclick", "");
+        s.look().unwrap();
+        let (r, ok) = s.run(&[json!({"right_click": "Continue"})]);
+        assert!(ok && r.contains("its menu has: Copy | Delete | Rename"), "{r}");
+        let (r, ok) = s.run(&[json!({"menu": "Rename"})]);
+        assert!(ok && r.contains("chose right-click menu > Rename"), "{r}");
+        s.b.popup = Some(vec!["Delete".into()]);
+        let (r, ok) = s.run(&[json!({"menu": "Delete"})]);
+        assert!(!ok && r.contains("Refused"), "{r}");
+        let (r, ok) = s.run(&[json!({"right_click": "Password"})]);
+        assert!(!ok && r.contains("password field"), "{r}");
+    }
+
+    #[test]
+    fn double_click_and_drag_stay_on_this_apps_window() {
+        let mut s = session("dbl", "");
+        s.look().unwrap();
+        let (r, ok) = s.run(&[json!({"double_click": [400, 50]})]);
+        assert!(ok && r.contains("double-clicked (400, 50)"), "{r}");
+        let (r, ok) = s.run(&[json!({"double_click": "Delete account"})]);
+        assert!(!ok && r.contains("Refused"), "{r}");
+        let (r, ok) = s.run(&[json!({"drag": [400, 50, 420, 60]})]);
+        assert!(ok && r.contains("dragged"), "{r}");
+        // Another app's window over the drop point: nothing is dragged.
+        s.b.others = vec![(Rect { x: 500.0, y: 140.0, w: 50.0, h: 50.0 }, 2)];
+        let (r, ok) = s.run(&[json!({"drag": [400, 50, 420, 60]})]);
+        assert!(!ok && r.contains("Nothing was dragged"), "{r}");
+        let (r, ok) = s.run(&[json!({"drag": [400, 50, 120, 210]})]);
+        assert!(!ok && r.contains("password field"), "{r}");
+        let (r, ok) = s.run(&[json!({"drag": [400, 50, 5000, 60]})]);
+        assert!(!ok && r.contains("inside the window"), "{r}");
+        assert_eq!(s.b.done.iter().filter(|d| d.starts_with("drag") || d.starts_with("left")).count(), 2, "{:?}", s.b.done);
+    }
+
+    #[test]
+    fn text_goes_only_where_the_keyboard_is_and_never_into_a_password() {
+        let mut s = session("text", "");
+        s.b.focus = Some(Focused { label: "Timecode".into(), text_box: true, ..Default::default() });
+        let (r, ok) = s.run(&[json!({"text": "00:15:15:00"})]);
+        assert!(ok, "{r}");
+        s.b.focus = Some(Focused { label: "Password".into(), password: true, ..Default::default() });
+        let (r, ok) = s.run(&[json!({"text": "hunter2"})]);
+        assert!(!ok && r.contains("password field"), "{r}");
+        s.b.focus = None;
+        let (r, ok) = s.run(&[json!({"text": "x"})]);
+        assert!(!ok && r.contains("cannot be read"), "{r}");
+        s.b.focus = Some(Focused { label: "Message".into(), text_box: true, ..Default::default() });
+        let (r, ok) = s.run(&[json!({"text": "hi\nthere"})]);
+        assert!(!ok && r.contains("line break"), "{r}");
+        assert_eq!(s.b.done, vec!["typed 00:15:15:00"]);
+    }
+
+    #[test]
+    fn windows_move_on_their_display() {
+        let mut s = session("win", "");
+        let (r, ok) = s.run(&[json!({"window": "left"}), json!({"window": "fill"}), json!({"window": "minimize"})]);
+        assert!(ok, "{r}");
+        assert_eq!(s.b.done, vec!["frame 0 0 960 1040", "maximize", "minimize"]);
+        s.b.done.clear();
+        s.b.maxed = true;
+        let (r, ok) = s.run(&[json!({"window": "next display"})]);
+        assert!(ok, "{r}");
+        assert!(s.b.done[0].starts_with("frame 19") && s.b.done[1] == "maximize", "{:?}", s.b.done);
+        s.b.full = Some(true);
+        let (r, ok) = s.run(&[json!({"window": "full screen"})]);
+        assert!(ok && r.contains("already"), "{r}");
+        let (r, ok) = s.run(&[json!({"window": "sideways"})]);
+        assert!(!ok && r.contains("window takes"), "{r}");
+    }
+
+    #[test]
+    fn placement_on_two_displays() {
+        let areas = [Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 }, Rect { x: 1920.0, y: 0.0, w: 1280.0, h: 984.0 }];
+        let f = Rect { x: 960.0, y: 520.0, w: 1200.0, h: 500.0 };
+        assert_eq!(placement(f, &areas, Place::Right).unwrap(), Rect { x: 960.0, y: 0.0, w: 960.0, h: 1040.0 });
+        assert_eq!(placement(f, &areas, Place::Center).unwrap(), Rect { x: 360.0, y: 270.0, w: 1200.0, h: 500.0 });
+        let n = placement(f, &areas, Place::NextDisplay).unwrap();
+        assert!(n.x >= 1920.0 && n.x + n.w <= 3200.0 && n.y + n.h <= 984.0 && n.w == 1200.0, "{n:?}");
+        assert!(placement(f, &areas[..1], Place::NextDisplay).is_err());
+        assert_eq!(Place::parse("exit full screen"), Some(Place::ExitFullScreen));
+        assert_eq!(Place::parse("Full Screen"), Some(Place::FullScreen));
+        assert_eq!(Place::parse("other monitor"), Some(Place::NextDisplay));
+        assert_eq!(Place::parse("maximise"), Some(Place::Fill));
+        assert_eq!(Vol::parse("55%"), Some(Vol::Set(55)));
+        assert_eq!(Vol::parse("150"), Some(Vol::Set(100)));
+        assert_eq!(Vol::parse("loud-ish"), None);
+    }
+
+    #[test]
+    fn open_websites_files_and_apps_but_never_programs() {
+        let mut s = session("open", "");
+        let (r, ok) = s.run(&[json!({"open": "bbc.co.uk"})]);
+        assert!(ok && r.contains("opened https://bbc.co.uk in the usual browser"), "{r}");
+        let (r, ok) = s.run(&[json!({"open": r"C:\Users\x\Downloads\setup.exe"})]);
+        assert!(!ok && r.contains("would run a program"), "{r}");
+        let (r, ok) = s.run(&[json!({"open": "ms-settings:privacy"})]);
+        assert!(!ok && r.contains("starts a program"), "{r}");
+        let (r, ok) = s.run(&[json!({"open": "Windows Terminal"})]);
+        assert!(!ok && r.contains("Refused"), "{r}");
+        let here = std::env::current_dir().unwrap().join("Cargo.toml");
+        let (r, ok) = s.run(&[json!({"open": here.to_string_lossy()})]);
+        assert!(ok, "{r}");
+        let (r, ok) = s.run(&[json!({"volume": "up"}), json!({"volume": 30})]);
+        assert!(ok && r.contains("now 40%"), "{r}");
+        assert_eq!(s.b.done.len(), 4, "{:?}", s.b.done);
+    }
+
+    #[test]
+    fn a_browser_opens_a_website_in_a_new_tab_of_its_own_window() {
+        let mut s = session("web", "");
+        s.b.apps[0].2 = r"C:\Program Files\Google\Chrome\Application\chrome.exe".into();
+        s.b.focus = Some(Focused { label: "Address and search bar".into(), text_box: true, ..Default::default() });
+        let (r, ok) = s.run(&[json!({"open": "bbc.co.uk"})]);
+        assert!(ok && r.contains("in a new tab"), "{r}");
+        assert_eq!(s.b.done.len(), 3, "{:?}", s.b.done);
+        assert!(s.b.done[1] == "typed https://bbc.co.uk", "{:?}", s.b.done);
     }
 
     #[test]
