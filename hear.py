@@ -285,7 +285,7 @@ def answer_confirm(ans, text):
     os.replace(tmp, ANSWER_FILE)
     confirm[0] = None
     log(event="confirm_answer", answer=ans, text=text)
-    out("> " + text + ("   (yes: doing it)" if ans == "yes" else "   (no: not done)"))
+    out("> " + text + {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
 
 def watch_stop_button():
     while STOP_FILE:
@@ -760,9 +760,9 @@ def handle_words():
                 out("> " + text + "   (waiting for a yes or no)")
                 speak(c.get("hint") or "Say yes or no.")
                 continue
-            # Not an answer but a new request ("Actually, change Thursday to Friday"): the question is closed as a
-            # no (nothing is done) and the request goes on, instead of being lost while the question waits.
-            answer_confirm("no", text); busy_now()
+            # Not an answer but a new request ("Actually, change Thursday to Friday"): the question is closed (nothing
+            # is done) as "moved", not as a no, and the request goes on, instead of being lost while the question waits.
+            answer_confirm("moved", text); busy_now()
             log(event="confirm_superseded", text=text)
         # "Yeah." and "Okay." are filler, except as the answer to a question the agent just asked.
         if not text or (FILLER.match(text) and not (time.time() - agent_asked[0] < 60 and low in ("yeah", "okay", "ok"))):
