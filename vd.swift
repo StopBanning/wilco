@@ -306,20 +306,36 @@ final class Session {
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         // The page's description arrives over the next moments. Carry on as soon as the window holds a web page
-        // with something in it: at once when the app was already awake, up to 2 s when it builds it from nothing.
-        func pageReady() -> Bool {
-            guard let t = targetWindow(pid: p) else { return false }
+        // with something in it: at once when the app was already awake, up to 3 s when it builds it from nothing.
+        // 19 Dec: "a web area with children" came before the page's own items (a fresh Chrome's first look listed
+        // only the toolbar, and "Place order" was "nothing in the window"; 2 s later it was all there). So the web
+        // area must hold a few things, or its page must be small and still alike after a moment.
+        func pageItems() -> Int {
+            guard let t = targetWindow(pid: p) else { return 0 }
             var seen = 0
-            func go(_ el: AXUIElement, _ depth: Int) -> Bool {
-                if depth > 40 || seen > 3000 { return false }
+            func count(_ el: AXUIElement, _ depth: Int) -> Int {
+                if depth > 60 || seen > 400 { return 0 }
                 seen += 1
-                let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? []
-                if str(el, kAXRoleAttribute) == "AXWebArea" && !kids.isEmpty { return true }
-                return kids.contains { go($0, depth + 1) }
+                return 1 + (attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? []).reduce(0) { $0 + count($1, depth + 1) }
             }
-            return go(t.ax, 0)
+            var found = 0
+            func go(_ el: AXUIElement, _ depth: Int) {
+                if depth > 40 || found > 0 { return }
+                if str(el, kAXRoleAttribute) == "AXWebArea" { found = count(el, 0); return }
+                for k in attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] { go(k, depth + 1) }
+            }
+            go(t.ax, 0)
+            return found
         }
-        for _ in 0..<15 where !pageReady() { usleep(100_000) }
+        var last = -1, same = 0
+        for _ in 0..<30 {
+            let n = pageItems()
+            if n >= 12 { break }                          // a page with a few things in it
+            same = (n == last && n > 1) ? same + 1 : 0    // a small page (about:blank, an empty form) that stays small
+            if same >= 5 { break }
+            last = n
+            usleep(100_000)
+        }
     }
     /// Switch to another app the person shared, opening it if it is not running. Never an app outside the list.
     func useApp(_ name: String) -> String? {
