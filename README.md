@@ -165,6 +165,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_MARK` | The status mark: `top` (default), `badge`, `pill` or `none`. |
 | `VD_GLOW=0` | No glow around the screen while it works. |
 | `VD_SOUNDS=0` | No sounds. |
+| `VD_SLOW_NOTICE` | Seconds of waiting on the AI before Wilco says "Still working on it" (default 20; again, more plainly, at 60). 0 turns it off. |
 | `VD_SPEAK=0` | Nothing read aloud. `VD_VOICE` and `VD_RATE` pick the voice and speed. |
 | `VD_YES=named` | Say the action to approve it ("yes, delete") instead of a plain "yes". |
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
