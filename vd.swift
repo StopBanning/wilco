@@ -78,6 +78,9 @@ func readItem(_ el: AXUIElement, n: Int, win: CGRect, scale: CGFloat) -> Item? {
     let r = CGRect(x: (fr.minX - win.minX) * scale, y: (fr.minY - win.minY) * scale, width: fr.width * scale, height: fr.height * scale)
     // Browser tabs are radio buttons with a tab subrole: name them as tabs (no yes is ever needed to switch to one).
     let kind = secure ? "password field" : (role == "AXRadioButton" && sub == "AXTabButton") ? "tab" : short
+    // Chrome adds its memory figure to a tab's name ("Google - Memory usage - 62.7 MB"), and the number moves from one
+    // read to the next, so the name would never match twice. A tab is named by its page alone (seen 19 Dec).
+    if kind == "tab" { label = label.replacingOccurrences(of: #"\s+-\s+Memory usage\s+-\s+[\d.,]+\s*[KMGT]?B"#, with: "", options: .regularExpression) }
     return Item(n: n, el: el, role: kind, label: String(label.prefix(160)), value: value, rect: r, secure: secure)
 }
 
