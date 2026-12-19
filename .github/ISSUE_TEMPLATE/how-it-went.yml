@@ -27,5 +27,5 @@ body:
     id: versions
     attributes:
       label: Wilco and macOS versions (optional)
-      description: Wilco's version is in its menu. macOS's is in Apple menu > About This Mac.
+      description: "If you know them. Leave it blank if not: we can work it out."
       placeholder: "Wilco 0.1.2, macOS 26.2"
