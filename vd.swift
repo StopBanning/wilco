@@ -426,6 +426,9 @@ final class Session {
         switch a {
         case .yes: return nil
         case .no: return "The person said no, so \"\(label)\" was not pressed. Don't try another way now; say so in a few words. If they ask for it again later, try again: they will be asked again."
+        // 19 Dec: a new request said while the question waited closed it as a no, and the agent then told the person
+        // "you said no" again and again (a cookie box with only Agree, on a recipe site). They hadn't: they moved on.
+        case .movedOn: return "The person went on to a new request without answering, so \"\(label)\" was not pressed. They did not say no: don't tell them they did. Their new request comes next; do it. If it needs this step, press it again and they will be asked again."
         case .timeout: return "The person did not answer, so \"\(label)\" was not pressed. Don't try another way now; say so in a few words. If they ask for it again later, try again: they will be asked again."
         case .stopped: return "Not done: the person said stop. Do nothing more; reply with just: Stopped."
         }
@@ -1372,7 +1375,7 @@ let confirmFile = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).
 let answerFile = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).appendingPathComponent("vd-answer-" + overlayId)
 let confirmOn = !overlayId.isEmpty && ProcessInfo.processInfo.environment["VD_CONFIRM"] != "0"
 let confirmWait = ProcessInfo.processInfo.environment["VD_CONFIRM_S"].flatMap { Double($0) } ?? 25
-enum Answer: String { case yes, no, timeout, stopped }
+enum Answer: String { case yes, no, timeout, stopped, movedOn = "moved" }
 /// VD_YES=named: the yes has to name the action ("yes, delete"), so a stray "yes" in the room can't approve it.
 let yesNamed = ProcessInfo.processInfo.environment["VD_YES"] == "named"
 func riskyWord(_ s: String) -> String {
@@ -1393,7 +1396,7 @@ func askPerson(_ question: String, at: [Double]?) -> Answer {
         if stopped() { return .stopped }
         if let s = try? String(contentsOfFile: answerFile, encoding: .utf8) {
             let p = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
-            if p.count == 2, p[0] == nonce { return p[1] == "yes" ? .yes : .no }
+            if p.count == 2, p[0] == nonce { return p[1] == "yes" ? .yes : p[1] == "moved" ? .movedOn : .no }
         }
         usleep(50_000)
     }
