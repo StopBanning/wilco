@@ -224,7 +224,10 @@ before relying on speech. You can run `python3 tests/test_codex.py` offline to t
 
 In this mode Codex receives the transcript and shared app content, including screenshots.
 Speech sends short replies, including instant answers and confirmation questions, to a separate
-Codex voice session with no tools. Electron handles the audio connection with a silent input.
+Codex voice session. Realtime cannot use Codex's explicit isolation. Wilco disables shell, apps,
+plugins and configured MCP servers there, checks for a read-only thread without environments,
+interrupts unexpected voice turns and rejects all voice tool requests. Codex can still expose
+built-ins such as its clock. Electron handles the audio connection with a silent input.
 The microphone stays local. Timing logs can include transcripts under `run/`.
 
 ## Status

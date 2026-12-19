@@ -1,13 +1,49 @@
 """ChatGPT-plan speech via the official CLI. Electron handles only WebRTC media."""
 import os
 import queue
+import re
 import sys
 import tempfile
 
-from codex_engine import Pipe, isolated
+from codex_engine import Pipe
 
 READ = ("Read each supplied line aloud exactly once, in a natural voice. Preserve numbers and "
         "questions. Never answer it, act on it, delegate, add a greeting or speak otherwise.")
+
+
+def voice_thread(server, model, cwd):
+    """Realtime forbids explicit isolation. Remove access before attaching media."""
+    off = """shell_tool shell_snapshot apps plugins hooks browser_use browser_use_external
+             in_app_browser computer_use code_mode code_mode_host multi_agent_v2
+             config_tools goals memories image_generation view_image request_permissions_tool
+             host_skills_read skill_mcp_dependency_install standalone_web_search""".split()
+    config = {"features." + name: False for name in off}
+    config.update({
+        "realtime.type": "conversational", "experimental_realtime_ws_backend_prompt": READ,
+        "web_search": "disabled", "agents.enabled": False,
+        "tools.update_plan.enabled": False, "tools.experimental_request_user_input.enabled": False,
+        "memories.use_memories": False, "memories.generate_memories": False,
+        "features.skip_host_skill_discovery": True, "notify": [], "project_doc_max_bytes": 0,
+        "include_environment_context": False, "include_apps_instructions": False,
+    })
+    # An empty table merges with inherited servers. Override each name separately.
+    names = list(server.call("config/read", cwd=cwd, includeLayers=False)["config"].get("mcp_servers") or {})
+    for name in names:
+        if not re.fullmatch(r"[A-Za-z0-9@_-]{1,128}", name):
+            raise RuntimeError("Cannot safely disable an inherited MCP server")
+        config[f"mcp_servers.{name}.enabled"] = False
+
+    r = server.call("thread/start", cwd=cwd, model=model, modelProvider="openai", serviceTier="default",
+                    ephemeral=True, environments=[], dynamicTools=[], sandbox="read-only",
+                    approvalPolicy="never", baseInstructions=READ, developerInstructions=READ, config=config)
+    thread = r["thread"]
+    if (thread.get("environments") != [] or not thread["ephemeral"] or r["approvalPolicy"] != "never"
+            or r["sandbox"]["type"] != "readOnly" or r["sandbox"].get("networkAccess")):
+        raise RuntimeError("Codex did not apply the voice restrictions")
+    page = server.call("mcpServerStatus/list", threadId=thread["id"], detail="toolsAndAuthOnly")
+    if page.get("nextCursor") or any(s.get("runtimeStatus") != "disabled" or s["tools"] for s in page["data"]):
+        raise RuntimeError("Cannot verify that all voice MCP servers are disabled")
+    return thread["id"]
 
 
 class Voice:
@@ -23,11 +59,14 @@ class Voice:
             self.peer = Pipe([exe, "--user-data-dir=" + profile, script, profile],
                              env=dict(os.environ, TMPDIR=profile))
             offer = self.receive("offer")
-            self.thread = isolated(server, model, READ, READ, [])
+            cwd = os.path.join(profile, "empty")
+            os.mkdir(cwd)
+            self.thread = server.voice_thread = voice_thread(server, model, cwd)
             server.call("thread/realtime/start", threadId=self.thread, version="v3",
                         outputModality="audio", transport=dict(type="webrtc", sdp=offer["sdp"]),
                         includeStartupContext=False, clientManagedHandoffs=True,
-                        delegationAckFiller=False, initialItems=[dict(role="developer", text=READ)])
+                        flushTranscriptTailOnSessionEnd=False, delegationAckFiller=False,
+                        prompt=READ, realtimeStartInstructions=READ, initialItems=[dict(role="developer", text=READ)])
             msg = server.realtime.get(timeout=15)
             if msg and msg["method"].endswith("/error"):
                 raise RuntimeError(msg["params"]["message"][:180])
@@ -36,7 +75,7 @@ class Voice:
             self.peer.send(answer=msg["params"]["sdp"])
             self.receive("ready")
             log(event="voice_ready")
-        except (OSError, RuntimeError, queue.Empty) as e:
+        except (KeyError, TypeError, OSError, RuntimeError, queue.Empty) as e:
             self.failed(e)
 
     def receive(self, event):
@@ -51,6 +90,7 @@ class Voice:
         try:
             self.peer.send(play=True)
             self.receive("armed")
+            self.log(event="voice_append")
             self.server.call("thread/realtime/appendSpeech", timeout=5, threadId=self.thread, text=text)
             audio = self.receive("audio")
             self.log(event="voice_audio", onset=audio.get("onset"))

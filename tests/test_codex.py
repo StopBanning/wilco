@@ -67,19 +67,38 @@ def server():
             emit(id=req["id"], result={})
         elif method == "account/read":
             emit(id=req["id"], result=dict(account=dict(type="chatgpt")))
+        elif method == "config/read":
+            assert not list(Path(p["cwd"]).iterdir())
+            emit(id=req["id"], result=dict(config=dict(mcp_servers={"ambient": {}})))
         elif method == "thread/start":
             assert p["modelProvider"] == "openai" and p["serviceTier"] == "default"
-            assert p["isolatedDynamicTools"] and p["environments"] == []
+            assert p["environments"] == [] and p["ephemeral"]
             names = {t["name"] for t in p["dynamicTools"]}
             if names:
-                assert names == {"look", "do", "use_app"}
-            emit(id=req["id"], result=dict(thread=dict(id="action" if names else "voice"), isolatedDynamicTools=True))
+                assert p["isolatedDynamicTools"] and names == {"look", "do", "use_app"}
+            else:
+                assert not p.get("isolatedDynamicTools")
+                assert p["sandbox"] == "read-only" and p["approvalPolicy"] == "never"
+                for key in ("mcp_servers.ambient.enabled", "features.apps", "features.shell_tool",
+                            "features.plugins", "features.hooks", "features.computer_use", "agents.enabled"):
+                    assert p["config"][key] is False
+            emit(id=req["id"], result=dict(thread=dict(id="action" if names else "voice",
+                 ephemeral=True, environments=[]), isolatedDynamicTools=bool(names),
+                 approvalPolicy="never", sandbox=dict(type="readOnly", networkAccess=False)))
+        elif method == "mcpServerStatus/list":
+            assert p["threadId"] == "voice"
+            emit(id=req["id"], result=dict(data=[dict(runtimeStatus="disabled", tools={})]))
+        elif method == "turn/interrupt":
+            assert p == dict(threadId="voice", turnId="unexpected")
+            Path("interrupted").touch()
         elif method and method.startswith("thread/realtime/"):
             assert p["threadId"] == "voice"
             emit(id=req["id"], result={})
             if method.endswith("/start"):
                 assert p["transport"] == dict(type="webrtc", sdp="offer")
-                assert p["clientManagedHandoffs"]
+                assert p["clientManagedHandoffs"] and not p["includeStartupContext"]
+                assert not p["flushTranscriptTailOnSessionEnd"]
+                emit(method="turn/started", params=dict(threadId="voice", turn=dict(id="unexpected")))
                 emit(method="thread/realtime/sdp", params=dict(threadId="voice", sdp="answer"))
             if method.endswith("/appendSpeech") and p["text"].endswith("Say yes or no."):
                 Path("spoken-" + p["text"].split()[0]).touch()
@@ -93,7 +112,7 @@ def server():
                     call["threadId"] = "voice"
                 emit(id=tag, method="item/tool/call", params=call)
         elif req.get("id") == "wrong-thread":
-            assert not req["result"]["success"]
+            assert "error" in req
         elif req.get("id") == "real":
             said = req["result"]["contentItems"][0]["text"]
             emit(method="item/completed", params=dict(turn, item=dict(type="agentMessage", text=said)))
@@ -140,6 +159,7 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
                        cwd=temp, env=env, check=True, timeout=20)
         events = [json.loads(line) for line in (d / "events").read_text().splitlines()]
         assert [x["answer"] for x in events if x["event"] == "confirm_answer"] == ["no", "yes", "yes"]
+        assert (d / "interrupted").exists()
         assert "said no" in (d / "Buy").read_text()
         assert (d / "Send").read_text() == (d / "Delete").read_text() == "allowed"
         assert sum(x["event"] == "result" for x in events) == 3

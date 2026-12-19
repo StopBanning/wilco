@@ -24,6 +24,7 @@ class Pipe:
         self.events = queue.Queue()
         self.realtime = queue.Queue()
         self.ids = itertools.count(1)
+        self.voice_thread = None
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -34,6 +35,17 @@ class Pipe:
                 except ValueError:
                     continue  # Some Electron builds print startup notices.
                 method = msg.get("method", "")
+                params = msg.get("params") or {}
+                # Never queue a voice turn behind a blocked screen call. Codex can
+                # start one internally, even with clientManagedHandoffs enabled.
+                if self.voice_thread and params.get("threadId") == self.voice_thread:
+                    if method == "turn/started":
+                        self.send(id=next(self.ids), method="turn/interrupt",
+                                  params=dict(threadId=self.voice_thread, turnId=params["turn"]["id"]))
+                        continue
+                    if method and "id" in msg:
+                        self.send(id=msg["id"], error=dict(code=-32601, message="Voice has no tools"))
+                        continue
                 if method.startswith("thread/realtime/"):
                     if method.endswith(("/sdp", "/error", "/closed", "/transcript/done")):
                         self.realtime.put(msg)
