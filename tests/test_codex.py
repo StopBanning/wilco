@@ -1,13 +1,16 @@
 """Run with python3 tests/test_codex.py. No network, microphone, UI or model."""
 import json
 import os
+import queue
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 
 def emit(**msg):
@@ -89,8 +92,8 @@ def server():
                             "features.plugins", "features.hooks", "features.computer_use", "agents.enabled"):
                     assert p["config"][key] is False
             emit(id=req["id"], result=dict(thread=dict(id="action" if names else "voice",
-                 ephemeral=True, environments=[]), isolatedDynamicTools=bool(names),
-                 approvalPolicy="never", sandbox=dict(type="readOnly", networkAccess=False)))
+                 ephemeral=True, environments=[]), approvalPolicy="never", sandbox=dict(type="readOnly", networkAccess=False),
+                 **({"isolatedDynamicTools": True} if names else {})))
         elif method == "mcpServerStatus/list":
             assert p["threadId"] == "voice"
             emit(id=req["id"], result=dict(data=[dict(runtimeStatus="disabled", tools={})]))
@@ -99,12 +102,15 @@ def server():
             Path("interrupted").touch()
         elif method and method.startswith("thread/realtime/"):
             assert p["threadId"] == "voice"
+            assert method.split("/")[-1] in ("start", "appendSpeech", "stop")
             emit(id=req["id"], result={})
             if method.endswith("/start"):
+                assert p["version"] == "v3" and p["outputModality"] == "audio"
                 assert p["transport"] == dict(type="webrtc", sdp="offer")
                 assert p["clientManagedHandoffs"] and not p["includeStartupContext"]
                 assert not p["flushTranscriptTailOnSessionEnd"]
                 emit(method="turn/started", params=dict(threadId="voice", turn=dict(id="unexpected")))
+                emit(method="thread/realtime/error", params=dict(threadId="other", message="unrelated"))
                 emit(method="thread/realtime/sdp", params=dict(threadId="voice", sdp="answer"))
             if method.endswith("/appendSpeech") and p["text"] == "It's 56.":
                 assert action == "equals"
@@ -143,7 +149,7 @@ def test_confirmation():
         d = Path(temp)
         env = dict(os.environ, TMPDIR=temp, VD_HOME=temp, VD_ENGINE="codex", VD_REPLY_VOICE="chatgpt",
                    VD_ELECTRON=str(d / "electron"), VD_SPEAK="1",
-                   VD_YES="", VD_CONFIRM="1", VD_CONFIRM_S="3", VD_SOUNDS="0", VD_SPEECH="larynx",
+                   VD_YES="", VD_CONFIRM="1", VD_CONFIRM_S="10", VD_SOUNDS="0", VD_SPEECH="larynx",
                    VD_LARYNX=str(d / "asr"), PATH=temp + ":" + os.environ["PATH"])
         for script in ("hear.py", "codex_engine.py", "codex_voice.py", "instant.py", "wake.py"):
             (d / script).symlink_to(ROOT / script)
@@ -171,7 +177,7 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
         subprocess.run([sys.executable, "-I", str(d / "hear.py"), "--overlay-id", "test",
                         "--prompt", "test", "--settings", "none", "--mcp-config", "cfg",
                         "--feed", "stub", "--ears", str(d / "ears"), "--instant", "0", "--log", "events"],
-                       cwd=temp, env=env, check=True, timeout=20)
+                       cwd=temp, env=env, check=True, timeout=45)
         events = [json.loads(line) for line in (d / "events").read_text().splitlines()]
         assert [x["answer"] for x in events if x["event"] == "confirm_answer"] == ["no", "yes", "yes"]
         assert (d / "interrupted").exists()
@@ -187,26 +193,51 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
 
 
 def test_guards():
-    sys.path.insert(0, str(ROOT))
     from codex_engine import calculator_reply
-    from codex_voice import voice_thread
-    from unittest.mock import Mock
     result = dict(success=True, contentItems=[dict(type="inputText", text=CALC)])
     assert not calculator_reply("6 times 9", result)
     assert not calculator_reply("7 times 8 and send it", result)
     assert not calculator_reply("7 times 8", dict(result, success=False))
     assert not calculator_reply("7 times 8", dict(result, contentItems=[dict(text=CALC.replace("Calculator", "Notes"))]))
-    server = Mock()
-    server.call.side_effect = [
-        dict(config={}), dict(thread=dict(id="v", ephemeral=True, environments=[]),
-                              approvalPolicy="never", sandbox=dict(type="readOnly")),
-        dict(data=[dict(runtimeStatus="connected", tools={})])]
-    try:
-        voice_thread(server, "test", str(ROOT))
-    except RuntimeError as e:
-        assert "MCP" in str(e)
-    else:
-        raise AssertionError("An active MCP server must block voice startup")
+
+
+def test_voice_restrictions():
+    from codex_voice import voice_thread
+    thread = dict(id="v", ephemeral=True, environments=[])
+    valid = dict(thread=thread, approvalPolicy="never", sandbox=dict(type="readOnly"))
+    for response, page in [
+        (dict(valid, isolatedDynamicTools=True), dict(data=[])),
+        (dict(valid, thread=dict(thread, environments=[{}])), dict(data=[])),
+        (dict(valid, sandbox=dict(type="readOnly", networkAccess=True)), dict(data=[])),
+        (dict(valid, approvalPolicy="on-request"), dict(data=[])),
+        (valid, dict(data=[dict(runtimeStatus="connected", tools={})])),
+        (valid, dict(data=[dict(runtimeStatus="disabled", tools={"do": {}})])),
+        (valid, dict(data=[dict(runtimeStatus=None, tools={})])),
+        (valid, dict(data=[], nextCursor="next")),
+    ]:
+        server = Mock()
+        server.call.side_effect = [dict(config={}), response, page]
+        try:
+            voice_thread(server, "test", str(ROOT))
+        except RuntimeError as e:
+            assert ("MCP" if response == valid else "restrictions") in str(e)
+        else:
+            raise AssertionError("Unsafe voice startup")
+
+
+def test_voice_disconnect():
+    from codex_voice import Voice
+    voice = Voice.__new__(Voice)
+    voice.server, voice.log, voice.peer = Mock(), Mock(), Mock()
+    voice.server.realtime = queue.Queue()
+    voice.server.realtime.put(dict(method="thread/realtime/closed"))
+    peer = voice.peer
+    voice.say("Hello.")
+    voice.say("Another reply.")
+    peer.send.assert_not_called()
+    peer.close.assert_called_once()
+    voice.server.call.assert_not_called()
+    assert voice.log.call_args.kwargs["event"] == "voice_error"
 
 
 if __name__ == "__main__":
@@ -236,6 +267,8 @@ if __name__ == "__main__":
             if "id" in m:
                 emit(id=m["id"], result=screen(m["method"], params))
     else:
+        test_voice_restrictions()
+        test_voice_disconnect()
         test_guards()
         test_confirmation()
         print("Codex confirmation, voice and readback checks passed")

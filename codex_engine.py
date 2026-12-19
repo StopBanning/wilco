@@ -52,7 +52,8 @@ class Pipe:
                         self.send(id=msg["id"], error=dict(code=-32601, message="Voice has no tools"))
                         continue
                 if method.startswith("thread/realtime/"):
-                    if method.endswith(("/sdp", "/error", "/closed", "/transcript/done")):
+                    if (self.voice_thread and params.get("threadId") == self.voice_thread
+                            and method.endswith(("/sdp", "/error", "/closed", "/transcript/done"))):
                         self.realtime.put(msg)
                 elif method or "id" not in msg:
                     self.events.put(msg)

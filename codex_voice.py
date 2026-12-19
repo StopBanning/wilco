@@ -14,7 +14,9 @@ READ = ("Read each supplied line aloud exactly once, in a natural voice. Preserv
 def voice_thread(server, model, cwd):
     """Realtime forbids explicit isolation. Remove access before attaching media."""
     off = """shell_tool shell_snapshot apps plugins hooks browser_use browser_use_external
-             in_app_browser computer_use code_mode code_mode_host multi_agent_v2
+             in_app_browser computer_use realtime_frames_local code_mode code_mode_host
+             deferred_executor multi_env_copy_file multi_agent_v2 agent_message_board
+             agent_message_board_mcp send_message_to_user_async sleep_tool
              config_tools goals memories image_generation view_image request_permissions_tool
              host_skills_read skill_mcp_dependency_install standalone_web_search""".split()
     config = {"features." + name: False for name in off}
@@ -37,11 +39,14 @@ def voice_thread(server, model, cwd):
                     ephemeral=True, environments=[], dynamicTools=[], sandbox="read-only",
                     approvalPolicy="never", baseInstructions=READ, developerInstructions=READ, config=config)
     thread = r["thread"]
-    if (thread.get("environments") != [] or not thread["ephemeral"] or r["approvalPolicy"] != "never"
-            or r["sandbox"]["type"] != "readOnly" or r["sandbox"].get("networkAccess")):
+    if (not thread["id"] or r.get("isolatedDynamicTools", False) is not False
+            or thread.get("environments") != [] or thread["ephemeral"] is not True
+            or r["approvalPolicy"] != "never" or r["sandbox"]["type"] != "readOnly"
+            or r["sandbox"].get("networkAccess", False) is not False):
         raise RuntimeError("Codex did not apply the voice restrictions")
     page = server.call("mcpServerStatus/list", threadId=thread["id"], detail="toolsAndAuthOnly")
-    if page.get("nextCursor") or any(s.get("runtimeStatus") != "disabled" or s["tools"] for s in page["data"]):
+    if (page.get("nextCursor") is not None or not isinstance(page["data"], list)
+            or any(s.get("runtimeStatus") != "disabled" or s.get("tools") != {} for s in page["data"])):
         raise RuntimeError("Cannot verify that all voice MCP servers are disabled")
     return thread["id"]
 
@@ -77,7 +82,7 @@ class Voice:
             self.peer.send(answer=msg["params"]["sdp"])
             self.receive("ready")
             log(event="voice_ready")
-        except (KeyError, TypeError, OSError, RuntimeError, queue.Empty) as e:
+        except (AttributeError, KeyError, TypeError, OSError, RuntimeError, queue.Empty) as e:
             self.failed(e)
 
     def receive(self, event):
@@ -86,10 +91,21 @@ class Voice:
             raise RuntimeError("Expected voice " + event)
         return msg
 
+    def check_session(self):
+        # A remote close can arrive between lines. Never reopen the audio gate
+        # or retry a line after losing the session.
+        while not self.server.realtime.empty():
+            msg = self.server.realtime.get_nowait()
+            if not msg or msg["method"].endswith(("/error", "/closed")):
+                raise RuntimeError("Realtime voice session ended")
+            if msg["method"].endswith("/transcript/done"):
+                self.log(event="voice_transcript", text=msg["params"]["text"])
+
     def say(self, text):
         if not self.peer:
             return
         try:
+            self.check_session()
             self.peer.send(play=True)
             self.receive("armed")
             self.log(event="voice_append")
@@ -97,10 +113,7 @@ class Voice:
             audio = self.receive("audio")
             self.log(event="voice_audio", onset=audio.get("onset"))
             self.receive("quiet")
-            while not self.server.realtime.empty():
-                m = self.server.realtime.get_nowait()
-                if m and m["method"].endswith("/transcript/done"):
-                    self.log(event="voice_transcript", text=m["params"]["text"])
+            self.check_session()
         except (AttributeError, OSError, RuntimeError, ValueError, queue.Empty) as e:
             if self.peer:
                 self.failed(e)
