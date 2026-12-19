@@ -1,0 +1,22 @@
+name: Something broke
+description: Wilco crashed, froze, wouldn't install, or did something it shouldn't have.
+title: "Broke: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you said or did, what you expected, and what Wilco did instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Anything Wilco showed or said (optional)
+      description: The words in the pill, or an error message. Please leave out passwords and anything private.
+  - type: input
+    id: versions
+    attributes:
+      label: Wilco and macOS versions (optional)
+      placeholder: "Wilco 0.1.2, macOS 26.2"
