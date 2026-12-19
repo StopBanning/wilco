@@ -1,15 +1,15 @@
 """hear.py: the voice drive with nothing to press. Started by listen.sh (or `VD_LISTEN=1 talk.sh ...`).
 
 Talk; when you pause, what you said goes to the agent on its own, and the pill at the top of the screen shows what was
-heard and what is being done. Nothing is spoken back. In the terminal:
+heard and what is being done. Replies can be spoken. In the terminal:
   Enter on an empty line   stop listening / listen again
   type words + Enter       send them instead of speaking
   Ctrl-C                   end
 Saying "stop listening" stops listening (Enter starts it again); "hang up" ends the session.
 
 Pieces: ./ears cuts the microphone at pauses into short WAV files; Larynx's own engine (`larynx serve`, from the
-installed app, read-only: no history, no dictionary changes) turns each into text; one open Claude Code session
-(stream-json) gets the text; the pill (`vd overlay`) shows the state. Each WAV is deleted as soon as it is read.
+installed app, read-only: no history, no dictionary changes) turns each into text; one open Claude Code or Codex session
+gets the text; the pill (`vd overlay`) shows the state. Each WAV is deleted as soon as it is read.
 
 Test mode: --feed file.wav plays a recording in real time instead of the microphone, and --log f.jsonl records timings.
 """
@@ -81,8 +81,24 @@ def pill_worker():
 
 threading.Thread(target=pill_worker, daemon=True).start()
 
-# ---- the agent: one open Claude Code session
-claude = None if a.dry else subprocess.Popen(
+# ---- the agent: one open session
+ENGINE = os.environ.get("VD_ENGINE", "claude")
+REPLY_VOICE = os.environ.get("VD_REPLY_VOICE", "off")
+if ENGINE not in ("claude", "codex") or (ENGINE == "codex" and REPLY_VOICE not in ("off", "chatgpt")):
+    ap.error("Expected VD_ENGINE=claude|codex and VD_REPLY_VOICE=off|chatgpt")
+SPEAK = os.environ.get("VD_SPEAK", "1") != "0" and (ENGINE == "claude" or REPLY_VOICE == "chatgpt")
+SCREEN = json.load(open(a.mcp_config))["mcpServers"]["screen"] if os.path.exists(a.mcp_config) else {}
+codex = None
+if ENGINE == "codex" and not a.dry:
+    from codex_engine import Codex
+    a.model = os.environ.get("VD_CODEX_MODEL", "gpt-6.2-sol")
+    def codex_log(**data):
+        if data["event"] in ("tool_start", "tool_end"):
+            last_step[0] = last_out[0] = time.time()
+        log(**data)
+
+    codex = Codex(SCREEN, a.prompt, a.model, RUN, SPEAK, codex_log)
+claude = None if a.dry or codex else subprocess.Popen(
     ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-chrome",
      "--mcp-config", a.mcp_config, "--strict-mcp-config", "--tools", "",
      "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
@@ -123,6 +139,8 @@ def stop_now(why):
         except queue.Empty:
             break
     was_busy = busy.is_set()
+    if codex and was_busy:
+        codex.interrupt()
     if claude is not None and was_busy:
         claude.stdin.write(json.dumps({"type": "control_request", "request_id": "stop-%d" % int(time.time() * 1000),
                                        "request": {"subtype": "interrupt"}}) + "\n")
@@ -141,7 +159,6 @@ atexit.register(clear_stop)          # leave no stop file behind
 # so a spoken "stop" can't cut it short; the pill's stop button can. With VoiceOver on, VoiceOver says it instead, in
 # the person's own voice and speed. VD_SPEAK=0 turns it off (the speaker races set that); VD_VOICE / VD_RATE pick the
 # voice and words per minute for macOS's say (default: the voice chosen in System Settings, Spoken Content).
-SPEAK = os.environ.get("VD_SPEAK", "1") != "0"
 speak_q = queue.Queue()
 speaking = [None]
 speech_on = threading.Event()        # set while it speaks and for the echo's tail after
@@ -194,6 +211,8 @@ def hush():
             speak_q.get_nowait()
         except queue.Empty:
             break
+    if codex and codex.voice:
+        codex.voice.hush()
     p = speaking[0]
     if p is not None and p.poll() is None:
         p.kill()
@@ -228,10 +247,12 @@ def speaker():
             continue
         vo = voiceover_on()
         t0 = time.time()
-        log(event="speak_start", text=text, how="voiceover" if vo else "say")
+        log(event="speak_start", text=text, how="voiceover" if vo else "chatgpt" if codex else "say")
         if vo:
             pill(json=json.dumps({"announce": text}))
             time.sleep(min(20, 0.6 + len(text.split()) / 2.6))      # VoiceOver gives no "done": a fair guess at its pace
+        elif codex:
+            codex.voice.say(text)
         else:
             cmd = ["say"] + (["-v", os.environ["VD_VOICE"]] if os.environ.get("VD_VOICE") else []) + \
                   (["-r", os.environ["VD_RATE"]] if os.environ.get("VD_RATE") else []) + ["--", text]
@@ -291,7 +312,7 @@ def watch_stop_button():
     while STOP_FILE:
         time.sleep(0.1)
         if not stop_seen[0] and os.path.exists(STOP_FILE):
-            if busy.is_set() or confirm[0]:
+            if busy.is_set() or confirm[0] or (codex and speech_on.is_set()):
                 stop_now("button")
             else:                                           # nothing running: the button puts the listening to sleep
                 clear_stop()
@@ -321,6 +342,9 @@ asked_nonces = []
 confirm_at = [0.0]
 
 def ask(text, source):
+    if codex and stop_seen[0] and busy.is_set():
+        out("  Still stopping. Please repeat the request.")
+        return
     clear_stop()
     agent_asked[0] = 0.0                    # whatever it asked has its answer now
     if done_here and source != "instant-fallback":
@@ -329,15 +353,28 @@ def ask(text, source):
     n = len(sent_at) + 1
     sent_at[n] = time.time()
     log(event="sent", n=n, text=text, source=source, busy=busy.is_set())
-    if claude is None:
+    if claude is None and not codex:
         out("> would send: " + text)
         return
     busy.set()
     pending[0] += 1
+    if codex:
+        pill(json=json.dumps(dict(state="busy", status=text.split(".)\n")[-1][:44], answer="", reset=True)))
+        codex.submit(text)
+        return
     claude.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
     claude.stdin.flush()
 
-def read_claude():
+def agent_messages():
+    if codex:
+        try:
+            yield from codex.results()
+        except Exception as e:
+            log(event="codex_error", why=str(e)[:240])
+            out("Codex stopped: " + str(e)[:240])
+            pill(state="warn", status="Codex stopped")
+            finish(1)
+        return
     if claude is None:
         return
     for line in claude.stdout:
@@ -346,13 +383,21 @@ def read_claude():
             m = json.loads(line)
         except ValueError:
             continue
+        yield m
+
+def read_agent():
+    if a.dry:
+        return
+    for m in agent_messages():
+        last_out[0] = time.time()
         if m.get("type") in ("assistant", "user"):
             last_step[0] = time.time()
         if m.get("type") == "result":
             # Measured (Claude Code 2.1.351): a message sent while a task runs is folded into that task, which then
             # ends with ONE result. So a result means the agent is idle, however many messages went in.
-            pending[0] = 0
-            busy.clear()
+            pending[0] = max(0, pending[0] - 1) if codex else 0
+            if not pending[0]:
+                busy.clear()
             said = (m.get("result") or "").strip()
             log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
@@ -368,9 +413,11 @@ def read_claude():
                 out("  " + said)
                 if not stop_seen[0]:
                     speak(said)
+            if codex and not stop_seen[0] and not busy.is_set():
+                pill(state="ready", status="Ready", answer="" if said in ("-", "…", "...") else said)
             if stop_seen[0]:
                 pill(state="ready", status="Stopped")
-            elif listening.is_set():
+            elif listening.is_set() and not busy.is_set():
                 pill(state="ready", status="Listening")
     out("(the agent stopped)")
     os._exit(0)
@@ -806,7 +853,6 @@ def handle_words():
         ask(text, "voice")
 
 # ---- instant commands: the screen tool's own fence, with no AI turn
-SCREEN = json.load(open(a.mcp_config))["mcpServers"]["screen"] if os.path.exists(a.mcp_config) else {}
 VD_ARGS = []
 _args = list(SCREEN.get("args", []))[1:]                      # drop "mcp"
 while _args:
@@ -1036,9 +1082,9 @@ def watch_slow():
             log(event="slow_notice", quiet_s=round(quiet, 1))
             speak("The AI is slow to answer right now. I'm still waiting for it.")
 
-def finish():
+def finish(status=0):
     stop_ears()
-    for p in (larynx, claude):
+    for p in (larynx, claude, codex):
         try:
             p.terminate()
         except Exception:
@@ -1047,7 +1093,7 @@ def finish():
         if f.endswith(".wav"):
             os.remove(os.path.join(SPOOL, f))
     pill(quit="")
-    os._exit(0)
+    os._exit(status)
 
 ready = larynx_ready()
 if not ready or ready.get("event") != "ready":
@@ -1067,7 +1113,7 @@ def keep_going(fn):
                 time.sleep(0.2)
     return run
 
-for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_slow):
+for target in (read_agent, handle_words, watch_stop_button, watch_sleep, watch_slow):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
 if a.feed or os.environ.get("VD_LISTEN_NOW") == "1":
@@ -1088,7 +1134,8 @@ try:
         time.sleep(1)
         # Done when nothing is waiting and the agent has been quiet for 5 s (or 90 s have passed).
         give_up = time.time() + 90
-        while time.time() < give_up and (busy.is_set() or not words.empty() or held or time.time() - last_out[0] < 5):
+        while time.time() < give_up and (busy.is_set() or not words.empty() or held or
+                (codex and (speech_on.is_set() or not speak_q.empty())) or time.time() - last_out[0] < 5):
             time.sleep(0.2)
         log(event="test_end", pending=pending[0])
         finish()

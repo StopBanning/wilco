@@ -209,6 +209,24 @@ git clone https://github.com/StopBanning/wilco.git && cd wilco
 ./make-app.sh    # dist/Wilco.app and dist/Wilco.zip
 ```
 
+### Trying Codex from the terminal
+
+Claude remains the default. After building, with Codex CLI 0.179.0 signed in to ChatGPT, try
+`VD_ENGINE=codex ./listen.sh Calculator`. Press Enter to listen. The prototype uses a warm
+`gpt-6.2-sol` thread at low effort on the standard tier. Set `VD_CODEX_MODEL` to change the model.
+The menu bar setup still targets Claude.
+
+Codex replies default to text (`VD_REPLY_VOICE=off`). To hear ChatGPT speak, point `VD_ELECTRON`
+at an existing Electron executable and run
+`VD_ENGINE=codex VD_REPLY_VOICE=chatgpt ./listen.sh Calculator`. VoiceOver takes priority.
+If the experimental voice connection fails, replies stay on screen. Verify numbers and questions
+before relying on speech. You can run `python3 tests/test_codex.py` offline to test confirmation.
+
+In this mode Codex receives the transcript and shared app content, including screenshots.
+Speech sends short replies, including instant answers and confirmation questions, to a separate
+Codex voice session with no tools. Electron handles the audio connection with a silent input.
+The microphone stays local. Timing logs can include transcripts under `run/`.
+
 ## Status
 
 Early. Tested by us on Calculator, Chrome and web pages, not yet by the people it is made for. If you rely on voice
