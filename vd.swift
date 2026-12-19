@@ -56,6 +56,7 @@ let roleMap: [String: String] = [
     "AXSecureTextField": "password field", "AXCheckBox": "checkbox", "AXRadioButton": "radio", "AXPopUpButton": "popup",
     "AXLink": "link", "AXMenuButton": "menu button", "AXStaticText": "text", "AXSlider": "slider", "AXTab": "tab",
     "AXMenuItem": "menu item", "AXDisclosureTriangle": "disclosure", "AXSwitch": "switch",
+    "AXTimeField": "time field",
 ]
 let chromeSubroles: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
 
@@ -72,6 +73,17 @@ func readItem(_ el: AXUIElement, n: Int, win: CGRect, scale: CGFloat) -> Item? {
         if let s = v as? String { value = s } else if let num = v as? NSNumber { value = num.stringValue }
     }
     if short == "text" { if label.isEmpty || label == value { label = value ?? label; value = nil } }
+    if role == "AXTimeField" {  // its own value is empty: say what its parts show ("07 30 PM"), or nothing yet
+        var parts: [String] = []
+        func go(_ e: AXUIElement, _ d: Int) {
+            for k in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] where d < 6 {
+                if str(k, kAXRoleAttribute) == "AXIncrementor" { parts.append(str(k, "AXValueDescription") ?? "") } else { go(k, d + 1) }
+            }
+        }
+        go(el, 0)
+        let shown = parts.filter { !$0.isEmpty && !$0.hasPrefix("-") }
+        value = shown.count == parts.count && !parts.isEmpty ? shown.joined(separator: " ") : ""
+    }
     if label.isEmpty, let ph = str(el, kAXPlaceholderValueAttribute) { label = ph }
     if label.isEmpty, let h = str(el, kAXHelpAttribute) { label = h }
     if short == "text" && label.isEmpty { return nil }
@@ -533,6 +545,7 @@ final class Session {
         let n = item.n
         if item.secure { log("type", ["element": n, "refused": "password field"]); return ("Refused: \"\(item.label)\" is a password field. The person types passwords themselves.", false) }
         if let c = screenCenter(item.el) { tellOverlay(["point": c, "press": false, "typing": text]) }
+        if item.role == "time field" { return typeTime(item, text) }
         guard item.role == "field" else { return ("\"\(item.label)\" is a \(item.role), not a text field", false) }
         AXUIElementSetAttributeValue(item.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         var ok = AXUIElementSetAttributeValue(item.el, kAXValueAttribute as CFString, text as CFString) == .success
@@ -554,6 +567,62 @@ final class Session {
         }
         log("type", ["element": n, "label": item.label, "chars": text.count, "ok": ok, "how": how])
         return ("typed \(text.count) characters into \"\(item.label)\"", ok)
+    }
+    /// The parts of a web page's time box (hours, minutes, AM/PM), in order.
+    func timeParts(_ el: AXUIElement) -> [AXUIElement] {
+        var out: [AXUIElement] = []
+        func go(_ e: AXUIElement, _ d: Int) {
+            if d > 6 { return }
+            for k in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+                if str(k, kAXRoleAttribute) == "AXIncrementor" { out.append(k) } else { go(k, d + 1) }
+            }
+        }
+        go(el, 0)
+        return out
+    }
+    func partText(_ e: AXUIElement) -> String {
+        if let s = str(e, "AXValueDescription"), !s.isEmpty { return s }
+        if let v = attr(e, kAXValueAttribute) { return "\(v)" }
+        return ""
+    }
+    /// A web page's time box (<input type=time>) has no text to set: Chrome shows it as hours, minutes and AM/PM
+    /// parts that take keys. 19 Dec: it was missing from the list, so in the demo the agent clicked at it by position
+    /// and typed four times (13 s) before 7:30 PM stuck. Now it is listed, and "7:30 PM", "19:30" or "730pm" is keyed
+    /// into its first part as Chrome expects (07, 30, p), then read back.
+    func typeTime(_ item: Item, _ text: String) -> (String, Bool) {
+        let t = text.lowercased().replacingOccurrences(of: ".", with: "")
+        guard let m = t.range(of: #"^\s*(\d{1,2})(?:[:\s]?(\d{2}))?\s*([ap])?m?\s*$"#, options: .regularExpression), m.lowerBound == t.startIndex,
+              let re = try? NSRegularExpression(pattern: #"^\s*(\d{1,2})(?:[:\s]?(\d{2}))?\s*([ap])?m?\s*$"#),
+              let g = re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) else {
+            log("type", ["element": item.n, "label": item.label, "refused": "not a time"])
+            return ("\"\(item.label)\" is a time box: give a time like 7:30 PM or 19:30", false)
+        }
+        func grp(_ i: Int) -> String? { let r = g.range(at: i); return r.location == NSNotFound ? nil : (t as NSString).substring(with: r) }
+        var h = Int(grp(1)!)!, mi = Int(grp(2) ?? "0")!
+        var ap = grp(3)
+        let parts = timeParts(item.el)
+        let twelve = parts.count >= 3
+        guard h < 24, mi < 60, !parts.isEmpty else {
+            log("type", ["element": item.n, "label": item.label, "refused": parts.isEmpty ? "no parts" : "bad time"])
+            return (parts.isEmpty ? "\"\(item.label)\" took no keys: try a click on it, then text alone" : "\(text) is not a time", false)
+        }
+        if twelve {
+            if h > 12 { h -= 12; ap = "p" } else if h == 12 && ap == nil { ap = "p" } else if h == 0 { h = 12; ap = "a" }
+        } else if let a = ap {
+            if a == "p" && h < 12 { h += 12 } else if a == "a" && h == 12 { h = 0 }
+            ap = nil
+        }
+        AXUIElementSetAttributeValue(parts[0], kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(80_000)
+        keyboardHere()
+        typeKeys(String(format: "%02d%02d", h, mi) + (twelve ? (ap ?? "") : ""))
+        usleep(150_000)
+        let now = parts.map(partText).joined(separator: " ")
+        let want = [String(format: "%02d", h), String(format: "%02d", mi)]
+        let ok = parts.count >= 2 && Int(partText(parts[0])) == h && Int(partText(parts[1])) == mi
+        log("type", ["element": item.n, "label": item.label, "how": "time", "ok": ok, "shows": now])
+        if !ok { return ("keyed \(want.joined(separator: ":")) into \"\(item.label)\", but it shows \(now): check it", false) }
+        return ("\"\(item.label)\" now shows \(now)" + (twelve && ap == nil ? " (AM or PM was not said, so that part was left as it was)" : ""), true)
     }
     func key(_ name: String) -> (String, Bool) {
         let k = name.lowercased().replacingOccurrences(of: " ", with: "")
