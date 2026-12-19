@@ -20,7 +20,9 @@
 <a href="#how-it-works">How it works</a>
 </p>
 
-<p align="center"><img src="docs/images/demo.gif" alt="Wilco hearing &quot;open Wikipedia and search for red pandas&quot; and doing it in Chrome" width="760"></p>
+<p align="center"><img src="docs/images/demo.gif" alt="Spoken: &quot;Go to the pizza tab&quot;, &quot;Name, Sam Rivera, phone 555 0134&quot;, &quot;A large, with bacon and mushroom&quot;, &quot;Deliver it at 7:30, and tell them to ring the bell twice&quot;, &quot;Place the order&quot;. Wilco fills in the order form in Chrome, asks &quot;Press Place order?&quot;, and after &quot;Yes&quot; the page says Order placed." width="760"><br>
+<sub>One real run, start to finish, on a practice page (nothing is really ordered). The waits while Wilco works are sped up and marked.
+<a href="https://github.com/StopBanning/wilco/releases/download/v0.1.2/wilco-demo.mp4">Watch the whole minute with sound</a> (MP4).</sub></p>
 
 Wilco is made for people who can't use a mouse or keyboard, or can't use them for long. You talk; it looks at the app
 the way a screen reader does, and presses, types, scrolls and uses menus for you, the way a person at the keyboard
