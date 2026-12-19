@@ -94,6 +94,7 @@ done_here = []                   # instant commands since the agent last heard f
 sent_at = {}
 pending = [0]
 last_out = [time.time()]
+last_step = [time.time()]      # the agent's last message or tool result (not status lines)
 
 # ---- stop: a spoken "stop" or the pill's stop button ends what the agent is doing, at once
 STOP_FILE = os.path.join(tempfile.gettempdir(), "vd-stop-" + a.overlay_id) if a.overlay_id else None
@@ -345,6 +346,8 @@ def read_claude():
             m = json.loads(line)
         except ValueError:
             continue
+        if m.get("type") in ("assistant", "user"):
+            last_step[0] = time.time()
         if m.get("type") == "result":
             # Measured (Claude Code 2.1.351): a message sent while a task runs is folded into that task, which then
             # ends with ONE result. So a result means the agent is idle, however many messages went in.
@@ -1008,6 +1011,31 @@ def watch_sleep():
         elif not busy.is_set() and confirm[0] is None and time.time() - last_activity[0] > SLEEP_IDLE_S:
             fall_asleep("quiet")
 
+# ---- a long wait (19 Dec). Now and then the AI service takes a minute or more to answer (measured: 71, 87 and 175 s,
+# with 114 to 263 tokens written, so the time went to waiting on the service, not to work). The pill keeps saying
+# "Working", but a person who can't see the pill heard nothing and could not tell whether Wilco had heard them. When the
+# agent has sent nothing for VD_SLOW_NOTICE seconds (default 20; 0 is off), Wilco says so, once, and once more at 60 s.
+SLOW_NOTICE = float(os.environ.get("VD_SLOW_NOTICE", "20"))
+
+def watch_slow():
+    told_for, told = None, 0
+    while True:
+        time.sleep(1)
+        if SLOW_NOTICE <= 0 or not busy.is_set() or confirm[0] is not None or stop_seen[0] or not sent_at:
+            continue
+        n = len(sent_at)
+        if n != told_for:
+            told_for, told = n, 0
+        quiet = time.time() - max(last_step[0], sent_at[n])
+        if told == 0 and quiet >= SLOW_NOTICE:
+            told = 1
+            log(event="slow_notice", quiet_s=round(quiet, 1))
+            speak("Still working on it.")
+        elif told == 1 and quiet >= max(60.0, SLOW_NOTICE * 2):
+            told = 2
+            log(event="slow_notice", quiet_s=round(quiet, 1))
+            speak("The AI is slow to answer right now. I'm still waiting for it.")
+
 def finish():
     stop_ears()
     for p in (larynx, claude):
@@ -1039,7 +1067,7 @@ def keep_going(fn):
                 time.sleep(0.2)
     return run
 
-for target in (read_claude, handle_words, watch_stop_button, watch_sleep):
+for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_slow):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
 if a.feed or os.environ.get("VD_LISTEN_NOW") == "1":
