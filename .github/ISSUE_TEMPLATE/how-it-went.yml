@@ -1,0 +1,31 @@
+name: How Wilco worked for you
+description: Tried Wilco? Tell us what went right, what went wrong, and what it should do. Every field but the first is optional.
+title: "How it went: "
+labels: ["tester feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying Wilco. Write as much or as little as you like. Plain words are perfect, and dictation is fine.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What did you ask, and what happened?
+      description: For example "I said 'open my email and read the newest one', it opened Mail but read the wrong message."
+    validations:
+      required: true
+  - type: textarea
+    id: how-you-use
+    attributes:
+      label: How do you usually use your computer? (optional)
+      description: Voice Control, Dragon, dictation, a switch, a head mouse, eye tracking, someone's help... Only if you'd like to say.
+  - type: textarea
+    id: wish
+    attributes:
+      label: What should it do differently, or do next? (optional)
+  - type: input
+    id: versions
+    attributes:
+      label: Wilco and macOS versions (optional)
+      description: Wilco's version is in its menu. macOS's is in Apple menu > About This Mac.
+      placeholder: "Wilco 0.1.2, macOS 26.2"

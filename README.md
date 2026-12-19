@@ -33,7 +33,7 @@ Wilco is free, all of it, always.** The one cost is the AI plan it uses (a Claud
 between you and that company.
 
 **Help us test it.** If you have a disability and use a computer by voice, or would like to, we'd love to hear how
-Wilco works for you: what it got right, what it got wrong, what it should do. [Open an issue](https://github.com/StopBanning/wilco/issues)
+Wilco works for you: what it got right, what it got wrong, what it should do. [Tell us how it went](https://github.com/StopBanning/wilco/issues/new/choose)
 or reply where you found it.
 
 ## What it can do
