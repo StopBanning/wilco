@@ -3,9 +3,12 @@ import itertools
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
+
+import instant
 
 TOOLS = {"look", "do", "use_app"}
 RULES = """No preamble. Go directly to one batched tool call when possible.
@@ -25,6 +28,7 @@ class Pipe:
         self.realtime = queue.Queue()
         self.ids = itertools.count(1)
         self.voice_thread = None
+        self.voice_log = None
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -42,6 +46,7 @@ class Pipe:
                     if method == "turn/started":
                         self.send(id=next(self.ids), method="turn/interrupt",
                                   params=dict(threadId=self.voice_thread, turnId=params["turn"]["id"]))
+                        self.voice_log(event="voice_turn_interrupted")
                         continue
                     if method and "id" in msg:
                         self.send(id=msg["id"], error=dict(code=-32601, message="Voice has no tools"))
@@ -108,6 +113,28 @@ def content(item):
     return dict(type="inputText", text=item["text"])
 
 
+def calculator_reply(request, result):
+    """Only read a successful Calculator display matching the entire arithmetic request."""
+    if not result["success"]:
+        return None
+    expression = re.sub(r"^clear (?:the )?calculator and (?:enter |calculate )?", "", request.strip().lower())
+    expression = expression.rstrip(" .?!")
+    # Don't trust partial matches, inferred corrections, very large numbers or compound tasks.
+    if len(expression) > 100 or not instant.CALC.fullmatch(expression):
+        return None
+    try:
+        expected = instant.answer(expression)
+    except ArithmeticError:
+        return None
+    for item in result["contentItems"]:
+        window = item.get("text", "").partition("\nApp: ")[2]
+        if not window.startswith("Calculator. Window: "):
+            continue
+        if expected and re.findall(r'"Edit field" value "([^"]*)"', window) == [expected]:
+            return f"It's {expected}."
+    return None
+
+
 class Codex:
     voice = None
     turn = None
@@ -166,6 +193,8 @@ class Codex:
         if generation != self.generation:
             self.cancel(self.turn)
         said = ""
+        early = None
+        deltas = {}
         while True:
             msg = self.server.events.get()
             if not msg:
@@ -173,29 +202,53 @@ class Codex:
             method, p = msg["method"], msg.get("params") or {}
             if "id" in msg:
                 if method == "item/tool/call":
-                    self.server.send(id=msg["id"], result=self.tool(p, generation))
+                    if early:
+                        result = dict(success=False, contentItems=[dict(type="inputText",
+                                      text="The displayed answer was verified and read. Stop now.")])
+                    else:
+                        result = self.tool(p, generation)
+                    self.server.send(id=msg["id"], result=result)
+                    if not early and p["tool"] == "do" and generation == self.generation:
+                        early = calculator_reply(text, result)
+                        if early:
+                            yield dict(type="verified_reply", text=early)
                 else:
                     self.server.send(id=msg["id"], error=dict(code=-32601, message="Not available"))
             elif p.get("threadId") == self.action:
+                if method == "item/agentMessage/delta" and p["turnId"] == self.turn:
+                    # Phase may be unknown until completion. Time the opportunity without
+                    # speaking a preamble, decimal fragment or unfinished correction.
+                    item_id = p["itemId"]
+                    if item_id not in deltas:
+                        self.log(event="first_delta", item=item_id)
+                        deltas[item_id] = ""
+                    if deltas[item_id] is not None:
+                        deltas[item_id] += p["delta"]
+                        if re.search(r"[.?!](?:\s|$)", deltas[item_id]):
+                            self.log(event="sentence_candidate", item=item_id)
+                            deltas[item_id] = None
                 if method == "item/completed" and p["turnId"] == self.turn:
                     item = p["item"]
                     if item["type"] == "agentMessage":
-                        self.log(event="agent_message", phase=item.get("phase"))
+                        self.log(event="agent_message", item=item.get("id"), phase=item.get("phase"))
                         if item.get("phase") in (None, "final_answer"):
                             said = item["text"]
                 if method == "turn/completed" and p["turn"]["id"] == self.turn:
                     self.turn = None
                     if p["turn"]["status"] == "failed":
                         self.log(event="codex_failed", error=(p["turn"].get("error") or {}).get("message", "")[:180])
-                        return "Codex couldn't finish. Please check the screen."
-                    return said if generation == self.generation else ""
+                        return "Codex couldn't finish. Please check the screen.", False
+                    return (said, bool(early)) if generation == self.generation else ("", False)
 
     def results(self):
         while True:
             generation, text = self.requests.get()
             start = time.monotonic()
-            said = self.run_turn(generation, text) if generation == self.generation else ""
-            yield dict(type="result", result=said, duration_ms=round(1000 * (time.monotonic() - start)))
+            said, replied = "", False
+            if generation == self.generation:
+                said, replied = yield from self.run_turn(generation, text)
+            yield dict(type="result", result=said, replied=replied,
+                       duration_ms=round(1000 * (time.monotonic() - start)))
 
     def terminate(self):
         if self.voice:

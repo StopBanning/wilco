@@ -61,7 +61,9 @@ class Voice:
             offer = self.receive("offer")
             cwd = os.path.join(profile, "empty")
             os.mkdir(cwd)
+            server.voice_log = log
             self.thread = server.voice_thread = voice_thread(server, model, cwd)
+            log(event="voice_restrictions_checked")
             server.call("thread/realtime/start", threadId=self.thread, version="v3",
                         outputModality="audio", transport=dict(type="webrtc", sdp=offer["sdp"]),
                         includeStartupContext=False, clientManagedHandoffs=True,

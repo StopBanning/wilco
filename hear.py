@@ -392,6 +392,10 @@ def read_agent():
         last_out[0] = time.time()
         if m.get("type") in ("assistant", "user"):
             last_step[0] = time.time()
+        if codex and m.get("type") == "verified_reply" and not stop_seen[0]:
+            log(event="verified_reply", text=m["text"])
+            pill(answer=m["text"])
+            speak(m["text"])
         if m.get("type") == "result":
             # Measured (Claude Code 2.1.351): a message sent while a task runs is folded into that task, which then
             # ends with ONE result. So a result means the agent is idle, however many messages went in.
@@ -411,7 +415,7 @@ def read_agent():
             if said and said not in ("-", "…", "..."):
                 agent_asked[0] = time.time() if said.rstrip().endswith("?") else 0.0
                 out("  " + said)
-                if not stop_seen[0]:
+                if not stop_seen[0] and not (codex and m.get("replied")):
                     speak(said)
             if codex and not stop_seen[0] and not busy.is_set():
                 pill(state="ready", status="Ready", answer="" if said in ("-", "…", "...") else said)

@@ -43,7 +43,11 @@ def ears():
         segment(reply, early=action == "Buy", restSpeechMs=200)
         wait_for(Path(action))
         time.sleep(.2)
+    segment("Clear Calculator and enter 7 times 8 equals.")
     emit(event="end")
+
+
+CALC = 'The window now:\nApp: Calculator. Window: "Calculator".\nfield "Edit field" value "56" at (90, 120)'
 
 
 def screen(m, params):
@@ -52,6 +56,8 @@ def screen(m, params):
                            for n in ("look", "do", "use_app")])
     if m == "tools/call":
         label = params["arguments"]["steps"][0]["press"]
+        if label == "equals":
+            return dict(content=[dict(type="text", text=CALC)])
         answer = subprocess.check_output(["./gate", label], text=True).strip()
         Path(label).write_text(answer)
         return dict(content=[dict(type="text", text=answer)], isError=answer != "allowed")
@@ -100,6 +106,13 @@ def server():
                 assert not p["flushTranscriptTailOnSessionEnd"]
                 emit(method="turn/started", params=dict(threadId="voice", turn=dict(id="unexpected")))
                 emit(method="thread/realtime/sdp", params=dict(threadId="voice", sdp="answer"))
+            if method.endswith("/appendSpeech") and p["text"] == "It's 56.":
+                assert action == "equals"
+                said = "Seven times eight equals 56."
+                emit(method="item/agentMessage/delta", params=dict(turn, itemId="final", delta=said))
+                emit(method="item/completed", params=dict(turn, item=dict(id="final", phase="final_answer",
+                                                                         type="agentMessage", text=said)))
+                emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
             if method.endswith("/appendSpeech") and p["text"].endswith("Say yes or no."):
                 Path("spoken-" + p["text"].split()[0]).touch()
         elif method == "turn/start":
@@ -114,6 +127,8 @@ def server():
         elif req.get("id") == "wrong-thread":
             assert "error" in req
         elif req.get("id") == "real":
+            if action == "equals":
+                continue  # Hold the final answer until verified speech is requested.
             said = req["result"]["contentItems"][0]["text"]
             emit(method="item/completed", params=dict(turn, item=dict(type="agentMessage", text=said)))
             emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
@@ -162,9 +177,36 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
         assert (d / "interrupted").exists()
         assert "said no" in (d / "Buy").read_text()
         assert (d / "Send").read_text() == (d / "Delete").read_text() == "allowed"
-        assert sum(x["event"] == "result" for x in events) == 3
-        assert sum(x["event"] == "voice_audio" for x in events) == 6
+        assert sum(x["event"] == "result" for x in events) == 4
+        assert sum(x["event"] == "voice_audio" for x in events) == 7
+        assert [x["text"] for x in events if x["event"] == "verified_reply"] == ["It's 56."]
+        order = [x["event"] for x in events]
+        assert "voice_turn_interrupted" in order
+        assert order.index("verified_reply") < order.index("first_delta")
         assert not any(x["event"].endswith("error") for x in events)
+
+
+def test_guards():
+    sys.path.insert(0, str(ROOT))
+    from codex_engine import calculator_reply
+    from codex_voice import voice_thread
+    from unittest.mock import Mock
+    result = dict(success=True, contentItems=[dict(type="inputText", text=CALC)])
+    assert not calculator_reply("6 times 9", result)
+    assert not calculator_reply("7 times 8 and send it", result)
+    assert not calculator_reply("7 times 8", dict(result, success=False))
+    assert not calculator_reply("7 times 8", dict(result, contentItems=[dict(text=CALC.replace("Calculator", "Notes"))]))
+    server = Mock()
+    server.call.side_effect = [
+        dict(config={}), dict(thread=dict(id="v", ephemeral=True, environments=[]),
+                              approvalPolicy="never", sandbox=dict(type="readOnly")),
+        dict(data=[dict(runtimeStatus="connected", tools={})])]
+    try:
+        voice_thread(server, "test", str(ROOT))
+    except RuntimeError as e:
+        assert "MCP" in str(e)
+    else:
+        raise AssertionError("An active MCP server must block voice startup")
 
 
 if __name__ == "__main__":
@@ -194,5 +236,6 @@ if __name__ == "__main__":
             if "id" in m:
                 emit(id=m["id"], result=screen(m["method"], params))
     else:
+        test_guards()
         test_confirmation()
-        print("Codex confirmation test passed")
+        print("Codex confirmation, voice and readback checks passed")
