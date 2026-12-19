@@ -791,9 +791,10 @@ def handle_words():
         # "Go to openstreetmap.org." ... "Search for the Golden Gate Bridge.": that site's own search, by the AI, not
         # a Google search in a new tab (18 Dec: the map site was left behind).
         li = last_instant[0]
-        if hit and hit[2].startswith("Searched Google") and not re.search(r"\bgoogle\b", low) and li \
-                and time.time() - li[0] < 600 and li[1][2].startswith("Opened ") and li[1][2] != "Opened a new tab" \
-                and "google." not in li[1][2]:
+        # A sum with Calculator open has no words yet (None: Calculator shows the answer), so read them as "".
+        if hit and (hit[2] or "").startswith("Searched Google") and not re.search(r"\bgoogle\b", low) and li \
+                and time.time() - li[0] < 600 and (li[1][2] or "").startswith("Opened ") and li[1][2] != "Opened a new tab" \
+                and "google." not in (li[1][2] or ""):
             hit = None
         if hit and run_instant(hit, text):
             continue
