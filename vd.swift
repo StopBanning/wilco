@@ -76,7 +76,9 @@ func readItem(_ el: AXUIElement, n: Int, win: CGRect, scale: CGFloat) -> Item? {
     if label.isEmpty, let h = str(el, kAXHelpAttribute) { label = h }
     if short == "text" && label.isEmpty { return nil }
     let r = CGRect(x: (fr.minX - win.minX) * scale, y: (fr.minY - win.minY) * scale, width: fr.width * scale, height: fr.height * scale)
-    return Item(n: n, el: el, role: secure ? "password field" : short, label: String(label.prefix(160)), value: value, rect: r, secure: secure)
+    // Browser tabs are radio buttons with a tab subrole: name them as tabs (no yes is ever needed to switch to one).
+    let kind = secure ? "password field" : (role == "AXRadioButton" && sub == "AXTabButton") ? "tab" : short
+    return Item(n: n, el: el, role: kind, label: String(label.prefix(160)), value: value, rect: r, secure: secure)
 }
 
 let walkLimit = 400
@@ -406,7 +408,8 @@ final class Session {
         live = walk(t.ax, win: t.frame, scale: scale)
     }
     func gate(_ it: Item) -> String? {
-        guard needsPerson(it.label) else { return nil }
+        // A tab only shows a page: its name can hold any word ("httpbin.org/forms/post", "The Washington Post").
+        guard it.role != "tab", needsPerson(it.label) else { return nil }
         return askOrRefuse((it.role == "field" ? "Type into" : "Press") + " \u{201C}\(clip(it.label, 40))\u{201D}", at: screenCenter(it.el), label: it.label)
     }
     /// A step that can spend, send or delete: nil when the person said yes to this one step, else why it was not done.
@@ -440,6 +443,11 @@ final class Session {
                 return (nil, "\(id) is \"\(it.label)\", not \"\(said)\". Nothing was pressed; name it by its label or by its id alone.")
             }
             raw = id
+        }
+        // Or the line's kind and label: tab "Corner Slice: order" (seen 18 Dec: the press failed, so it clicked).
+        if let m = raw.range(of: #"^[a-z ]+ "(.+)"$"#, options: .regularExpression), m.lowerBound == raw.startIndex,
+           let q = raw.firstIndex(of: "\""), Set(roleMap.values).union(["tab", "password field"]).contains(String(raw[..<q]).trimmingCharacters(in: .whitespaces)) {
+            raw = String(raw[raw.index(after: q)..<raw.index(before: raw.endIndex)])
         }
         for attempt in 0..<2 {
             if live.isEmpty || attempt == 1 { reread() }
@@ -612,7 +620,7 @@ final class Session {
                 log("click", ["x": x, "y": y, "refused": hit.label])
                 return ("Refused: that point is on \"\(hit.label)\", a password field. The person types passwords themselves.", false)
             }
-            if needsPerson(hit.label), let why = askOrRefuse("Press \u{201C}\(clip(hit.label, 40))\u{201D}", at: screenCenter(hit.el), label: hit.label) {
+            if hit.role != "tab", needsPerson(hit.label), let why = askOrRefuse("Press \u{201C}\(clip(hit.label, 40))\u{201D}", at: screenCenter(hit.el), label: hit.label) {
                 log("click", ["x": x, "y": y, "refused": hit.label])
                 return (why, false)
             }
