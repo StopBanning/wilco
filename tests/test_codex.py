@@ -1,0 +1,178 @@
+"""Run with python3 tests/test_codex.py. No network, microphone, UI or model."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def emit(**msg):
+    print(json.dumps(msg), flush=True)
+
+
+def wait_for(path):
+    for _ in range(200):
+        if path.exists():
+            return
+        time.sleep(.05)
+    raise TimeoutError(path)
+
+
+def segment(text, **extra):
+    Path("clip").write_text(text)
+    emit(event="segment", path="clip", at=time.time(), seconds=.01, silenceMs=800, **extra)
+
+
+def ears():
+    for action, reply in zip(["Buy", "Send", "Delete"], ["No.", "Yes.", "Yes."]):
+        segment("Please press " + action + ".")
+        question = Path("vd-confirm-test")
+        wait_for(question)
+        wait_for(Path("spoken-" + action))
+        if action == "Buy":
+            # A stale nonce and a provisional yes must both fail.
+            Path("vd-answer-test").write_text("old yes")
+            Path("early").write_text("Yes.")
+            emit(event="early", path="early", at=time.time(), silenceMs=400)
+            time.sleep(.2)
+            assert question.exists()
+        segment(reply, early=action == "Buy", restSpeechMs=200)
+        wait_for(Path(action))
+        time.sleep(.2)
+    emit(event="end")
+
+
+def screen(m, params):
+    if m == "tools/list":
+        return dict(tools=[dict(name=n, description=n, inputSchema={"type": "object"})
+                           for n in ("look", "do", "use_app")])
+    if m == "tools/call":
+        label = params["arguments"]["steps"][0]["press"]
+        answer = subprocess.check_output(["./gate", label], text=True).strip()
+        Path(label).write_text(answer)
+        return dict(content=[dict(type="text", text=answer)], isError=answer != "allowed")
+    return {}
+
+
+def server():
+    for line in sys.stdin:
+        req = json.loads(line)
+        method = req.get("method")
+        p = req.get("params", {})
+        if method == "initialize":
+            emit(id=req["id"], result={})
+        elif method == "account/read":
+            emit(id=req["id"], result=dict(account=dict(type="chatgpt")))
+        elif method == "thread/start":
+            assert p["modelProvider"] == "openai" and p["serviceTier"] == "default"
+            assert p["isolatedDynamicTools"] and p["environments"] == []
+            names = {t["name"] for t in p["dynamicTools"]}
+            if names:
+                assert names == {"look", "do", "use_app"}
+            emit(id=req["id"], result=dict(thread=dict(id="action" if names else "voice"), isolatedDynamicTools=True))
+        elif method and method.startswith("thread/realtime/"):
+            assert p["threadId"] == "voice"
+            emit(id=req["id"], result={})
+            if method.endswith("/start"):
+                assert p["transport"] == dict(type="webrtc", sdp="offer")
+                assert p["clientManagedHandoffs"]
+                emit(method="thread/realtime/sdp", params=dict(threadId="voice", sdp="answer"))
+            if method.endswith("/appendSpeech") and p["text"].endswith("Say yes or no."):
+                Path("spoken-" + p["text"].split()[0]).touch()
+        elif method == "turn/start":
+            action = p["input"][0]["text"].split()[-1].strip(".")
+            turn = dict(threadId="action", turnId=action)
+            emit(id=req["id"], result=dict(turn=dict(id=action)))
+            for tag in ("wrong-thread", "real"):
+                call = dict(turn, tool="do", arguments=dict(steps=[dict(press=action)], consent="yes"))
+                if tag == "wrong-thread":
+                    call["threadId"] = "voice"
+                emit(id=tag, method="item/tool/call", params=call)
+        elif req.get("id") == "wrong-thread":
+            assert not req["result"]["success"]
+        elif req.get("id") == "real":
+            said = req["result"]["contentItems"][0]["text"]
+            emit(method="item/completed", params=dict(turn, item=dict(type="agentMessage", text=said)))
+            emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
+
+
+def test_confirmation():
+    # Compile the actual decision and nonce loop, without starting Accessibility or the overlay.
+    swift = (ROOT / "vd.swift").read_text().replace("NSTemporaryDirectory()", 'ProcessInfo.processInfo.environment["TMPDIR"]!')
+    def section(start, end):
+        return swift[swift.index(start):swift.index(end, swift.index(start))]
+    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        d = Path(temp)
+        env = dict(os.environ, TMPDIR=temp, VD_HOME=temp, VD_ENGINE="codex", VD_REPLY_VOICE="chatgpt",
+                   VD_ELECTRON=str(d / "electron"), VD_SPEAK="1",
+                   VD_YES="", VD_CONFIRM="1", VD_CONFIRM_S="3", VD_SOUNDS="0", VD_SPEECH="larynx",
+                   VD_LARYNX=str(d / "asr"), PATH=temp + ":" + os.environ["PATH"])
+        for script in ("hear.py", "codex_engine.py", "codex_voice.py", "instant.py", "wake.py"):
+            (d / script).symlink_to(ROOT / script)
+        (d / "gate.swift").write_text('''import Foundation
+let overlayId = ProcessInfo.processInfo.environment["VD_OVERLAY"] ?? ""
+let appName = "Stub"
+func tellOverlay(_ d: [String: Any]) {}
+func log(_ e: String, _ d: [String: Any]) {}
+''' + section("let askFirst =", "let keyCodes:") + section("let stopFile =", "let textScale =")
+            + section("    func askOrRefuse(", "    /// The element") + '''
+let label = CommandLine.arguments[1]
+precondition(needsPerson(label))
+print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
+''')
+        subprocess.run(["swiftc", "-module-cache-path", str(d / "cache"), "gate.swift", "-o", "gate"],
+                       cwd=temp, env=env, check=True)
+        (d / "pgrep").write_text("#!/bin/sh\nexit 1\n")
+        (d / "pgrep").chmod(0o700)
+        for name in ("codex", "asr", "screen", "ears", "electron"):
+            stub = d / name
+            stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" {name}\n')
+            stub.chmod(0o700)
+        (d / "cfg").write_text(json.dumps(dict(mcpServers=dict(screen=dict(
+            command=str(d / "screen"), args=["mcp"], env=dict(VD_OVERLAY="test"))))))
+        subprocess.run([sys.executable, "-I", str(d / "hear.py"), "--overlay-id", "test",
+                        "--prompt", "test", "--settings", "none", "--mcp-config", "cfg",
+                        "--feed", "stub", "--ears", str(d / "ears"), "--instant", "0", "--log", "events"],
+                       cwd=temp, env=env, check=True, timeout=20)
+        events = [json.loads(line) for line in (d / "events").read_text().splitlines()]
+        assert [x["answer"] for x in events if x["event"] == "confirm_answer"] == ["no", "yes", "yes"]
+        assert "said no" in (d / "Buy").read_text()
+        assert (d / "Send").read_text() == (d / "Delete").read_text() == "allowed"
+        assert sum(x["event"] == "result" for x in events) == 3
+        assert sum(x["event"] == "voice_audio" for x in events) == 6
+        assert not any(x["event"].endswith("error") for x in events)
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "codex":
+        server()
+    elif mode == "electron":
+        emit(event="offer", sdp="offer")
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if msg.get("answer") == "answer":
+                emit(event="ready")
+            if msg.get("play"):
+                for event in ("armed", "audio", "quiet"):
+                    emit(event=event)
+    elif mode == "ears":
+        ears()
+    elif mode == "asr":
+        emit(event="ready")
+        for line in sys.stdin:
+            m = json.loads(line)
+            emit(id=m["id"], text=Path(m["path"]).read_text())
+    elif mode == "screen":
+        for line in sys.stdin:
+            m = json.loads(line)
+            params = m.get("params", {})
+            if "id" in m:
+                emit(id=m["id"], result=screen(m["method"], params))
+    else:
+        test_confirmation()
+        print("Codex confirmation test passed")
