@@ -624,6 +624,17 @@ final class Session {
         if !ok { return ("keyed \(want.joined(separator: ":")) into \"\(item.label)\", but it shows \(now): check it", false) }
         return ("\"\(item.label)\" now shows \(now)" + (twelve && ap == nil ? " (AM or PM was not said, so that part was left as it was)" : ""), true)
     }
+    /// True when the element sits inside a web page's content, not in the browser's own bars (Find, address).
+    func insideWebPage(_ el: AXUIElement) -> Bool {
+        var cur: AXUIElement? = el
+        for _ in 0..<40 {
+            guard let c = cur, let p = attr(c, kAXParentAttribute) else { return false }
+            let parent = p as! AXUIElement
+            if str(parent, kAXRoleAttribute) == "AXWebArea" { return true }
+            cur = parent
+        }
+        return false
+    }
     func key(_ name: String) -> (String, Bool) {
         let k = name.lowercased().replacingOccurrences(of: " ", with: "")
         // Any key with any modifiers (18 Dec: full use of the Mac). The ones that quit, close, send or delete at once
@@ -651,11 +662,18 @@ final class Session {
             // (TextEdit, Pages, Notes): there Return is a new line. A multi-line box counts as a message box only in
             // a browser (a web chat or comment box) or a chat or mail app.
             let app = appName.lowercased()
-            let sends = k != "space" && isField && !label.lowercased().contains("search") && !label.lowercased().contains("address")
+            let plainWords = !label.lowercased().contains("search") && !label.lowercased().contains("address")
+            let sends = k != "space" && isField && plainWords
                 && ((role == "AXTextArea" && (browserNames.contains(app) || chatApps.contains(app)))
                     || composeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil)
-            if needsPerson(label) || sends,
-               let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it" : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
+            // Return in a one-line box on a web page submits its form (20 Dec: a date box sent a whole sign-up form).
+            // A search box, the address bar and a list box (Return picks the choice) are fine.
+            let submits = !sends && k != "space" && role == "AXTextField" && plainWords && browserNames.contains(app)
+                && str(el, kAXSubroleAttribute) != "AXSearchField" && insideWebPage(el)
+            if needsPerson(label) || sends || submits,
+               let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it"
+                                     : submits ? (label.isEmpty ? "Press Return to submit the form" : "Press Return in \u{201C}\(clip(label, 40))\u{201D} to submit the form")
+                                     : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
                                      at: screenCenter(el), label: label) {
                 log("key", ["key": name, "refused": label])
                 return (why, false)
