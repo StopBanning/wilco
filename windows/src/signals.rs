@@ -18,6 +18,9 @@ pub enum Answer {
     No,
     Timeout,
     Stopped,
+    /// hear.py's "moved": the person said a new request while the question waited (vd.swift d98a04b). Not done, and
+    /// not a no either.
+    MovedOn,
 }
 
 impl Answer {
@@ -27,6 +30,7 @@ impl Answer {
             Answer::No => "no",
             Answer::Timeout => "timeout",
             Answer::Stopped => "stopped",
+            Answer::MovedOn => "moved",
         }
     }
 }
@@ -125,7 +129,11 @@ impl Signals {
             if let Ok(s) = std::fs::read_to_string(answer) {
                 let p: Vec<&str> = s.split_whitespace().collect();
                 if p.len() == 2 && p[0] == nonce {
-                    got = if p[1] == "yes" { Answer::Yes } else { Answer::No };
+                    got = match p[1] {
+                        "yes" => Answer::Yes,
+                        "moved" => Answer::MovedOn,
+                        _ => Answer::No,
+                    };
                     break;
                 }
             }
@@ -218,6 +226,24 @@ mod tests {
         assert!(!s.confirm.as_ref().unwrap().exists() && !s.answer.as_ref().unwrap().exists());
         let h = answer_next(&s, false);
         assert_eq!(s.ask("Press \u{201C}Send\u{201D} in Test?", None), Answer::No);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn moved_on_is_not_yes_and_not_no() {
+        let d = temp("moved");
+        let s = Signals::new("t3", &d, None, 3.0, false);
+        let a = s.answer.clone().unwrap();
+        let c = s.confirm.clone().unwrap();
+        let h = std::thread::spawn(move || loop {
+            if let Ok(body) = std::fs::read_to_string(&c) {
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                std::fs::write(&a, format!("{} moved", v["nonce"].as_str().unwrap())).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        assert_eq!(s.ask("Press \u{201C}Agree\u{201D} in Test?", None), Answer::MovedOn);
         h.join().unwrap();
     }
 
