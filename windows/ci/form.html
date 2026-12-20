@@ -11,6 +11,10 @@
   <p><label for="dob">Date of birth</label> <input id="dob" type="date" name="dob"></p>
   <p><label for="guests">Guests</label> <input id="guests" type="number" name="guests"></p>
   <p><label for="note">Delivery note</label> <textarea id="note" name="note"></textarea></p>
+  <p><label for="size">Size</label> <select id="size" name="size"><option>Small</option><option>Large</option></select></p>
+  <p><input id="offers" type="checkbox" name="offers"> <label for="offers">Text me when it ships</label></p>
+  <p><input id="pickup" type="radio" name="how" value="pickup"> <label for="pickup">Pick up</label>
+     <input id="deliver" type="radio" name="how" value="deliver"> <label for="deliver">Deliver</label></p>
   <p><button type="submit">Place order</button></p>
 </form>
 <p id="state">not submitted</p>

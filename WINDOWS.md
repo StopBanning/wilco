@@ -28,13 +28,18 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
   Enpass, Credential Manager). Wilco's own programs are on the list too. Each is matched three ways: by the program
   file, by the window class (console windows) and by the spoken name. A window title never decides it, because a web
   page can set its title.
-- **Spend, send and delete wait for a yes.** The question goes through the same confirm files that hear.py answers
+- **Spend, send and delete wait for a yes,** and so does a box asking whether a person is there ("I am human",
+  "I'm not a robot": vd.swift 14d343b). A question skipped for a new request ("moved") is not done, and the agent is
+  told the person did not say no. The question goes through the same confirm files that hear.py answers
   (`vd-confirm-<id>`, `vd-answer-<id>`, `vd-stop-<id>`), in `VD_RUNDIR`. talk.ps1 sets `VD_RUNDIR`, so the screen
   tool and hear.py look in the same folder.
 - **Password fields are never touched.** UI Automation's IsPassword marks a password field. Its value is never read,
   set or typed into.
 - **Return or Enter in a text box asks first,** unless the box is a search or address box. Windows fails closed: if
-  the focused element cannot be read, it asks.
+  the focused element cannot be read, it asks. Inside a web page the question is the Mac's (0.1.5): "Press Return in
+  “Name” to submit the form".
+- **Text typed right after a shortcut that opens a box waits for it** (0.1.5): after ctrl+f, ctrl+l, ctrl+k and the
+  like, until the app's focused element has changed (UI Automation's runtime id), at most 600 ms.
 - **Focus that cannot be read counts against it.** Return asks first, and typing key by key is refused.
 - **Keys and raw clicks go only to the shared app.** On Windows a key goes to whatever window is in front, so Wilco
   brings the app to the front first. If the app will not come to the front, the step is refused.

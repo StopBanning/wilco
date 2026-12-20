@@ -127,21 +127,26 @@ if ($edge) {
     # Every stop in the form, by Tab: Return there is refused, or at least does not submit the form.
     $r = Vd do --pid $app --no-look --steps '[{"type":"Name","text":"Alex"}]'
     $stops = @()
-    for ($i = 0; $i -lt 14; $i++) {
+    for ($i = 0; $i -lt 20; $i++) {
         $f = Vd focused --pid $app
         $j = $null; try { $j = $f.Out | ConvertFrom-Json } catch {}
         $label = if ($j) { $j.label } else { '(unreadable)' }
         if ($label -match 'Search') { break }
         $r = Vd do --pid $app --no-look --steps '[{"key":"return"}]'
         $refused = $r.Code -ne 0 -and $r.Out -match 'Refused'
-        $stops += [pscustomobject]@{ label = $label; text_box = $j.text_box; in_web_page = $j.in_web_page; multi_line = $j.multi_line; question = $j.return_question; refused = $refused }
-        Check (-not (Submitted)) "Return at stop $($i + 1) (`"$label`") did not submit the form"
-        if (-not $refused) { Note "Return at `"$label`" was allowed (text_box=$($j.text_box)): it did not submit the form" }
+        $stops += [pscustomobject]@{ label = $label; kind = $j.kind; text_box = $j.text_box; form_field = $j.form_field; in_web_page = $j.in_web_page; multi_line = $j.multi_line; question = $j.return_question; refused = $refused }
+        if (-not $refused) { Note "Return at `"$label`" ($($j.kind)) was allowed" }
+        $sent = WaitFor { Submitted } 1
+        Check (-not $sent) "Return at stop $($i + 1) (`"$label`", $($j.kind)) did not submit the form"
+        if ($sent) { Say 'The form was submitted: the stops after this one are not tried.'; break }
         Vd do --pid $app --no-look --steps '[{"key":"tab"}]' | Out-Null
     }
     Say ($stops | Format-Table -AutoSize | Out-String)
     Check (($stops | Where-Object { $_.label -match 'Place order' -and $_.refused }).Count -ge 1) 'Return on the Place order button is refused'
     Check (($stops | Where-Object { $_.label -match 'Delivery note' -and $_.refused }).Count -ge 1) 'Return in the many-line Delivery note box is refused'
+    Check (($stops | Where-Object { $_.label -match 'Date of birth' -and $_.label -notmatch 'picker' -and $_.refused }).Count -ge 1) 'Return in the date box is refused'
+    Check (($stops | Where-Object { $_.label -match 'Guests' -and $_.refused }).Count -ge 1) 'Return in the number box is refused'
+    Check (($stops | Where-Object { $_.label -match 'Text me' -and $_.refused }).Count -ge 1) 'Return on the checkbox is refused'
 
     # A search box on the page is fine: Return there is not refused.
     $r = Vd do --pid $app --no-look --steps '[{"type":"Search recipes","text":"garlic"},{"key":"return"}]'

@@ -719,6 +719,11 @@ impl Backend for Uia {
         let aria = bstr(unsafe { el.CachedAriaRole() }).to_lowercase();
         let kind = bstr(unsafe { el.CachedLocalizedControlType() }).to_lowercase();
         let password = unsafe { el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true) };
+        let in_web_page = self.inside_web_page(&el, pid);
+        // Where Return submits a web form though it is no text box (HTML's implicit submission): spin buttons (the
+        // parts of a date or time box, a number box), checkboxes and radio buttons, and anything else editable.
+        let form_field = in_web_page
+            && ([UIA_SpinnerControlTypeId, UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId].contains(&ct) || editable);
         let aria_props = match cached(&el, UIA_AriaPropertiesPropertyId) {
             Var::Str(s) => s.to_lowercase(),
             _ => String::new(),
@@ -728,7 +733,9 @@ impl Backend for Uia {
             text_box,
             search_kind: aria == "searchbox" || kind.contains("search"),
             password,
-            in_web_page: self.inside_web_page(&el, pid),
+            in_web_page,
+            form_field,
+            kind,
             multi_line: aria_props.split(';').any(|p| p.trim() == "multiline=true"),
             id: runtime_id(&el),
         })

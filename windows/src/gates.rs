@@ -42,9 +42,20 @@ pub fn closes(label: &str) -> bool {
     close_words().is_match(&low)
 }
 
-/// A label that can spend, send or delete.
+/// The checks that ask whether a person is there ("I am human", "I'm not a robot", "Verify you are human").
+fn human_words() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)\b(human|robot|captcha|not a bot|real person|are you a person)\b").unwrap())
+}
+
+pub fn human_check(label: &str) -> bool {
+    human_words().is_match(label)
+}
+
+/// A label that can spend, send or delete, or a box asking whether a person is there: it waits for the person's yes
+/// (vd.swift 14d343b: the person's spoken yes is their own click on it; the agent never ticks one on its own).
 pub fn needs_person(label: &str) -> bool {
-    ask_first().is_match(label)
+    ask_first().is_match(label) || human_check(label)
 }
 
 /// The risky word in a question, lower case ("delete"), for VD_YES=named.
@@ -386,6 +397,12 @@ pub struct Focused {
     pub multi_line: bool,
     /// Which element this is, to tell when the keyboard has moved (UI Automation's runtime id). Empty: not known.
     pub id: String,
+    /// A form control on a web page where Return submits the form though it is not a text box: a spin button (the
+    /// parts of a date box, a number box), a checkbox or a radio button (20 Dec, on the windows-latest runner:
+    /// Return in the Month part of a date box in Edge submitted the form).
+    pub form_field: bool,
+    /// UI Automation's own word for the control ("edit", "spinner"...), for the log and bug reports.
+    pub kind: String,
 }
 
 /// Why a Return, Enter or Space on this element needs the person's yes, as the question to ask, or None.
@@ -396,11 +413,11 @@ pub fn key_question(key_name: &str, f: &Focused) -> Option<String> {
     }
     let low = f.label.to_lowercase();
     let exempt = f.search_kind || low.contains("search") || low.contains("address");
-    let sends = key_name != "space" && f.text_box && !exempt;
+    let sends = key_name != "space" && (f.text_box || f.form_field && f.in_web_page) && !exempt;
     if sends {
         // A one-line box on a web page submits its form (vd.swift 2fd6f22, worded as cba04d2). A many-line box or a
         // message box anywhere may send what was written.
-        if f.in_web_page && !f.multi_line && !is_compose(&f.label) {
+        if f.in_web_page && !f.multi_line && (!f.text_box || !is_compose(&f.label)) {
             return Some(if f.label.is_empty() {
                 "Press Return to submit the form".to_string()
             } else {
@@ -465,6 +482,16 @@ pub fn never_class(class: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_asking_for_a_person_waits_for_their_yes() {
+        for l in ["I am human", "I'm not a robot", "Verify you are human", "Confirm you are a real person", "Not a bot?", "CAPTCHA"] {
+            assert!(needs_person(l), "{l}");
+        }
+        for l in ["Humanities", "Robotics club", "Next"] {
+            assert!(!needs_person(l), "{l}");
+        }
+    }
 
     #[test]
     fn risky_labels() {
@@ -574,6 +601,14 @@ mod tests {
         assert_eq!(key_question("return", &Focused { multi_line: true, ..web("Comment") }).unwrap(),
                    "Press Return in \u{201C}Comment\u{201D}? It may send it");
         assert_eq!(key_question("return", &web("Write a message")).unwrap(), "Press Return in \u{201C}Write a message\u{201D}? It may send it");
+        // The parts of a date box, a number box, a checkbox: Return there submits the form too.
+        let field = |label: &str| Focused { label: label.into(), form_field: true, in_web_page: true, ..Default::default() };
+        assert_eq!(key_question("return", &field("Month Date of birth")).unwrap(), "Press Return in \u{201C}Month Date of birth\u{201D} to submit the form");
+        assert_eq!(key_question("return", &field("Guests")).unwrap(), "Press Return in \u{201C}Guests\u{201D} to submit the form");
+        assert_eq!(key_question("return", &field("Email me offers")).unwrap(), "Press Return in \u{201C}Email me offers\u{201D} to submit the form");
+        assert!(key_question("space", &field("Email me offers")).is_none(), "Space ticks a checkbox");
+        // Outside a web page a spinner or a checkbox is not a form that submits.
+        assert!(key_question("return", &Focused { label: "Font size".into(), form_field: true, ..Default::default() }).is_none());
         // Not a text box (a list box: Return picks the choice) and Space never ask for a plain label.
         assert!(key_question("return", &Focused { label: "Country".into(), in_web_page: true, ..Default::default() }).is_none());
         assert!(key_question("space", &web("Name")).is_none());
