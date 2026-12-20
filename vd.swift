@@ -667,8 +667,10 @@ final class Session {
                 && ((role == "AXTextArea" && (browserNames.contains(app) || chatApps.contains(app)))
                     || composeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil)
             // Return in a one-line box on a web page submits its form (20 Dec: a date box sent a whole sign-up form).
-            // A search box, the address bar and a list box (Return picks the choice) are fine.
-            let submits = !sends && k != "space" && role == "AXTextField" && plainWords && browserNames.contains(app)
+            // A search box and a list box (Return picks the choice) are fine. "Address" is not exempt here: the
+            // browser's address bar is never inside the page, while a "Delivery address" or "Email address" box is.
+            let notSearch = !label.lowercased().contains("search")
+            let submits = !sends && k != "space" && role == "AXTextField" && notSearch && browserNames.contains(app)
                 && str(el, kAXSubroleAttribute) != "AXSearchField" && insideWebPage(el)
             if needsPerson(label) || sends || submits,
                let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it"
