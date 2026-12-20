@@ -3,6 +3,10 @@
 //! - Words that spend, send or delete wait for the person's yes (or are refused when no one can be asked).
 //! - Return in a text box asks first, unless the box is a search or address box. On Windows this fails closed: UI
 //!   Automation does not say whether a box is one line or many (a Mac AXTextArea), so every other text box asks.
+//!   Inside a web page the question says it may submit the form (vd.swift 2fd6f22: Return in a one-line box on a web
+//!   page submits its form; a date box sent a whole sign-up form on 20 Dec).
+//! - Text typed right after a shortcut that moves the keyboard (ctrl+f, ctrl+l, ctrl+k...) waits for the keyboard to
+//!   move first (vd.swift 72c87b5: Chrome's Find got "ic" for "garlic").
 //! - Any key with any modifiers (vd.swift since 07ab7be). Shortcuts that close, quit, send or delete wait for the
 //!   person's yes, judged by what they do on Windows (Alt+F4, Ctrl+W, Ctrl+Enter, Shift+Delete...). The Windows key,
 //!   Task Manager and the Start menu are never pressed: they run programs. The Mac's key words work (cmd+t is Ctrl+T,
@@ -225,6 +229,17 @@ pub fn parse_key(name: &str) -> Result<(String, Key), String> {
     Ok((canon, key3(vk, ctrl, alt, shift)))
 }
 
+/// A shortcut that moves the keyboard to another box a moment later (ctrl+f Find, ctrl+l the address bar, ctrl+k,
+/// ctrl+t a new tab), so text typed right after it must wait for the box (vd.swift 72c87b5). Takes parse_key's
+/// canonical name. Editing and moving keys stay in the same box and do not wait.
+pub fn moves_focus(canon: &str) -> bool {
+    let parts: Vec<&str> = canon.split('+').collect();
+    let Some(last) = parts.last() else { return false };
+    parts.len() > 1
+        && parts.contains(&"ctrl")
+        && !["a", "c", "x", "v", "z", "y", "b", "i", "u", "left", "right", "up", "down", "home", "end", "backspace", "del"].contains(last)
+}
+
 /// Why this key waits for the person's yes, or None.
 pub fn risky_key(canon: &str) -> Option<&'static str> {
     RISKY_KEYS.iter().find(|(k, _)| *k == canon).map(|(_, w)| *w)
@@ -365,6 +380,12 @@ pub struct Focused {
     /// The app or the control says it is a search box ("search box" control type, or a search role).
     pub search_kind: bool,
     pub password: bool,
+    /// Inside a web page's content (below a browser's Document), not in the browser's own bars.
+    pub in_web_page: bool,
+    /// The page says the box takes many lines (aria multiline, a textarea): Return there may send what was written.
+    pub multi_line: bool,
+    /// Which element this is, to tell when the keyboard has moved (UI Automation's runtime id). Empty: not known.
+    pub id: String,
 }
 
 /// Why a Return, Enter or Space on this element needs the person's yes, as the question to ask, or None.
@@ -377,6 +398,15 @@ pub fn key_question(key_name: &str, f: &Focused) -> Option<String> {
     let exempt = f.search_kind || low.contains("search") || low.contains("address");
     let sends = key_name != "space" && f.text_box && !exempt;
     if sends {
+        // A one-line box on a web page submits its form (vd.swift 2fd6f22, worded as cba04d2). A many-line box or a
+        // message box anywhere may send what was written.
+        if f.in_web_page && !f.multi_line && !is_compose(&f.label) {
+            return Some(if f.label.is_empty() {
+                "Press Return to submit the form".to_string()
+            } else {
+                format!("Press Return in \u{201C}{}\u{201D} to submit the form", crate::words::clip(&f.label, 40))
+            });
+        }
         let what = if f.label.is_empty() { "the text box".to_string() } else { crate::words::clip(&f.label, 40) };
         return Some(format!("Press Return in \u{201C}{what}\u{201D}? It may send it"));
     }
@@ -526,9 +556,41 @@ mod tests {
         assert!(key_question("return", &tb("Delivery note")).is_some(), "fails closed on Windows");
         assert!(key_question("return", &tb("Search Wikipedia")).is_none());
         assert!(key_question("return", &tb("Address and search bar")).is_none());
-        assert!(key_question("return", &Focused { label: "q".into(), text_box: true, search_kind: true, password: false }).is_none());
+        assert!(key_question("return", &Focused { label: "q".into(), text_box: true, search_kind: true, ..Default::default() }).is_none());
         assert!(key_question("space", &tb("Message")).is_none(), "space in a text box types a space");
         assert!(key_question("tab", &tb("Message")).is_none());
+    }
+
+    #[test]
+    fn return_in_a_one_line_box_on_a_web_page_asks_to_submit() {
+        let web = |label: &str| Focused { label: label.into(), text_box: true, in_web_page: true, ..Default::default() };
+        assert_eq!(key_question("return", &web("Name")).unwrap(), "Press Return in \u{201C}Name\u{201D} to submit the form");
+        assert_eq!(key_question("return", &web("Date of birth")).unwrap(), "Press Return in \u{201C}Date of birth\u{201D} to submit the form");
+        assert_eq!(key_question("return", &web("")).unwrap(), "Press Return to submit the form");
+        // A search box on the page, or one the page calls a search box, is fine.
+        assert!(key_question("return", &web("Search recipes")).is_none());
+        assert!(key_question("return", &Focused { search_kind: true, ..web("q") }).is_none());
+        // A many-line box or a message box on a page may send what was written.
+        assert_eq!(key_question("return", &Focused { multi_line: true, ..web("Comment") }).unwrap(),
+                   "Press Return in \u{201C}Comment\u{201D}? It may send it");
+        assert_eq!(key_question("return", &web("Write a message")).unwrap(), "Press Return in \u{201C}Write a message\u{201D}? It may send it");
+        // Not a text box (a list box: Return picks the choice) and Space never ask for a plain label.
+        assert!(key_question("return", &Focused { label: "Country".into(), in_web_page: true, ..Default::default() }).is_none());
+        assert!(key_question("space", &web("Name")).is_none());
+    }
+
+    #[test]
+    fn shortcuts_that_move_the_keyboard() {
+        for k in ["cmd+f", "ctrl+f", "cmd+l", "ctrl+k", "cmd+t", "ctrl+shift+p", "ctrl+g"] {
+            let (canon, _) = key(k);
+            assert!(moves_focus(&canon), "{k} -> {canon}");
+        }
+        for k in ["cmd+a", "ctrl+c", "cmd+v", "ctrl+x", "cmd+z", "ctrl+y", "cmd+b", "ctrl+i", "cmd+u", "ctrl+left", "option+left",
+                  "cmd+delete", "ctrl+del", "f5", "return", "a", "shift+tab", "alt+d", "ctrl+home"] {
+            if let Ok((canon, _)) = parse_key(k) {
+                assert!(!moves_focus(&canon), "{k} -> {canon} stays in the same box");
+            }
+        }
     }
 
     #[test]

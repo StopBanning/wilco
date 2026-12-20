@@ -576,6 +576,8 @@ impl<B: Backend> Session<B> {
             Answer::No => Some(format!("The person said no, so \"{label}\" was not pressed. Don't try another way now; say so in a few words. If they ask for it again later, try again: they will be asked again.")),
             Answer::Timeout => Some(format!("The person did not answer, so \"{label}\" was not pressed. Don't try another way now; say so in a few words. If they ask for it again later, try again: they will be asked again.")),
             Answer::Stopped => Some("Not done: the person said stop. Do nothing more; reply with just: Stopped.".into()),
+            // vd.swift d98a04b: a new request said while the question waited is not a no.
+            Answer::MovedOn => Some(format!("The person went on to a new request without answering, so \"{label}\" was not pressed. They did not say no: don't tell them they did. Their new request comes next; do it. If it needs this step, press it again and they will be asked again.")),
         }
     }
 
@@ -1103,7 +1105,7 @@ impl<B: Backend> Session<B> {
 
     /// {"text": "00:15:15:00"} with no field: typed key by key wherever the keyboard is (a timecode box, a value just
     /// clicked, a dialog), only in this app, in front, and never into a password field or one that cannot be read.
-    pub fn type_here(&mut self, text: &str) -> (String, bool) {
+    pub fn type_here(&mut self, text: &str, focus_wait_ms: Option<u64>) -> (String, bool) {
         if let Some(why) = typed_keys_refusal(text) {
             return (why, false);
         }
@@ -1123,7 +1125,11 @@ impl<B: Backend> Session<B> {
             }
         }
         self.b.type_text(text);
-        self.log("type", json!({"where": "focused", "chars": text.chars().count()}));
+        let mut info = json!({"where": "focused", "chars": text.chars().count()});
+        if let Some(w) = focus_wait_ms {
+            info["focus_wait_ms"] = json!(w);
+        }
+        self.log("type", info);
         (format!("typed {} characters where the keyboard is", text.chars().count()), true)
     }
 
@@ -1219,6 +1225,11 @@ impl<B: Backend> Session<B> {
             }
         };
         self.live.clear(); // time has passed since the agent last saw the window: read it afresh
+        // A shortcut that opens a box (ctrl+f, ctrl+l, ctrl+k...) moves the keyboard a moment later. Text typed before
+        // the box has it loses its first letters (vd.swift 72c87b5, 19 Dec: Chrome's Find got "ic" for "garlic"). So
+        // text right after such a key waits until the keyboard has moved, at most 600 ms. A wait step keeps it armed.
+        let mut focus_before: Option<String> = None;
+        let mut await_focus = false;
         for (i, st) in steps.iter().take(60).enumerate() {
             if self.sig.stopped() {
                 lines.push(format!("{}. Not done: the person said stop. Do nothing more; reply with just: Stopped.", i + 1));
@@ -1226,6 +1237,7 @@ impl<B: Backend> Session<B> {
                 break;
             }
             let mut pause = self.step_pause;
+            let mut armed = false;
             let r: (String, bool) = if let Some(p) = st.get("press") {
                 self.press(p)
             } else if let Some(t) = st.get("type") {
@@ -1234,7 +1246,8 @@ impl<B: Backend> Session<B> {
             } else if let Some(t) = st.get("text").and_then(Value::as_str) {
                 pause = pause.max(Duration::from_millis(40));
                 is_async = true;
-                self.type_here(t)
+                let waited = if await_focus { Some(self.wait_for_focus_move(focus_before.as_deref())) } else { None };
+                self.type_here(t, waited)
             } else if let Some(v) = st.get("right_click") {
                 self.right_click(v)
             } else if let Some(v) = st.get("double_click") {
@@ -1244,7 +1257,15 @@ impl<B: Backend> Session<B> {
             } else if let Some(k) = st.get("key").and_then(Value::as_str) {
                 pause = pause.max(Duration::from_millis(40));
                 is_async = true;
-                self.key(k)
+                let moves = gates::parse_key(k).map(|(canon, _)| gates::moves_focus(&canon)).unwrap_or(false);
+                let pid = self.pid();
+                let before = if moves { self.b.focused(pid).map(|f| f.id) } else { None };
+                let r = self.key(k);
+                if r.1 && moves {
+                    focus_before = before;
+                    armed = true;
+                }
+                r
             } else if let Some(Value::Array(c)) = st.get("click") {
                 match (c.len(), num(c.first()), num(c.get(1))) {
                     (2, Some(x), Some(y)) => {
@@ -1295,10 +1316,31 @@ impl<B: Backend> Session<B> {
                 lines.push("Stopped here; the steps after this one were NOT done.".into());
                 break;
             }
+            if st.get("wait").is_none() {
+                await_focus = armed;
+            }
             std::thread::sleep(pause);
         }
         self.settle(is_async);
         (lines.join("\n"), good)
+    }
+
+    /// After a shortcut that moves the keyboard: wait until this app's focused element is not the one it was before
+    /// the key (any readable focus, when that one could not be read), then 30 ms more; at most 600 ms. Returns the
+    /// milliseconds waited, for the log.
+    fn wait_for_focus_move(&mut self, before: Option<&str>) -> u64 {
+        let start = Instant::now();
+        let pid = self.pid();
+        for _ in 0..40 {
+            if let Some(now) = self.b.focused(pid) {
+                if before.is_none() || before != Some(now.id.as_str()) {
+                    std::thread::sleep(Duration::from_millis(30));
+                    return start.elapsed().as_millis() as u64;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        start.elapsed().as_millis() as u64
     }
 
     /// Wait until the window reads the same twice in a row (at most about half a second).
@@ -1359,6 +1401,10 @@ pub mod fake {
         pub others: Vec<(Rect, u32)>,
         pub full: Option<bool>,
         pub maxed: bool,
+        /// Where the keyboard goes after the next key (a shortcut that opens a box), as (the focus, after how many
+        /// focused() reads it shows there).
+        pub focus_after_key: Option<(Focused, u32)>,
+        pending_focus: Option<(Focused, u32)>,
     }
 
     pub fn el(role: &'static str, label: &str, x: f64, y: f64) -> El {
@@ -1411,7 +1457,7 @@ pub mod fake {
             Ok(())
         }
         fn focus(&mut self, item: &Item) -> bool {
-            self.focus = Some(Focused { label: item.label.clone(), text_box: item.role == "field", search_kind: false, password: item.secure });
+            self.focus = Some(Focused { label: item.label.clone(), text_box: item.role == "field", password: item.secure, id: format!("el{}", item.el), ..Default::default() });
             true
         }
         fn set_value(&mut self, item: &Item, text: &str) -> bool {
@@ -1426,12 +1472,16 @@ pub mod fake {
             self.els[item.el as usize].value.clone()
         }
         fn focused(&mut self, _pid: u32) -> Option<Focused> {
+            if let Some((f, n)) = self.pending_focus.take() {
+                if n == 0 { self.focus = Some(f) } else { self.pending_focus = Some((f, n - 1)) }
+            }
             if self.in_front { self.focus.clone() } else { None }
         }
         fn front(&mut self, _pid: u32) -> bool {
             self.in_front
         }
         fn send_key(&mut self, key: Key) {
+            self.pending_focus = self.focus_after_key.take();
             self.done.push(format!("key {:?}", key.vk));
         }
         fn type_text(&mut self, text: &str) {
@@ -1679,6 +1729,66 @@ mod tests {
         let (r, ok) = s.run(&[json!({"key": "return"})]);
         assert_eq!(h.join().unwrap(), "Press Return in \u{201C}Message\u{201D}? It may send it in Test?");
         assert!(ok, "{r}");
+    }
+
+    #[test]
+    fn text_after_a_shortcut_waits_for_the_box_it_opened() {
+        let find = Focused { label: "Find on page".into(), text_box: true, id: "find".into(), ..Default::default() };
+        // The keyboard moves to Find two reads after ctrl+f: the text waits for it, not the whole 600 ms.
+        let mut s = session("fw1", "");
+        s.b.focus = Some(Focused { label: "page".into(), id: "page".into(), ..Default::default() });
+        s.b.focus_after_key = Some((find.clone(), 2));
+        let t = Instant::now();
+        let (r, ok) = s.run(&[json!({"key": "cmd+f"}), json!({"text": "garlic"})]);
+        assert!(ok, "{r}");
+        assert_eq!(s.b.focus.as_ref().unwrap().id, "find", "the text was typed after the keyboard moved");
+        assert!(t.elapsed() < Duration::from_millis(450), "{:?}", t.elapsed());
+        assert_eq!(s.b.done.last().unwrap(), "typed garlic");
+        // A wait step in between keeps it armed.
+        let mut s = session("fw2", "");
+        s.b.focus = Some(Focused { label: "page".into(), id: "page".into(), ..Default::default() });
+        s.b.focus_after_key = Some((find.clone(), 3));
+        let (r, ok) = s.run(&[json!({"key": "ctrl+l"}), json!({"wait": 0}), json!({"text": "bbc.co.uk"})]);
+        assert!(ok, "{r}");
+        assert_eq!(s.b.focus.as_ref().unwrap().id, "find");
+        // The keyboard never moves: it gives up after about 600 ms and types anyway, as on the Mac.
+        let mut s = session("fw3", "");
+        s.b.focus = Some(Focused { label: "page".into(), id: "page".into(), ..Default::default() });
+        let t = Instant::now();
+        let (r, ok) = s.run(&[json!({"key": "ctrl+k"}), json!({"text": "x"})]);
+        assert!(ok, "{r}");
+        assert!(t.elapsed() >= Duration::from_millis(590), "{:?}", t.elapsed());
+        // Editing keys stay in the same box and do not wait.
+        let mut s = session("fw4", "");
+        s.b.focus = Some(Focused { label: "Notes".into(), text_box: true, id: "notes".into(), ..Default::default() });
+        let t = Instant::now();
+        let (r, ok) = s.run(&[json!({"key": "cmd+a"}), json!({"text": "new"}), json!({"key": "ctrl+v"}), json!({"text": "more"})]);
+        assert!(ok, "{r}");
+        assert!(t.elapsed() < Duration::from_millis(450), "{:?}", t.elapsed());
+        // The wait is for the text step right after the key only.
+        let mut s = session("fw5", "");
+        s.b.focus = Some(Focused { label: "Notes".into(), text_box: true, id: "notes".into(), ..Default::default() });
+        let t = Instant::now();
+        let (r, ok) = s.run(&[json!({"key": "ctrl+f"}), json!({"key": "tab"}), json!({"text": "x"})]);
+        assert!(ok, "{r}");
+        assert!(t.elapsed() < Duration::from_millis(450), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn return_in_a_web_form_box_is_refused_with_no_one_to_ask() {
+        let mut s = session("webret", "");
+        s.b.focus = Some(Focused { label: "Name".into(), text_box: true, in_web_page: true, ..Default::default() });
+        let (r, ok) = s.run(&[json!({"key": "return"})]);
+        assert!(!ok && r.contains("Refused: \"Name\""), "{r}");
+        assert!(s.b.done.is_empty(), "{:?}", s.b.done);
+        // With a person to ask, the question reads as one sentence (vd.swift cba04d2).
+        let mut s = session("webretyes", "ov5");
+        s.b.focus = Some(Focused { label: "Name".into(), text_box: true, in_web_page: true, ..Default::default() });
+        let h = answer_next(&s.sig, false);
+        let (r, ok) = s.run(&[json!({"key": "return"})]);
+        assert_eq!(h.join().unwrap(), "Press Return in \u{201C}Name\u{201D} to submit the form in Test?");
+        assert!(!ok && r.contains("The person said no"), "{r}");
+        assert!(s.b.done.is_empty(), "{:?}", s.b.done);
     }
 
     #[test]

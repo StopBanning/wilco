@@ -6,6 +6,7 @@
 //!   vd mcp --app A [--app B] [--pid P=Name] [--any] [--log f.jsonl] [--do-text-only]
 //!   vd show --id X [--state s] [--status w] [--answer w] [--json j] [--quit] | --hook (a Claude Code hook on stdin)
 //!   vd overlay --id X [--parent PID]          the pill
+//!   vd focused --app A                        what has the app's keyboard, as the gates see it (JSON; for tests)
 //!   vd say [-v Voice] [-r words-per-minute] [--list] [--] text      speaks with Windows' own voices (SAPI)
 
 use super::{apps, overlay, uia::Uia};
@@ -127,6 +128,24 @@ pub fn main() -> i32 {
             let mut s = session(&args, opt(&args, "--log"));
             mcp::serve(&mut s, args.iter().any(|a| a == "--do-text-only"));
             0
+        }
+        "focused" => {
+            // For tests and bug reports: what UI Automation says has this app's keyboard, as the gates see it.
+            use crate::session::Backend;
+            let mut s = session(&args, None);
+            let pid = s.pid();
+            match s.b.focused(pid) {
+                Some(f) => {
+                    println!("{}", json!({"label": f.label, "text_box": f.text_box, "search_kind": f.search_kind, "password": f.password,
+                                          "in_web_page": f.in_web_page, "multi_line": f.multi_line, "id": f.id,
+                                          "return_question": crate::gates::key_question("return", &f)}));
+                    0
+                }
+                None => {
+                    println!("{}", json!({"unreadable": true}));
+                    1
+                }
+            }
         }
         "say" => say(&args),
         _ => {

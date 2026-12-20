@@ -56,6 +56,22 @@ fn cached_bool(el: &IUIAutomationElement, p: UIA_PROPERTY_ID) -> bool {
     matches!(cached(el, p), Var::Bool(true))
 }
 
+/// The element's UI Automation runtime id as text ("42.1234.4.17"), to tell one element from another; empty when it
+/// cannot be read.
+fn runtime_id(el: &IUIAutomationElement) -> String {
+    unsafe {
+        let Ok(sa) = el.GetRuntimeId() else { return String::new() };
+        if sa.is_null() {
+            return String::new();
+        }
+        let a = &*sa;
+        let n = if a.cDims == 1 { a.rgsabound[0].cElements as usize } else { 0 };
+        let ids = if n > 0 && !a.pvData.is_null() { std::slice::from_raw_parts(a.pvData as *const i32, n).to_vec() } else { vec![] };
+        let _ = windows::Win32::System::Ole::SafeArrayDestroy(sa);
+        ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
+    }
+}
+
 fn bstr(r: windows::core::Result<BSTR>) -> String {
     r.map(|b| b.to_string()).unwrap_or_default()
 }
@@ -123,9 +139,30 @@ impl Uia {
                 kids.AddProperty(*p)?;
                 one.AddProperty(*p)?;
             }
+            // The focused element's ARIA properties (multiline=true on a web page's many-line box).
+            one.AddProperty(UIA_AriaPropertiesPropertyId)?;
             kids.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
             Ok(Uia { auto, kids, one, handles: HashMap::new(), next: 1, menu_refs: HashMap::new(), expanded: vec![] })
         }
+    }
+
+    /// True when the element sits inside a web page's content (below a browser's Document element), not in the
+    /// browser's own bars (Find, the address bar). vd.swift's insideWebPage, which looks for an AXWebArea above it.
+    fn inside_web_page(&self, el: &IUIAutomationElement, pid: u32) -> bool {
+        let Ok(walker) = (unsafe { self.auto.ControlViewWalker() }) else { return false };
+        let mut cur = el.clone();
+        for _ in 0..40 {
+            let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&cur, &self.one) }) else { return false };
+            match cached(&parent, UIA_ProcessIdPropertyId) {
+                Var::Int(p) if p as u32 == pid => {}
+                _ => return false, // the desktop, or another program's element: no web page above it
+            }
+            if unsafe { parent.CachedControlType().unwrap_or_default() } == UIA_DocumentControlTypeId {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 
     fn keep(&mut self, el: IUIAutomationElement) -> u64 {
@@ -682,11 +719,18 @@ impl Backend for Uia {
         let aria = bstr(unsafe { el.CachedAriaRole() }).to_lowercase();
         let kind = bstr(unsafe { el.CachedLocalizedControlType() }).to_lowercase();
         let password = unsafe { el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true) };
+        let aria_props = match cached(&el, UIA_AriaPropertiesPropertyId) {
+            Var::Str(s) => s.to_lowercase(),
+            _ => String::new(),
+        };
         Some(Focused {
             label: bstr(unsafe { el.CachedName() }),
             text_box,
             search_kind: aria == "searchbox" || kind.contains("search"),
             password,
+            in_web_page: self.inside_web_page(&el, pid),
+            multi_line: aria_props.split(';').any(|p| p.trim() == "multiline=true"),
+            id: runtime_id(&el),
         })
     }
 
