@@ -35,6 +35,7 @@ class Pipe:
         self.ids = itertools.count(1)
         self.voice_thread = None
         self.voice_log = None
+        self.last_voice_append = (None, None)
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -57,9 +58,16 @@ class Pipe:
                     if method and "id" in msg:
                         self.send(id=msg["id"], error=dict(code=-32601, message="Voice has no tools"))
                         continue
+                    if method == "thread/realtime/transcript/done":
+                        # A transcript can arrive after quiet, even on the last line.
+                        # It has no request ID, so record the latest append as context.
+                        number, text = self.last_voice_append
+                        self.voice_log(event="voice_transcript", text=params.get("text"), role=params.get("role"),
+                                       last_append_id=number, last_append_text=text)
+                        continue
                 if method.startswith("thread/realtime/"):
                     if (self.voice_thread and params.get("threadId") == self.voice_thread
-                            and method.endswith(("/sdp", "/error", "/closed", "/transcript/done"))):
+                            and method.endswith(("/sdp", "/error", "/closed"))):
                         self.realtime.put(msg)
                 elif method or "id" not in msg:
                     self.events.put(msg)

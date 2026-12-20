@@ -54,6 +54,7 @@ def voice_thread(server, model, cwd):
 class Voice:
     peer = None
     thread = None
+    append_id = 0
 
     def __init__(self, server, model, run, log):
         self.server, self.log = server, log
@@ -98,8 +99,6 @@ class Voice:
             msg = self.server.realtime.get_nowait()
             if not msg or msg["method"].endswith(("/error", "/closed")):
                 raise RuntimeError("Realtime voice session ended")
-            if msg["method"].endswith("/transcript/done"):
-                self.log(event="voice_transcript", text=msg["params"]["text"])
 
     def say(self, text):
         if not self.peer:
@@ -108,7 +107,9 @@ class Voice:
             self.check_session()
             self.peer.send(play=True)
             self.receive("armed")
-            self.log(event="voice_append")
+            self.append_id += 1
+            self.log(event="voice_append", append_id=self.append_id, text=text)
+            self.server.last_voice_append = (self.append_id, text)
             self.server.call("thread/realtime/appendSpeech", timeout=5, threadId=self.thread, text=text)
             audio = self.receive("audio")
             self.log(event="voice_audio", onset=audio.get("onset"))

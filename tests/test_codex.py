@@ -208,6 +208,8 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
         assert sum(x["event"] == "result" for x in events) == 4
         assert sum(x["event"] == "voice_audio" for x in events) == 7
         spoken = [x["text"] for x in events if x["event"] == "speak_start"]
+        appends = [(x["append_id"], x["text"]) for x in events if x["event"] == "voice_append"]
+        assert appends == list(enumerate(spoken, 1))
         assert spoken[-1] == "56"
         assert "I pressed Buy." not in spoken and "I couldn't complete that action." in spoken
         assert spoken.count("I pressed Send.") == 1
@@ -532,6 +534,37 @@ def test_voice_restrictions():
             assert ("MCP" if response == valid else "restrictions") in str(e)
         else:
             raise AssertionError("Unsafe voice startup")
+
+
+def test_voice_logging():
+    from codex_engine import Pipe
+    from codex_voice import Voice
+    voice = Voice.__new__(Voice)
+    voice.server, voice.log, voice.peer = Mock(), Mock(), Mock()
+    server = voice.server
+    server.voice_thread = voice.thread = "voice"
+    server.voice_log = voice.log
+    server.realtime = queue.Queue()
+    server.replies = {}
+    voice.peer.events = queue.Queue()
+    for text in ("I typed “café”.", "144"):
+        for event in ("armed", "audio", "quiet"):
+            voice.peer.events.put(dict(event=event))
+        voice.say(text)
+
+    # The last transcript arrives after quiet, with no next say() to drain it.
+    server.proc.stdout = [json.dumps(dict(method="thread/realtime/transcript/done",
+        params=dict(threadId=thread, role="assistant", text="144 divided by 12.")))
+        for thread in ("other", "voice")]
+    Pipe.read(server)
+    events = [call.kwargs for call in voice.log.call_args_list]
+    sent = [call.kwargs["text"] for call in server.call.call_args_list]
+    assert sent == ["I typed “café”.", "144"]
+    assert [e for e in events if e["event"] == "voice_append"] == [
+        dict(event="voice_append", append_id=i, text=text) for i, text in enumerate(sent, 1)]
+    assert [e for e in events if e["event"] == "voice_transcript"] == [
+        dict(event="voice_transcript", text="144 divided by 12.", role="assistant",
+             last_append_id=2, last_append_text="144")]
 
 
 def test_voice_disconnect():
