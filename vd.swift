@@ -1067,7 +1067,7 @@ final class Session {
     }
     /// {"text": "00:15:15:00"} with no field: typed key by key into whatever has the keyboard now (a timecode box, a
     /// value just clicked, a dialog). Never into a password field.
-    func typeHere(_ text: String) -> (String, Bool) {
+    func typeHere(_ text: String, focusWaitMs: Int? = nil) -> (String, Bool) {
         if let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
             let el = f as! AXUIElement
             if str(el, kAXRoleAttribute) == "AXSecureTextField" || str(el, kAXSubroleAttribute) == "AXSecureTextField" {
@@ -1076,13 +1076,41 @@ final class Session {
         }
         keyboardHere()
         typeKeys(text)
-        log("type", ["where": "focused", "chars": text.count])
+        var info: [String: Any] = ["where": "focused", "chars": text.count]
+        if let w = focusWaitMs { info["focus_wait_ms"] = w }
+        log("type", info)
         return ("typed \(text.count) characters where the keyboard is", true)
     }
 
     /// {"press": ["1", "2", "Multiply"]} is the same as three press steps.
     func run(_ given: [[String: Any]]) -> (String, Bool) {
         var steps: [[String: Any]] = []
+        // A shortcut that opens a box (cmd+f, cmd+l, cmd+k...) moves the keyboard a moment later. Text typed before
+        // the box has it loses its first letters (19 Dec: Chrome's Find got "ic" for "garlic", typed 45 ms after
+        // cmd+f). So text after such a key waits until the keyboard has moved, at most 600 ms.
+        var focusBeforeKey: AXUIElement? = nil
+        var awaitFocus = false
+        func focused() -> AXUIElement? {
+            guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return nil }
+            return (f as! AXUIElement)
+        }
+        func movesFocus(_ name: String) -> Bool {
+            let parts = name.lowercased().replacingOccurrences(of: " ", with: "").split(separator: "+").map(String.init)
+            guard parts.count > 1, parts.contains("cmd") || parts.contains("command") else { return false }
+            // Editing and moving keys stay in the same box.
+            return !["a", "c", "x", "v", "z", "b", "i", "u", "left", "right", "up", "down", "backspace", "delete"].contains(parts.last!)
+        }
+        func waitForFocusMove() -> Int {
+            let start = Date()
+            for _ in 0..<40 {
+                if let now = focused(), focusBeforeKey == nil || !CFEqual(now, focusBeforeKey!) {
+                    usleep(30_000)
+                    return Int(Date().timeIntervalSince(start) * 1000)
+                }
+                usleep(15_000)
+            }
+            return Int(Date().timeIntervalSince(start) * 1000)
+        }
         for st in given {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
@@ -1095,12 +1123,20 @@ final class Session {
             if stopped() { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
+            var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
             if st["press"] != nil { r = press(st["press"]) }
             else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? "") }
-            else if let t = st["text"] as? String { r = typeHere(t); pause = max(pause, 40_000); async = true }
+            else if let t = st["text"] as? String {
+                let waited = awaitFocus ? waitForFocusMove() : nil
+                r = typeHere(t, focusWaitMs: waited); pause = max(pause, 40_000); async = true
+            }
             else if st["right_click"] != nil { r = rightClick(st["right_click"]) }
             else if st["double_click"] != nil { r = doubleClick(st["double_click"]); pause = max(pause, 150_000); async = true }
-            else if let k = st["key"] as? String { r = key(k); pause = max(pause, 40_000); async = true }
+            else if let k = st["key"] as? String {
+                let before = movesFocus(k) ? focused() : nil
+                r = key(k); pause = max(pause, 40_000); async = true
+                if r.1 && movesFocus(k) { focusBeforeKey = before; armed = true }
+            }
             else if let c = st["click"] as? [Any], c.count == 2, let x = num(c[0]), let y = num(c[1]) { r = click(x, y); pause = max(pause, 40_000); async = true }
             else if let d = st["scroll"] as? String { r = scroll(d); pause = max(pause, 60_000); async = true }
             else if let o = st["open"] as? String { r = open(o); pause = max(pause, 400_000); async = true }
@@ -1112,6 +1148,7 @@ final class Session {
             else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
+            if st["wait"] == nil { awaitFocus = armed }
             usleep(pause)
         }
         settle(async: async)
