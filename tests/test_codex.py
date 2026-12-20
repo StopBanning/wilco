@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,10 +113,10 @@ def server():
                 emit(method="turn/started", params=dict(threadId="voice", turn=dict(id="unexpected")))
                 emit(method="thread/realtime/error", params=dict(threadId="other", message="unrelated"))
                 emit(method="thread/realtime/sdp", params=dict(threadId="voice", sdp="answer"))
-            if method.endswith("/appendSpeech") and p["text"] == "It's 56.":
+            if method.endswith("/appendSpeech") and p["text"] == "56 is on the display.":
                 assert action == "equals"
-                said = "Seven times eight equals 56."
-                emit(method="item/agentMessage/delta", params=dict(turn, itemId="final", delta=said))
+                said = p["text"] + " Calculation finished."
+                emit(method="item/agentMessage/delta", params=dict(turn, itemId="final", delta=" Calculation finished."))
                 emit(method="item/completed", params=dict(turn, item=dict(id="final", phase="final_answer",
                                                                          type="agentMessage", text=said)))
                 emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
@@ -134,7 +135,14 @@ def server():
             assert "error" in req
         elif req.get("id") == "real":
             if action == "equals":
-                continue  # Hold the final answer until verified speech is requested.
+                # The same matching Calculator display as round 2. Wait for the
+                # actual first sentence to reach appendSpeech before finishing.
+                assert req["result"]["contentItems"][0]["text"] == CALC
+                item = dict(id="final", phase="final_answer", type="agentMessage", text="")
+                emit(method="item/started", params=dict(turn, item=item))
+                for delta in ("56", " is on the display", "."):
+                    emit(method="item/agentMessage/delta", params=dict(turn, itemId="final", delta=delta))
+                continue
             said = req["result"]["contentItems"][0]["text"]
             emit(method="item/completed", params=dict(turn, item=dict(type="agentMessage", text=said)))
             emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
@@ -185,20 +193,102 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
         assert (d / "Send").read_text() == (d / "Delete").read_text() == "allowed"
         assert sum(x["event"] == "result" for x in events) == 4
         assert sum(x["event"] == "voice_audio" for x in events) == 7
-        assert [x["text"] for x in events if x["event"] == "verified_reply"] == ["It's 56."]
+        assert [x["text"] for x in events if x["event"] == "speak_start"][-1] == "56 is on the display."
+        assert [x["text"] for x in events if x["event"] == "result"][-1] == "56 is on the display. Calculation finished."
         order = [x["event"] for x in events]
         assert "voice_turn_interrupted" in order
-        assert order.index("verified_reply") < order.index("first_delta")
+        tail = order[order.index("first_delta"):]
+        assert tail.index("sentence_candidate") < tail.index("voice_append") < tail.index("agent_message")
         assert not any(x["event"].endswith("error") for x in events)
 
 
-def test_guards():
-    from codex_engine import calculator_reply
-    result = dict(success=True, contentItems=[dict(type="inputText", text=CALC)])
-    assert not calculator_reply("6 times 9", result)
-    assert not calculator_reply("7 times 8 and send it", result)
-    assert not calculator_reply("7 times 8", dict(result, success=False))
-    assert not calculator_reply("7 times 8", dict(result, contentItems=[dict(text=CALC.replace("Calculator", "Notes"))]))
+def test_sentence():
+    from codex_engine import first_sentence
+    assert not first_sentence("The distance is 3.")
+    assert first_sentence("The distance is 3.5 miles. More") == "The distance is 3.5 miles."
+    assert first_sentence("It is 56.", complete=True) == "It is 56."
+    assert first_sentence("Dr. Smith called. Try again.") == "Dr. Smith called."
+    assert first_sentence("Ready?") == "Ready?"
+    assert first_sentence("Finished!") == "Finished!"
+    assert first_sentence("No changes", complete=True) == "No changes"
+    assert all(not first_sentence(t, complete=True) for t in ("", "-", "...", "…"))
+
+
+def action_turn():
+    from codex_engine import Codex
+    agent = Codex.__new__(Codex)
+    agent.server, agent.log, agent.voice = Mock(), Mock(), Mock()
+    agent.generation, agent.action = 0, "a"
+    agent.server.call.return_value = dict(turn=dict(id="t"))
+    agent.server.events = queue.Queue()
+    agent.requests = queue.Queue()
+    agent.server.ids = iter([1])
+    return agent
+
+
+def run_events(agent, *events):
+    for method, fields in events:
+        params = dict(threadId="a", turnId="t")
+        params.update(fields)
+        agent.server.events.put(dict(method=method, params=params))
+    agent.server.events.put(dict(method="turn/completed", params=dict(threadId="a",
+                                 turn=dict(id="t", status="completed"))))
+    agent.submit("How far is it?")
+    replies = agent.results()
+    while True:
+        reply = next(replies)
+        if reply["type"] == "result":
+            yield reply["result"]
+            return
+        yield reply["text"]
+
+
+def test_stream():
+    agent = action_turn()
+    final = dict(id="answer", type="agentMessage", phase="final_answer", text="It is ")
+    delta = "item/agentMessage/delta"
+    answer = "It is 4.5 miles. Traffic is light."
+    replies = run_events(agent,
+        ("item/started", dict(item=final)),
+        (delta, dict(itemId="answer", threadId="voice", delta="Wrong thread.")),
+        (delta, dict(itemId="answer", turnId="old", delta="Old turn.")),
+        (delta, dict(itemId="other", delta="Wrong item.")),
+        (delta, dict(itemId="answer", delta="4.")),
+        (delta, dict(itemId="answer", delta="5 miles. Traffic")),
+        (delta, dict(itemId="answer", delta=" is light.")),
+        ("item/completed", dict(item=dict(final, text=answer))))
+    assert next(replies) == "It is 4.5 miles."
+    assert agent.server.events.qsize() == 3
+    assert list(replies) == [answer]
+
+
+def test_phase_fallback():
+    for phase in ("commentary", "partial_answer", None):
+        item = dict(id="draft", type="agentMessage", phase=phase, text="")
+        replies = run_events(action_turn(),
+            ("item/started", dict(item=item)),
+            ("item/agentMessage/delta", dict(itemId="draft", delta="Working.")),
+            ("item/completed", dict(item=dict(item, text="Working.", phase="commentary"))),
+            ("item/completed", dict(item=dict(item, id="final", phase="final_answer", text="All done"))))
+        assert list(replies) == ["All done", "All done"]  # One speech event and one full display result.
+
+
+def test_legacy_reply():
+    draft = dict(id="draft", type="agentMessage", text="Looking.")
+    reply = dict(draft, id="answer", text="Four miles. Traffic is light.")
+    events = [("item/completed", dict(item=item)) for item in (draft, reply)]
+    assert list(run_events(action_turn(), *events)) == ["Four miles.", reply["text"]]
+    agent = action_turn()
+    agent.voice = None
+    assert list(run_events(agent, *events)) == [reply["text"]]
+
+
+def test_interrupt():
+    agent = action_turn()
+    agent.server.call.side_effect = lambda *args, **kwargs: (agent.interrupt() or dict(turn=dict(id="t")))
+    item = dict(id="reply", type="agentMessage", phase="final_answer", text="Done.")
+    replies = run_events(agent, ("item/started", dict(item=item)), ("item/completed", dict(item=item)))
+    assert list(replies) == [""]
 
 
 def test_voice_restrictions():
@@ -267,8 +357,6 @@ if __name__ == "__main__":
             if "id" in m:
                 emit(id=m["id"], result=screen(m["method"], params))
     else:
-        test_voice_restrictions()
-        test_voice_disconnect()
-        test_guards()
-        test_confirmation()
-        print("Codex confirmation, voice and readback checks passed")
+        tests = [unittest.FunctionTestCase(fn) for name, fn in globals().items() if name.startswith("test_")]
+        result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(tests))
+        sys.exit(not result.wasSuccessful())

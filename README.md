@@ -219,8 +219,11 @@ The menu bar setup still targets Claude.
 Codex replies default to text (`VD_REPLY_VOICE=off`). To hear ChatGPT speak, point `VD_ELECTRON`
 at an existing Electron executable and run
 `VD_ENGINE=codex VD_REPLY_VOICE=chatgpt ./listen.sh Calculator`. VoiceOver takes priority.
-If the experimental voice connection fails, replies stay on screen. Verify numbers and questions
-before relying on speech. You can run `python3 tests/test_codex.py` offline to test confirmation.
+Wilco queues the first sentence as Codex streams its final answer. It waits for more text when
+a period could split a number. If Codex leaves the message phase unknown, Wilco waits for the
+turn to finish. The full reply stays on screen even if the experimental voice connection fails.
+Verify numbers and questions before relying on speech. Run `python3 tests/test_codex.py` offline
+to test streaming, voice restrictions and confirmation.
 
 In this mode Codex receives the transcript and shared app content, including screenshots.
 Speech sends short replies, including instant answers and confirmation questions, to a separate
