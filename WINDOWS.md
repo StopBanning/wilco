@@ -21,7 +21,7 @@ on Windows. Expect a first round of fixes on the first PC test. The Mac version 
 ### Safety gates (all kept)
 
 Each gate has the same rule as on the Mac. The portable ones are covered by tests that run on any machine
-(`cargo test`, 55 tests, run on the Mac and on Windows):
+(`cargo test`, 56 tests, run on the Mac and on Windows):
 
 - **Only the apps the person allows.** A window shared by its process is never swapped for another window with the
   same name.
@@ -87,7 +87,7 @@ tested" list below is covered, apart from what is named here.
 
 ## What was checked on the Mac
 
-- **`cargo test`:** 55 tests of the cut rules, WAV files, gates, confirm files, MCP and the session (with a fake
+- **`cargo test`:** 56 tests of the cut rules, WAV files, gates, confirm files, MCP and the session (with a fake
   screen) all pass.
 - **ears:** `ears.exe --feed` (built for the Mac) and the Swift `ears --feed` give the same events, fields and piece
   lengths on two recordings, with and without `--early`. The pieces of one recording are identical byte for byte.

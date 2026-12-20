@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 fn ask_first() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|checkout|subscribe|unsubscribe|send|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\b").unwrap()
+        Regex::new(r"(?i)\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|checkout|subscribe|unsubscribe|send|submit|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\b").unwrap()
     })
 }
 
@@ -482,6 +482,15 @@ pub fn never_class(class: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_waits_for_a_yes() {
+        // vd.swift 92459ef: a form's Submit button sends it.
+        for l in ["Submit", "Submit application", "submit"] {
+            assert!(needs_person(l), "{l}");
+        }
+        assert!(!needs_person("Submitted forms"), "a word inside another word does not count");
+    }
 
     #[test]
     fn a_box_asking_for_a_person_waits_for_their_yes() {
