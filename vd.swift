@@ -672,7 +672,7 @@ final class Session {
                 && str(el, kAXSubroleAttribute) != "AXSearchField" && insideWebPage(el)
             if needsPerson(label) || sends || submits,
                let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it"
-                                     : submits ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the box" : label, 40))\u{201D}? It may submit the form"
+                                     : submits ? (label.isEmpty ? "Press Return to submit the form" : "Press Return in \u{201C}\(clip(label, 40))\u{201D} to submit the form")
                                      : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
                                      at: screenCenter(el), label: label) {
                 log("key", ["key": name, "refused": label])
