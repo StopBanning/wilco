@@ -1,7 +1,9 @@
 # Wilco for Windows
 
-**Status (18 Dec 2026): written and type-checked on a Mac, never run on Windows.** Every part exists, but none has
-run on a PC yet. Expect a first round of fixes on the first PC test. The Mac version does not depend on any of it.
+**Status (20 Dec 2026): a preview. Nobody at Wilco has run it on a PC.** The screen tool (`vd.exe`) and its safety
+gates run on every push on GitHub's `windows-latest` runner (Windows Server 2025 with a desktop, see "What was checked
+on Windows" below). The microphone, speech to text, the tray app, the pill and talking to it end to end have never run
+on Windows. Expect a first round of fixes on the first PC test. The Mac version does not depend on any of it.
 
 ## What there is
 
@@ -19,7 +21,7 @@ run on a PC yet. Expect a first round of fixes on the first PC test. The Mac ver
 ### Safety gates (all kept)
 
 Each gate has the same rule as on the Mac. The portable ones are covered by tests that run on any machine
-(`cargo test`, 49 tests):
+(`cargo test`, 55 tests, run on the Mac and on Windows):
 
 - **Only the apps the person allows.** A window shared by its process is never swapped for another window with the
   same name.
@@ -61,9 +63,31 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
   Programs, scripts and shortcuts (.exe, .bat, .ps1, .lnk, .url and others) are refused as files, and so are
   network paths and other links (ms-settings:, shell:, file:). An app goes through use_app, so the never-list holds.
 
+## What was checked on Windows (GitHub's windows-latest runner)
+
+`.github/workflows/windows.yml`, on every push to `windows` and on pull requests that touch the Windows parts. It
+builds `windows/` (release), runs `cargo test`, parses every `.ps1` in PowerShell 7 and Windows PowerShell 5.1,
+compiles the Python parts, and runs `windows/ci/smoke.ps1` on the runner's desktop, with no person to answer:
+
+- With `--any`, Command Prompt and PowerShell are refused.
+- Notepad: `vd look` reads it; `vd do` types a line where the keyboard is; the line is read back through `vd look`,
+  Notepad's own title (the `*`) and the clipboard. Text after ctrl+f waits for the Find box (about 35 ms).
+- Edge, a local order form (`windows/ci/form.html`): Return is refused at every stop of the form (text, email, the
+  date box, the number box, the many-line note, the list, the checkbox, a radio button and Place order) and the page
+  shows it was never submitted; Return in the page's search box goes through; text after ctrl+f waits for Edge's Find
+  bar. A control proves Enter sent from outside vd does submit the form.
+
+The transcript, vd's log and screenshots are kept as the run's `windows-smoke-evidence` artifact. The first run found
+a real gap: Edge calls the parts of a date box and a number box spin buttons, not text boxes, so Return there went
+through and submitted the form. Inside a web page, spin buttons, checkboxes, radio buttons and anything editable now
+ask too.
+
+A runner is not a PC: it has no microphone, no speech recognizer to speak of, and nobody watching. None of the "Not
+tested" list below is covered, apart from what is named here.
+
 ## What was checked on the Mac
 
-- **`cargo test`:** 49 tests of the cut rules, WAV files, gates, confirm files, MCP and the session (with a fake
+- **`cargo test`:** 55 tests of the cut rules, WAV files, gates, confirm files, MCP and the session (with a fake
   screen) all pass.
 - **ears:** `ears.exe --feed` (built for the Mac) and the Swift `ears --feed` give the same events, fields and piece
   lengths on two recordings, with and without `--early`. The pieces of one recording are identical byte for byte.
@@ -138,8 +162,8 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
 
 ## How to try it on a PC (exact steps)
 
-The `windows` branch is only on the Mac mini so far, in `~/work/locust-wt/wilco-windows`. To get it onto the PC,
-push the branch (Colin's call) or copy the folder.
+Until it is merged, Windows is on the `windows` branch of github.com/StopBanning/wilco: download that branch as a zip,
+or `git clone -b windows https://github.com/StopBanning/wilco`.
 
 **1. Install, once.**
 - **Rust:** the rustup installer from <https://rustup.rs>, with the MSVC toolchain. If asked, also install Visual
