@@ -59,9 +59,10 @@ def screen(m, params):
         return dict(tools=[dict(name=n, description=n, inputSchema={"type": "object"})
                            for n in ("look", "do", "use_app")])
     if m == "tools/call":
+        assert "say" not in params["arguments"]
         label = params["arguments"]["steps"][0]["press"]
         if label == "equals":
-            return dict(content=[dict(type="text", text=CALC)])
+            return dict(content=[dict(type="text", text=CALC)], isError=False)
         answer = subprocess.check_output(["./gate", label], text=True).strip()
         Path(label).write_text(answer)
         return dict(content=[dict(type="text", text=answer)], isError=answer != "allowed")
@@ -86,6 +87,10 @@ def server():
             names = {t["name"] for t in p["dynamicTools"]}
             if names:
                 assert p["isolatedDynamicTools"] and names == {"look", "do", "use_app"}
+                for tool in p["dynamicTools"]:
+                    schema = tool["inputSchema"]
+                    assert ("say" in schema.get("properties", {})) == (tool["name"] == "do")
+                    assert "say" not in schema.get("required", [])
             else:
                 assert not p.get("isolatedDynamicTools")
                 assert p["sandbox"] == "read-only" and p["approvalPolicy"] == "never"
@@ -113,6 +118,11 @@ def server():
                 emit(method="turn/started", params=dict(threadId="voice", turn=dict(id="unexpected")))
                 emit(method="thread/realtime/error", params=dict(threadId="other", message="unrelated"))
                 emit(method="thread/realtime/sdp", params=dict(threadId="voice", sdp="answer"))
+            if method.endswith("/appendSpeech") and p["text"] == "I pressed Send.":
+                assert Path("Send").read_text() == "allowed"
+                emit(method="item/completed", params=dict(turn, item=dict(type="agentMessage",
+                     phase="final_answer", id="sent", text="I pressed Send.")))
+                emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
             if method.endswith("/appendSpeech") and p["text"] == "56 is on the display.":
                 assert action == "equals"
                 said = p["text"] + " Calculation finished."
@@ -128,12 +138,17 @@ def server():
             emit(id=req["id"], result=dict(turn=dict(id=action)))
             for tag in ("wrong-thread", "real"):
                 call = dict(turn, tool="do", arguments=dict(steps=[dict(press=action)], consent="yes"))
+                if action in ("Buy", "Send"):
+                    call["arguments"]["say"] = "I pressed " + action + "."
                 if tag == "wrong-thread":
                     call["threadId"] = "voice"
                 emit(id=tag, method="item/tool/call", params=call)
         elif req.get("id") == "wrong-thread":
             assert "error" in req
         elif req.get("id") == "real":
+            if action == "Send":
+                assert req["result"]["success"]
+                continue  # No final text until the tool reply reaches appendSpeech.
             if action == "equals":
                 # The same matching Calculator display as round 2. Wait for the
                 # actual first sentence to reach appendSpeech before finishing.
@@ -193,7 +208,11 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
         assert (d / "Send").read_text() == (d / "Delete").read_text() == "allowed"
         assert sum(x["event"] == "result" for x in events) == 4
         assert sum(x["event"] == "voice_audio" for x in events) == 7
-        assert [x["text"] for x in events if x["event"] == "speak_start"][-1] == "56 is on the display."
+        spoken = [x["text"] for x in events if x["event"] == "speak_start"]
+        assert spoken[-1] == "56 is on the display."
+        assert "I pressed Buy." not in spoken and "I couldn't complete that action." in spoken
+        assert spoken.count("I pressed Send.") == 1
+        assert sum(x["event"] == "tool_reply" for x in events) == 1
         assert [x["text"] for x in events if x["event"] == "result"][-1] == "56 is on the display. Calculation finished."
         order = [x["event"] for x in events]
         assert "voice_turn_interrupted" in order
@@ -289,6 +308,93 @@ def test_interrupt():
     item = dict(id="reply", type="agentMessage", phase="final_answer", text="Done.")
     replies = run_events(agent, ("item/started", dict(item=item)), ("item/completed", dict(item=item)))
     assert list(replies) == [""]
+
+
+def screen_turn(agent, result, line="I pressed Save.", tool="do", **overrides):
+    agent.screen = Mock()
+    agent.screen.call.return_value = result
+    call = dict(threadId="a", turnId="t", tool=tool, arguments=dict(steps=[dict(press="Save")], say=line))
+    call.update(overrides)
+    agent.server.events.put(dict(id=3, method="item/tool/call", params=call))
+
+
+def test_tool_reply():
+    agent = action_turn()
+    screen_turn(agent, dict(content=[dict(type="text", text="pressed Save")], isError=False))
+    item = dict(id="final", type="agentMessage", phase="final_answer", text="I pressed Save. Check the folder.")
+    replies = run_events(agent, ("item/completed", dict(item=item)))
+    assert next(replies) == "I pressed Save."
+    agent.server.send.assert_not_called()  # Queued even before the screenshot goes back.
+    assert agent.screen.call.call_args.kwargs["arguments"] == dict(steps=[dict(press="Save")])
+    assert list(replies) == [item["text"]]
+    assert agent.server.send.call_args.kwargs["result"]["success"]
+
+
+def test_tool_reply_is_final():
+    agent = action_turn()
+    success = dict(content=[dict(type="text", text="pressed Save")], isError=False)
+    screen_turn(agent, success)
+    screen_turn(agent, success, line="I pressed Send.")
+    agent.server.events.put(dict(method="turn/completed", params=dict(threadId="a",
+                                 turn=dict(id="t", status="failed"))))
+    assert list(run_events(agent)) == ["I pressed Save.", "Codex couldn't finish. Please check the screen."]
+    assert agent.screen.call.call_count == 1
+    assert not agent.server.send.call_args.kwargs["result"]["success"]
+
+
+def test_failed_tool_reply():
+    for error in ("Refused.", "Step 2 failed.", "The person said no."):
+        agent = action_turn()
+        screen_turn(agent, dict(content=[dict(type="text", text=error)], isError=True))
+        item = dict(id="final", type="agentMessage", phase="final_answer", text="")
+        replies = run_events(agent, ("item/started", dict(item=item)),
+            ("item/agentMessage/delta", dict(itemId="final", delta="I pressed Save.")),
+            ("item/completed", dict(item=dict(item, text=error))))
+        assert list(replies) == ["I couldn't complete that action.", error]
+        assert not agent.server.send.call_args.kwargs["result"]["success"]
+
+
+def test_tool_interrupt():
+    agent = action_turn()
+    screen_turn(agent, {})
+    def stop(*args, **kwargs):
+        agent.interrupt()
+        return dict(content=[dict(type="text", text="pressed Save")], isError=False)
+    agent.screen.call.side_effect = stop
+    assert list(run_events(agent)) == [""]
+
+
+def test_tool_boundaries():
+    from codex_engine import action_tools
+    tool = dict(name="do", inputSchema=dict(properties=dict(steps={})))
+    assert "say" not in next(action_tools([tool], False))["inputSchema"]["properties"]
+    for overrides in (dict(threadId="v"), dict(turnId="old"), dict(namespace="other"), dict(tool="shell")):
+        agent = action_turn()
+        screen_turn(agent, {}, **overrides)
+        assert "I pressed Save." not in list(run_events(agent))
+        agent.screen.call.assert_not_called()
+    for name, voice, explicit in (("look", True, True), ("use_app", True, True),
+                                  ("do", False, True), ("do", True, False)):
+        agent = action_turn()
+        if not voice:
+            agent.voice = None
+        result = dict(content=[dict(type="text", text="ok")])
+        if explicit:
+            result["isError"] = False
+        screen_turn(agent, result, tool=name)
+        assert "I pressed Save." not in list(run_events(agent))
+
+
+def test_action_sentence():
+    from codex_engine import action_sentence
+    steps = [dict(press=["Next", "Apply"])]
+    items = [dict(text='1. pressed "60"\n\nThe window now:\nApp: Editor. Window: "Audio".\n'
+                       'field "Level" [id e7] value "4.5" at (90, 60)\nbutton "8" at (30, 50)')]
+    assert action_sentence("Level is 4.5.", steps, items) == "Level is 4.5."
+    for line in ("Level is 4.", "Level is 60.", "Level is 8.", "Done. Next?", "-", "", 42, "x"*141):
+        assert not action_sentence(line, steps, items)
+    for invalid in ([], [dict(press=[])], [dict(press=["Up"] * 61)], steps * 31):
+        assert not action_sentence("Done.", invalid, items)
 
 
 def test_voice_restrictions():
