@@ -635,6 +635,39 @@ final class Session {
         }
         return false
     }
+    /// True when the element's form holds only buttons that never commit anything, so Return there just runs the
+    /// form's own harmless action (20 Dec: OpenStreetMap's directions form, "Close" and "Reverse Directions", made
+    /// every model stop at "Press Return in From"). Anything unknown asks: no form found, a form with no buttons,
+    /// any other button name, a form too big to read, or a Mac whose role names are in another language.
+    func formOnlyHarmless(_ el: AXUIElement) -> Bool {
+        let harmless: Set<String> = ["close", "reverse directions", "reverse", "swap", "search", "find",
+                                     "clear", "cancel", "zoom in", "zoom out"]
+        var cur: AXUIElement? = el
+        var form: AXUIElement? = nil
+        for _ in 0..<12 {
+            guard let c = cur, let p = attr(c, kAXParentAttribute) else { return false }
+            let parent = p as! AXUIElement
+            if str(parent, kAXRoleAttribute) == "AXWebArea" { return false }
+            if str(parent, kAXRoleDescriptionAttribute)?.lowercased() == "form" { form = parent; break }
+            cur = parent
+        }
+        guard let form else { return false }
+        var buttons: [String] = []
+        var seen = 0
+        func walk(_ e: AXUIElement, _ depth: Int) -> Bool {
+            seen += 1
+            if seen > 400 || depth > 20 { return false }
+            let role = str(e, kAXRoleAttribute) ?? ""
+            if role == "AXButton" || role == "AXLink" && str(e, kAXSubroleAttribute) == "AXButton" {
+                let name = (str(e, kAXTitleAttribute) ?? "").isEmpty ? (str(e, kAXDescriptionAttribute) ?? "") : (str(e, kAXTitleAttribute) ?? "")
+                buttons.append(name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            for c in (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] where !walk(c, depth + 1) { return false }
+            return true
+        }
+        guard walk(form, 0), !buttons.isEmpty else { return false }
+        return buttons.allSatisfy { harmless.contains($0) }
+    }
     func key(_ name: String) -> (String, Bool) {
         let k = name.lowercased().replacingOccurrences(of: " ", with: "")
         // Any key with any modifiers (18 Dec: full use of the Mac). The ones that quit, close, send or delete at once
@@ -671,7 +704,7 @@ final class Session {
             // browser's address bar is never inside the page, while a "Delivery address" or "Email address" box is.
             let notSearch = !label.lowercased().contains("search")
             let submits = !sends && k != "space" && role == "AXTextField" && notSearch && browserNames.contains(app)
-                && str(el, kAXSubroleAttribute) != "AXSearchField" && insideWebPage(el)
+                && str(el, kAXSubroleAttribute) != "AXSearchField" && insideWebPage(el) && !formOnlyHarmless(el)
             if needsPerson(label) || sends || submits,
                let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it"
                                      : submits ? (label.isEmpty ? "Press Return to submit the form" : "Press Return in \u{201C}\(clip(label, 40))\u{201D} to submit the form")
