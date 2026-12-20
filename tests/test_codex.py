@@ -329,6 +329,55 @@ def find_result(value):
     return dict(content=[dict(type="text", text=report)], isError=False)
 
 
+def test_find_trace():
+    # Exercise the actual diagnostic without posting keys or reading a window.
+    swift = (ROOT / "vd.swift").read_text()
+    trace = swift[swift.index("final class DoTrace {"):swift.index("final class Session {")]
+    program = '''import Foundation
+struct Item {
+    let role: String, label: String, value: String?, secure: Bool
+}
+''' + trace + '''
+let key = ["key": "cmd+f"], text = ["text": "private input"]
+let first = DoTrace()
+first.begin(key)
+first.focus(true)
+first.postedKey()
+first.end(key, ok: true)
+first.begin(["wait": 10])
+usleep(10_000)
+first.end(["wait": 10], ok: true)
+first.begin(text)
+first.focus(false)
+first.typing()
+first.end(text, ok: true)
+let find = Item(role: "field", label: "Find", value: "arlic", secure: false)
+let other = Item(role: "field", label: "Notes", value: "private", secure: false)
+let secure = Item(role: "field", label: "Find", value: "secret", secure: true)
+first.window([other, secure, find])
+let next = DoTrace()
+next.begin(text)
+next.typing()
+next.end(text, ok: false)
+next.window([other, secure])
+let duplicate = DoTrace()
+duplicate.window([find, find])
+let data = try JSONSerialization.data(withJSONObject: [first.report, next.report, duplicate.report])
+print(String(decoding: data, as: UTF8.self))
+'''
+    log = subprocess.check_output(["swift", "-"], input=program, text=True)
+    assert "private" not in log and "secret" not in log
+    first, following, duplicate = json.loads(log)
+    assert first["find_value"] == "arlic"
+    key, wait, text = first["steps"]
+    assert key["front"] and not text["front"]
+    assert key["end_ms"] <= wait["start_ms"] <= wait["end_ms"] <= text["start_ms"]
+    assert text["post_to_type_ms"] >= text["key_to_text_ms"] >= 9
+    assert following["find_value"] is duplicate["find_value"] is None
+    step, = following["steps"]
+    assert not step["ok"] and "key_to_text_ms" not in step and "post_to_type_ms" not in step
+
+
 def test_find_wrong_value_streams_final():
     agent = action_turn()
     screen_turn(agent, find_result("arlic"), arguments=dict(steps=FIND_STEPS, say=FIND_SAY))
