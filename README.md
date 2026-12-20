@@ -219,12 +219,13 @@ The menu bar setup still targets Claude.
 Codex replies default to text (`VD_REPLY_VOICE=off`). To hear ChatGPT speak, point `VD_ELECTRON`
 at an existing Electron executable and run
 `VD_ENGINE=codex VD_REPLY_VOICE=chatgpt ./listen.sh Calculator`. VoiceOver takes priority.
-With speech enabled, Codex can include a short reply in the final `do` call. Wilco strips
-`say` before calling the screen tool and queues it only after the whole batch succeeds.
-A successful press confirms the press alone. For replies containing digits, Wilco requires
-a single number matching a field value or text element in the returned window. Otherwise
-it waits for the first sentence of the final answer. Once a reply is queued, no more tools
-can run in that turn. A failed or refused action gets a fixed spoken failure message.
+With speech enabled, Codex can propose a short `say` reply in the final `do` call. Wilco strips
+it before calling the screen tool. Early speech requires a successful batch and evidence in
+the returned window. For typing, the named field (or Find after Cmd+F) must contain exactly
+the requested text. A bare number must match the only distinct numeric value shown by a
+field or text element. For a press alone, an ambiguous result or an unsupported phrase,
+Wilco waits for the first sentence of the final answer. Once a reply is queued, no more
+tools can run in that turn. A failed or refused action gets a fixed spoken failure message.
 The full Codex reply stays on screen even if the experimental voice connection fails.
 Verify numbers and questions before relying on speech. Run `python3 tests/test_codex.py` offline
 to test streaming, voice restrictions and confirmation.

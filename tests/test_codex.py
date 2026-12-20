@@ -51,7 +51,7 @@ def ears():
     emit(event="end")
 
 
-CALC = 'The window now:\nApp: Calculator. Window: "Calculator".\nfield "Edit field" value "56" at (90, 120)'
+CALC = 'The window now:\nApp: Calculator. Window: "Calculator".\ntext "Edit field" value "56" at (201, 107)'
 
 
 def screen(m, params):
@@ -123,10 +123,9 @@ def server():
                 emit(method="item/completed", params=dict(turn, item=dict(type="agentMessage",
                      phase="final_answer", id="sent", text="I pressed Send.")))
                 emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
-            if method.endswith("/appendSpeech") and p["text"] == "56 is on the display.":
+            if method.endswith("/appendSpeech") and p["text"] == "56":
                 assert action == "equals"
-                said = p["text"] + " Calculation finished."
-                emit(method="item/agentMessage/delta", params=dict(turn, itemId="final", delta=" Calculation finished."))
+                said = "56 is on the display. Calculation finished."
                 emit(method="item/completed", params=dict(turn, item=dict(id="final", phase="final_answer",
                                                                          type="agentMessage", text=said)))
                 emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
@@ -140,6 +139,8 @@ def server():
                 call = dict(turn, tool="do", arguments=dict(steps=[dict(press=action)], consent="yes"))
                 if action in ("Buy", "Send"):
                     call["arguments"]["say"] = "I pressed " + action + "."
+                if action == "equals":
+                    call["arguments"]["say"] = "56"
                 if tag == "wrong-thread":
                     call["threadId"] = "voice"
                 emit(id=tag, method="item/tool/call", params=call)
@@ -148,16 +149,14 @@ def server():
         elif req.get("id") == "real":
             if action == "Send":
                 assert req["result"]["success"]
-                continue  # No final text until the tool reply reaches appendSpeech.
-            if action == "equals":
-                # The same matching Calculator display as round 2. Wait for the
-                # actual first sentence to reach appendSpeech before finishing.
-                assert req["result"]["contentItems"][0]["text"] == CALC
-                item = dict(id="final", phase="final_answer", type="agentMessage", text="")
+                # A successful press alone cannot trigger speech. Supply the final answer.
+                item = dict(id="sent", phase="final_answer", type="agentMessage", text="")
                 emit(method="item/started", params=dict(turn, item=item))
-                for delta in ("56", " is on the display", "."):
-                    emit(method="item/agentMessage/delta", params=dict(turn, itemId="final", delta=delta))
+                emit(method="item/agentMessage/delta", params=dict(turn, itemId="sent", delta="I pressed Send."))
                 continue
+            if action == "equals":
+                assert req["result"]["contentItems"][0]["text"] == CALC
+                continue  # No final text until the verified number reaches appendSpeech.
             said = req["result"]["contentItems"][0]["text"]
             emit(method="item/completed", params=dict(turn, item=dict(type="agentMessage", text=said)))
             emit(method="turn/completed", params=dict(threadId="action", turn=dict(id=action, status="completed")))
@@ -209,15 +208,16 @@ print(askOrRefuse(label, at: nil, label: label) ?? "allowed")
         assert sum(x["event"] == "result" for x in events) == 4
         assert sum(x["event"] == "voice_audio" for x in events) == 7
         spoken = [x["text"] for x in events if x["event"] == "speak_start"]
-        assert spoken[-1] == "56 is on the display."
+        assert spoken[-1] == "56"
         assert "I pressed Buy." not in spoken and "I couldn't complete that action." in spoken
         assert spoken.count("I pressed Send.") == 1
-        assert sum(x["event"] == "tool_reply" for x in events) == 1
         assert [x["text"] for x in events if x["event"] == "result"][-1] == "56 is on the display. Calculation finished."
         order = [x["event"] for x in events]
         assert "voice_turn_interrupted" in order
+        assert order.count("tool_reply") == 1
         tail = order[order.index("first_delta"):]
         assert tail.index("sentence_candidate") < tail.index("voice_append") < tail.index("agent_message")
+        assert tail.index("agent_message") < tail.index("tool_reply")
         assert not any(x["event"].endswith("error") for x in events)
 
 
@@ -318,26 +318,52 @@ def screen_turn(agent, result, line="I pressed Save.", tool="do", **overrides):
     agent.server.events.put(dict(id=3, method="item/tool/call", params=call))
 
 
-def test_tool_reply():
+FIND_STEPS = [dict(key="cmd+f"), dict(text="garlic")]
+FIND_SAY = "I searched the page for garlic."
+
+
+def find_result(value):
+    report = ('1. cmd+f\n2. typed 6 characters where the keyboard is\n\nThe window now:\n'
+              'App: Google Chrome. Window: "Your order".\n'
+              f'field "Find" value "{value}" at (910, 103)')
+    return dict(content=[dict(type="text", text=report)], isError=False)
+
+
+def test_find_wrong_value_streams_final():
     agent = action_turn()
-    screen_turn(agent, dict(content=[dict(type="text", text="pressed Save")], isError=False))
-    item = dict(id="final", type="agentMessage", phase="final_answer", text="I pressed Save. Check the folder.")
+    screen_turn(agent, find_result("arlic"), arguments=dict(steps=FIND_STEPS, say=FIND_SAY))
+    item = dict(id="final", type="agentMessage", phase="final_answer", text="")
+    correction = 'The Find field only contains “arlic.”'
+    replies = run_events(agent, ("item/started", dict(item=item)),
+        ("item/agentMessage/delta", dict(itemId="final", delta=correction)),
+        ("item/completed", dict(item=dict(item, text=correction))))
+    assert next(replies) == correction
+    assert agent.server.send.call_args.kwargs["result"]["success"]
+    assert agent.server.events.qsize() == 2  # Streamed before item completion.
+    assert list(replies) == [correction]
+    assert not any(c.kwargs["event"] == "tool_reply" for c in agent.log.call_args_list)
+
+
+def test_find_matching_value_replies_early():
+    agent = action_turn()
+    screen_turn(agent, find_result("garlic"), arguments=dict(steps=FIND_STEPS, say=FIND_SAY))
+    item = dict(id="final", type="agentMessage", phase="final_answer", text=FIND_SAY)
     replies = run_events(agent, ("item/completed", dict(item=item)))
-    assert next(replies) == "I pressed Save."
+    assert next(replies) == FIND_SAY
     agent.server.send.assert_not_called()  # Queued even before the screenshot goes back.
-    assert agent.screen.call.call_args.kwargs["arguments"] == dict(steps=[dict(press="Save")])
+    assert agent.screen.call.call_args.kwargs["arguments"] == dict(steps=FIND_STEPS)
     assert list(replies) == [item["text"]]
     assert agent.server.send.call_args.kwargs["result"]["success"]
 
 
 def test_tool_reply_is_final():
     agent = action_turn()
-    success = dict(content=[dict(type="text", text="pressed Save")], isError=False)
-    screen_turn(agent, success)
+    success = dict(content=[dict(type="text", text=CALC)], isError=False)
+    screen_turn(agent, success, arguments=dict(steps=[dict(press="Equals")], say="56"))
     screen_turn(agent, success, line="I pressed Send.")
     agent.server.events.put(dict(method="turn/completed", params=dict(threadId="a",
                                  turn=dict(id="t", status="failed"))))
-    assert list(run_events(agent)) == ["I pressed Save.", "Codex couldn't finish. Please check the screen."]
+    assert list(run_events(agent)) == ["56", "Codex couldn't finish. Please check the screen."]
     assert agent.screen.call.call_count == 1
     assert not agent.server.send.call_args.kwargs["result"]["success"]
 
@@ -378,11 +404,11 @@ def test_tool_boundaries():
         agent = action_turn()
         if not voice:
             agent.voice = None
-        result = dict(content=[dict(type="text", text="ok")])
+        result = dict(content=[dict(type="text", text=CALC)])
         if explicit:
             result["isError"] = False
-        screen_turn(agent, result, tool=name)
-        assert "I pressed Save." not in list(run_events(agent))
+        screen_turn(agent, result, tool=name, arguments=dict(steps=[dict(press="Equals")], say="56"))
+        assert "56" not in list(run_events(agent))
 
 
 def test_action_sentence():
@@ -394,7 +420,45 @@ def test_action_sentence():
     for line in ("Level is 4.", "Level is 60.", "Level is 8.", "Done. Next?", "-", "", 42, "x"*141):
         assert not action_sentence(line, steps, items)
     for invalid in ([], [dict(press=[])], [dict(press=["Up"] * 61)], steps * 31):
-        assert not action_sentence("Done.", invalid, items)
+        assert not action_sentence("Level is 4.5.", invalid, items)
+
+
+def test_press_receipt_is_not_proof():
+    agent = action_turn()
+    screen_turn(agent, dict(content=[dict(type="text", text="pressed Save")], isError=False))
+    assert list(run_events(agent)) == [""]
+    assert agent.server.send.call_args.kwargs["result"]["success"]
+
+
+def test_typing_requires_target_value():
+    from codex_engine import action_sentence
+    steps = [dict(type="Notes", text="garlic")]
+    line = "I typed garlic."
+    report = ('The window now (call look for a picture):\nApp: Editor.\n'
+              'field "Notes" value "garlic" at (90, 60)')
+    assert action_sentence(line, steps, [dict(text=report)]) == line
+    wrong = report.replace("garlic", "arlic") + '\nfield "Other" value "garlic" at (1, 2)'
+    assert not action_sentence(line, steps, [dict(text=wrong)])
+    assert not action_sentence("I typed soda.", steps, [dict(text=report)])
+    assert not action_sentence("I placed the order.", steps, [dict(text=report)])
+    assert not action_sentence(FIND_SAY, FIND_STEPS, [dict(text=report)])
+    assert not action_sentence(FIND_SAY, FIND_STEPS, [dict(text=wrong.replace("Notes", "Find"))])
+    assert not action_sentence(line, [dict(text="garlic")], [dict(text=report)])
+    duplicate = report + '\nfield "Notes" value "arlic" at (1, 2)'
+    assert not action_sentence(line, steps, [dict(text=duplicate)])
+    numeric = wrong.replace("garlic", "56").replace("arlic", "6")
+    assert not action_sentence("56", [dict(type="Notes", text="56")], [dict(text=numeric)])
+
+
+def test_calculator_display():
+    from codex_engine import action_sentence
+    steps = [dict(press=["7", "Multiply", "8", "Equals"])]
+    assert action_sentence("56", steps, [dict(text=CALC)]) == "56"
+    assert action_sentence("56", steps, [dict(text=CALC.replace('"Edit field" value ', ''))]) == "56"
+    assert not action_sentence("56", steps, [dict(text=CALC + '\ntext "57" at (9, 1)')])
+    assert not action_sentence("56", steps, [dict(text=CALC.partition("App: ")[2])])
+    for line in ("5", "6", "201", "107", "I sent 56 messages."):
+        assert not action_sentence(line, steps, [dict(text=CALC)])
 
 
 def test_voice_restrictions():
