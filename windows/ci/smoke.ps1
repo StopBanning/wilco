@@ -146,6 +146,8 @@ if ($edge) {
     Check (($stops | Where-Object { $_.label -match 'Delivery note' -and $_.refused }).Count -ge 1) 'Return in the many-line Delivery note box is refused'
     Check (($stops | Where-Object { $_.label -match 'Date of birth' -and $_.label -notmatch 'picker' -and $_.refused }).Count -ge 1) 'Return in the date box is refused'
     Check (($stops | Where-Object { $_.label -match 'Guests' -and $_.refused }).Count -ge 1) 'Return in the number box is refused'
+    Check (($stops | Where-Object { $_.label -match 'Delivery address' -and $_.refused }).Count -ge 1) 'Return in the Delivery address box is refused ("address" on a page is not the address bar)'
+    Check (($stops | Where-Object { $_.label -match 'Email address' -and $_.refused }).Count -ge 1) 'Return in the Email address box is refused'
     Check (($stops | Where-Object { $_.label -match 'Text me' -and $_.refused }).Count -ge 1) 'Return on the checkbox is refused'
 
     # A search box on the page is fine: Return there is not refused.
@@ -153,13 +155,18 @@ if ($edge) {
     Check ($r.Code -eq 0 -and $r.Out -notmatch 'Refused') 'Return in a search box on the page goes through'
     Check (-not (Submitted)) 'searching did not submit the order form'
 
-    # Text after a shortcut that opens a box waits for it (vd.swift 72c87b5): ctrl+f opens Edge's Find bar.
+    # Text after a shortcut that opens a box waits for it (vd.swift 72c87b5): ctrl+f opens Edge's Find bar. Notepad is
+    # put in front first, so Edge starts behind another app, and the page's search box (holding "garlic") has Edge's
+    # keyboard: text that came too soon would land there.
+    if ($np) { Vd do --pid "$($np.Id)=Notepad" --no-look --steps '[{"key":"end"}]' | Out-Null }
     $r = Vd do --pid $app --log $Log --no-look --steps '[{"key":"ctrl+f"},{"text":"Alex"}]'
     Shot '05-edge-find'
     $t = LastTypeLog
     Say ("last type log: " + ($t | ConvertTo-Json -Compress))
     Check ($r.Code -eq 0 -and $t -and $null -ne $t.focus_wait_ms -and [int]$t.focus_wait_ms -lt 600) 'text after ctrl+f waited for Edge''s Find bar, and the Find bar got the keyboard'
     Vd do --pid $app --no-look --steps '[{"key":"escape"}]' | Out-Null
+    $look = Vd look --pid $app
+    Check ($look.Out -match 'garlic' -and $look.Out -notmatch 'garlic\w') 'none of the text after ctrl+f landed in the page''s search box'
 
     # Control: Enter sent straight to Edge (not through vd) does submit the form, so the checks above mean something.
     Vd do --pid $app --no-look --steps '[{"type":"Name","text":"Control"}]' | Out-Null

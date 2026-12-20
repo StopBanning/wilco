@@ -1259,7 +1259,9 @@ impl<B: Backend> Session<B> {
                 is_async = true;
                 let moves = gates::parse_key(k).map(|(canon, _)| gates::moves_focus(&canon)).unwrap_or(false);
                 let pid = self.pid();
-                let before = if moves { self.b.focused(pid).map(|f| f.id) } else { None };
+                // Windows reads the focus of the window in front only: bring the app forward first, so "before" is
+                // this app's own box (key() refuses anyway when it will not come forward).
+                let before = if moves && self.b.front(pid) { self.b.focused(pid).map(|f| f.id) } else { None };
                 let r = self.key(k);
                 if r.1 && moves {
                     focus_before = before;

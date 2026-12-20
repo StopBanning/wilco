@@ -412,7 +412,9 @@ pub fn key_question(key_name: &str, f: &Focused) -> Option<String> {
         return None;
     }
     let low = f.label.to_lowercase();
-    let exempt = f.search_kind || low.contains("search") || low.contains("address");
+    // The browser's address bar is exempt ("Address and search bar"), but never a box on a web page: "Email address"
+    // or "Delivery address" there submits the form like any other.
+    let exempt = f.search_kind || low.contains("search") || (low.contains("address") && !f.in_web_page);
     let sends = key_name != "space" && (f.text_box || f.form_field && f.in_web_page) && !exempt;
     if sends {
         // A one-line box on a web page submits its form (vd.swift 2fd6f22, worded as cba04d2). A many-line box or a
@@ -603,6 +605,10 @@ mod tests {
         assert_eq!(key_question("return", &web("Name")).unwrap(), "Press Return in \u{201C}Name\u{201D} to submit the form");
         assert_eq!(key_question("return", &web("Date of birth")).unwrap(), "Press Return in \u{201C}Date of birth\u{201D} to submit the form");
         assert_eq!(key_question("return", &web("")).unwrap(), "Press Return to submit the form");
+        // "address" on a web page is a form box, not the browser's address bar.
+        assert_eq!(key_question("return", &web("Email address")).unwrap(), "Press Return in \u{201C}Email address\u{201D}? It may send it");
+        assert_eq!(key_question("return", &web("Delivery address")).unwrap(), "Press Return in \u{201C}Delivery address\u{201D} to submit the form");
+        assert!(key_question("return", &Focused { label: "Address and search bar".into(), text_box: true, ..Default::default() }).is_none());
         // A search box on the page, or one the page calls a search box, is fine.
         assert!(key_question("return", &web("Search recipes")).is_none());
         assert!(key_question("return", &Focused { search_kind: true, ..web("q") }).is_none());
