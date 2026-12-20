@@ -1,0 +1,78 @@
+# Wilco for Windows on a real Windows desktop: GitHub's windows-latest runner builds windows/, runs its tests, and
+# runs the screen tool against Notepad and a local form in Edge (windows/ci/smoke.ps1). Nobody at Wilco has a PC, so
+# this is the only Windows that has run it.
+name: Windows
+
+on:
+  push:
+    branches: [windows]
+  pull_request:
+    paths: ['windows/**', '*.ps1', 'plat.py', 'hear.py', 'instant.py', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Build (release)
+        run: cargo build --release --locked --manifest-path windows/Cargo.toml
+
+      - name: Unit tests
+        run: cargo test --release --locked --manifest-path windows/Cargo.toml
+
+      - name: PowerShell scripts parse
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in Get-ChildItem -Path . -Filter *.ps1 -Recurse | Where-Object { $_.FullName -notmatch '\\target\\' }) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs) | Out-Null
+            # Windows PowerShell 5.1 too: talk.ps1 and stt.ps1 run there on a PC without PowerShell 7.
+            $errs51 = powershell.exe -NoProfile -Command "`$e=`$null; [System.Management.Automation.Language.Parser]::ParseFile('$($f.FullName)', [ref]`$null, [ref]`$e) | Out-Null; `$e.Count"
+            Write-Output "$($f.Name): $($errs.Count) errors (pwsh), $errs51 errors (Windows PowerShell 5.1)"
+            if ($errs.Count -gt 0 -or $errs51 -ne '0') { $errs | ForEach-Object { Write-Output "  $_" }; $bad++ }
+          }
+          exit $bad
+
+      - name: Python parts compile and pick the Windows commands
+        shell: pwsh
+        run: |
+          python -I -m py_compile hear.py instant.py plat.py wake.py
+          python -c "import plat; print('windows:', plat.WINDOWS); print(plat.stt_cmd('C:/w', 'larynx')); print(plat.say_cmd('C:/w', 'hi')); print(plat.exe('C:/w', 'ears'))"
+
+      - name: Edge without its first-run pages
+        shell: pwsh
+        run: |
+          New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name HideFirstRunExperience -Value 1 -Type DWord
+
+      - name: Smoke test on the runner's desktop
+        shell: pwsh
+        run: windows/ci/smoke.ps1
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-evidence
+          path: smoke-out/
+          if-no-files-found: warn
