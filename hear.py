@@ -101,6 +101,7 @@ done_here = []                   # instant commands since the agent last heard f
 sent_at = {}
 pending = [0]
 last_out = [time.time()]
+last_step = [time.time()]      # the agent's last message or tool result (not status lines)
 
 # ---- stop: a spoken "stop" or the pill's stop button ends what the agent is doing, at once
 STOP_FILE = os.path.join(plat.run_dir(), "vd-stop-" + a.overlay_id) if a.overlay_id else None
@@ -288,7 +289,7 @@ def answer_confirm(ans, text):
     plat.replace(tmp, ANSWER_FILE)
     confirm[0] = None
     log(event="confirm_answer", answer=ans, text=text)
-    out("> " + text + ("   (yes: doing it)" if ans == "yes" else "   (no: not done)"))
+    out("> " + text + {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
 
 def watch_stop_button():
     while STOP_FILE:
@@ -349,13 +350,16 @@ def read_claude():
             m = json.loads(line)
         except ValueError:
             continue
+        if m.get("type") in ("assistant", "user"):
+            last_step[0] = time.time()
         if m.get("type") == "result":
             # Measured (Claude Code 2.1.351): a message sent while a task runs is folded into that task, which then
             # ends with ONE result. So a result means the agent is idle, however many messages went in.
             pending[0] = 0
             busy.clear()
             said = (m.get("result") or "").strip()
-            log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0])
+            log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
+                cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
             if said in ("-", "…", "...", ""):
                 if not stop_seen[0]:
                     ignored_run[0] += 1
@@ -376,11 +380,17 @@ def read_claude():
     os._exit(0)
 
 # ---- the ears and the words
-larynx = subprocess.Popen(plat.stt_cmd(HERE, LARYNX), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+# Speech to text: Larynx when it is installed (VD_SPEECH=larynx), else the Mac's own recognizer inside ears
+# (VD_SPEECH=apple): nothing else to install.
+SPEECH = os.environ.get("VD_SPEECH") or ("larynx" if os.path.exists(LARYNX) else "apple")
+SPEECH_CMD = [LARYNX, "serve"] if SPEECH == "larynx" else [a.ears or os.path.join(HERE, "ears"), "--serve"]
+if plat.WINDOWS:                 # Windows: Larynx's serve when VD_LARYNX names one, else stt.ps1 (see plat.py)
+    SPEECH_CMD = plat.stt_cmd(HERE, LARYNX)
+larynx = subprocess.Popen(SPEECH_CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, bufsize=1)
 ears_cmd = [a.ears or plat.exe(HERE, "ears"), "--pause", a.pause, "--early", a.early, "--out", SPOOL]
 if a.feed:
-    ears_cmd += ["--feed", a.feed, "--pace"]
+    ears_cmd += ["--feed-dir", a.feed] if os.path.isdir(a.feed) else ["--feed", a.feed, "--pace"]
 OVERLAY_ENV = dict(os.environ, VD_OVERLAY=a.overlay_id) if a.overlay_id else None   # the pill's waveform and pointer
 ears = None                      # runs only while listening, so the microphone is closed the rest of the time
 listening = threading.Event()
@@ -411,14 +421,24 @@ def larynx_ready():
 # Early send: a piece cut after a short quiet goes at once only when it reads as a finished sentence.
 UNFINISHED = {"and", "then", "so", "but", "or", "to", "the", "a", "an", "um", "uh", "with", "of", "for", "because",
               "like", "plus", "minus", "times", "divided", "by", "into", "on", "in", "at", "my", "your", "is", "no",
-              "what's", "whats", "it's", "and,", "if", "that", "this", "open", "go", "search"}
+              "what's", "whats", "it's", "and,", "if", "that", "this", "open", "go", "search",
+              "says", "say", "called", "named", "labeled", "labelled", "titled"}   # "the button that says ... Place order"
 # A very short piece that opens with a question word ("What?", "How?", "Wait,") is almost always the start of a
 # longer sentence cut at a hesitation ("Um, what's, ... sixteen times three?"), not a request: it never goes early.
 OPENERS = {"what", "what's", "whats", "how", "how's", "why", "where", "where's", "who", "who's", "which", "when",
            "wait", "huh", "hmm", "hey", "so", "can", "could", "would", "will", "do", "does", "is", "are"}
+# "First name Sam. Last name." | "Rivera": a field's name said alone is followed by what goes in it (18 Dec: the
+# form got "Sam", then a question, because "Last name." was sent before "Rivera" came).
+FIELD_NAME = re.compile(r"(?:(?:first|last|full|middle|user) ?name|e-?mail(?: address)?|(?:home |street |current )?address"
+                        r"|(?:phone|mobile|cell)(?: number)?|city|state|county|country|zip(?: code)?|post ?code"
+                        r"|date of birth|birthday|subject|title|company|message)\W*$", re.I)
+def names_a_field(text):
+    last = re.split(r"(?<=[.?!])\s+", text.strip())[-1]
+    return word_count(last) <= 3 and FIELD_NAME.fullmatch(last.strip()) is not None
+
 def finished(text):
     t = text.strip()
-    if not t or FILLER.match(t) or t[-1] not in ".?!":
+    if not t or FILLER.match(t) or t[-1] not in ".?!" or names_a_field(t):
         return False
     ws = [re.sub(r"[^\w']", "", w.lower()) for w in t.split()]
     ws = [w for w in ws if w not in ("um", "uh", "erm", "")]
@@ -467,13 +487,17 @@ def choppy(text):
     """Words said one at a time, with pauses between them: the speech model then ends almost every word with a full
     stop ("Search. Wikipedia. 4."). That is someone speaking slowly, not several finished sentences."""
     parts = [p for p in re.split(r"[.!?]+", text) if p.strip()]
-    return len(parts) >= 2 and word_count(text) / len(parts) < 2
+    if len(parts) >= 2 and word_count(text) / len(parts) < 2:
+        return True
+    # The Mac's own recognizer marks slow speech with commas instead ("Search, Wikipedia, four, red, pandas.").
+    bits = [p for p in re.split(r"[.,!?]+", text) if p.strip()]
+    return len(bits) >= 4 and word_count(text) / len(bits) < 1.5
 
 agent_asked = [0.0]           # when the agent last ended what it said with a question
 
 def sure_done(text):
     """Finished, and long enough (or a known instant command) that more is unlikely to follow."""
-    if choppy(text):
+    if choppy(text) or names_a_field(text):
         return False
     # Just after the agent asked something, a short answer is the whole answer: "Yes.", "Do it.", "The second one."
     if time.time() - agent_asked[0] < 60 and text.rstrip()[-1:] in ".!?" and not FILLER.match(text):
@@ -500,7 +524,7 @@ def _arm_held_timer():
     joined = " ".join(t for _, t in held if t)
     # A reply of one or two words with an end mark ("No.", "Do it.") is short, not cut off: the grace, not the
     # 2 s wait (18 Dec: those words are on the unfinished and opener lists, which are for longer sentences).
-    short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?"
+    short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?" and not names_a_field(joined)
     wait = 0.0 if sure_done(joined) else GRACE if (finished(joined) or short_reply) and not choppy(joined) else PATIENCE
     if wait <= 0:
         threading.Thread(target=flush_held, daemon=True).start()
@@ -738,9 +762,14 @@ def handle_words():
                     stop_now("voice")
                 continue
             log(event="confirm_unclear", text=text)
-            out("> " + text + "   (waiting for a yes or no)")
-            speak(c.get("hint") or "Say yes or no.")
-            continue
+            if len(low.split()) < 3:
+                out("> " + text + "   (waiting for a yes or no)")
+                speak(c.get("hint") or "Say yes or no.")
+                continue
+            # Not an answer but a new request ("Actually, change Thursday to Friday"): the question is closed (nothing
+            # is done) as "moved", not as a no, and the request goes on, instead of being lost while the question waits.
+            answer_confirm("moved", text); busy_now()
+            log(event="confirm_superseded", text=text)
         # "Yeah." and "Okay." are filler, except as the answer to a question the agent just asked.
         if not text or (FILLER.match(text) and not (time.time() - agent_asked[0] < 60 and low in ("yeah", "okay", "ok"))):
             if not busy.is_set():
@@ -758,12 +787,24 @@ def handle_words():
             pill(state="ready", status="Ended")
             finish()
         out("> " + text)
+        own = OWN_CLICK.fullmatch(low)
+        if own and HUMAN_CHECK.search(own.group(1)):
+            run_own_click(own.group(1), text)
+            continue
         hit = instant.match(text, apps_now()) if a.instant != "0" and not busy.is_set() else None
         # "Scroll down." ... "A little more." / "Again.": said after a pause, the second part is about the scroll
         # just done (18 Dec: it went to the AI as a new request, 6 to 9 s, and often did nothing).
         if hit is None and a.instant != "0" and not busy.is_set() and last_instant[0] and time.time() - last_instant[0][0] < 15 \
                 and AGAIN.fullmatch(low) and any("scroll" in st for st in last_instant[0][1][1]):
             hit = last_instant[0][1]
+        # "Go to openstreetmap.org." ... "Search for the Golden Gate Bridge.": that site's own search, by the AI, not
+        # a Google search in a new tab (18 Dec: the map site was left behind).
+        li = last_instant[0]
+        # A sum with Calculator open has no words yet (None: Calculator shows the answer), so read them as "".
+        if hit and (hit[2] or "").startswith("Searched Google") and not re.search(r"\bgoogle\b", low) and li \
+                and time.time() - li[0] < 600 and (li[1][2] or "").startswith("Opened ") and li[1][2] != "Opened a new tab" \
+                and "google." not in (li[1][2] or ""):
+            hit = None
         if hit and run_instant(hit, text):
             continue
         pill(state="busy", status=text[:60])
@@ -801,6 +842,33 @@ def apps_now():
 last_instant = [None]          # (when, hit) of the last instant command that worked
 AGAIN = re.compile(r"(?:and |now |okay |ok )?(?:a (?:little|tiny)(?: bit)?(?: more)?|a bit(?: more)?|more|"
                    r"some more|again|further|keep going|a little further|a bit further|once more)(?: please)?")
+
+# "Click I am human": the person's own click on a check that asks whether a person is there. The agent is never
+# allowed to tick one, so the person says it and Wilco presses exactly that box, as Voice Control would. Only from
+# what was heard here; the agent has no way to start it.
+OWN_CLICK = re.compile(r"(?:(?:please|okay|ok|now) )?(?:click|tick|check|press|hit|select)(?: on)?(?: the)?"
+                       r"(?: box| checkbox)?(?: that says| for)? (.+?)(?: box| checkbox| button)?(?: please)?")
+HUMAN_CHECK = re.compile(r"\b(human|robot|captcha|not a bot|real person|a person)\b")
+
+def run_own_click(label, text):
+    vd = a.vd or os.path.join(HERE, "vd")
+    t0 = time.time()
+    try:
+        r = subprocess.run([vd, "own-click"] + VD_ARGS + ["--label", label, "--log", os.path.join(RUN, "instant.jsonl")],
+                           capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
+        ok, said = r.returncode == 0, r.stdout.strip()[-200:]
+    except (subprocess.SubprocessError, OSError) as e:
+        ok, said = False, repr(e)[:200]
+    log(event="own_click", text=text, ok=ok, said=said, ms=round((time.time() - t0) * 1000))
+    if ok:
+        done_here.append(f'the person ticked the box "{label}" themselves, by saying "{text}"; carry on from there')
+        out("  Clicked it for you.  (your click)")
+        speak("Clicked it.")
+        pill(state="ready", status="Clicked it")
+    else:
+        out("  " + said)
+        speak("I couldn't find that box. Say the words on it, like: click I am human.")
+        pill(state="ready", status="Box not found")
 
 def run_instant(hit, text):
     app, steps, said = hit
@@ -949,6 +1017,31 @@ def watch_sleep():
         elif not busy.is_set() and confirm[0] is None and time.time() - last_activity[0] > SLEEP_IDLE_S:
             fall_asleep("quiet")
 
+# ---- a long wait (19 Dec). Now and then the AI service takes a minute or more to answer (measured: 71, 87 and 175 s,
+# with 114 to 263 tokens written, so the time went to waiting on the service, not to work). The pill keeps saying
+# "Working", but a person who can't see the pill heard nothing and could not tell whether Wilco had heard them. When the
+# agent has sent nothing for VD_SLOW_NOTICE seconds (default 20; 0 is off), Wilco says so, once, and once more at 60 s.
+SLOW_NOTICE = float(os.environ.get("VD_SLOW_NOTICE", "20"))
+
+def watch_slow():
+    told_for, told = None, 0
+    while True:
+        time.sleep(1)
+        if SLOW_NOTICE <= 0 or not busy.is_set() or confirm[0] is not None or stop_seen[0] or not sent_at:
+            continue
+        n = len(sent_at)
+        if n != told_for:
+            told_for, told = n, 0
+        quiet = time.time() - max(last_step[0], sent_at[n])
+        if told == 0 and quiet >= SLOW_NOTICE:
+            told = 1
+            log(event="slow_notice", quiet_s=round(quiet, 1))
+            speak("Still working on it.")
+        elif told == 1 and quiet >= max(60.0, SLOW_NOTICE * 2):
+            told = 2
+            log(event="slow_notice", quiet_s=round(quiet, 1))
+            speak("The AI is slow to answer right now. I'm still waiting for it.")
+
 def finish():
     stop_ears()
     for p in (larynx, claude):
@@ -980,7 +1073,7 @@ def keep_going(fn):
                 time.sleep(0.2)
     return run
 
-for target in (read_claude, handle_words, watch_stop_button, watch_sleep):
+for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_slow):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
 if a.feed or os.environ.get("VD_LISTEN_NOW") == "1":

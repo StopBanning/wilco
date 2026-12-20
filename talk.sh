@@ -38,7 +38,7 @@ NAMES=(); for x in "$@"; do NAMES+=("${x#pid:*=}"); done; set -- "${NAMES[@]}"
 [[ "$VD_ANY" == 1 ]] && set -- "any app on this Mac (open one by giving do or look its name), except terminals and password managers, which are refused"
 if [[ "$VD_LISTEN" == 1 ]]; then
   # Hands-free (hear.py): what you say is sent when you pause. Speech may not all be meant for it, so it is told so.
-  PROMPT="${PROMPT//\{APPS\}/${(j:, :)@}} You hear the person through a microphone that is always on, cut into messages where they pause. Some of what arrives may not be meant for you (they are talking to someone else, or the TV is on), and a long sentence may arrive in two parts. Act only on clear requests about the shared apps. If a message is not a request for you, or is plainly the first half of one, reply with just - and do nothing."
+  PROMPT="${PROMPT//\{APPS\}/${(j:, :)@}} You hear the person through a microphone that is always on, cut into messages where they pause. Some of what arrives may not be meant for you (they are talking to someone else, or the TV is on), and a long sentence may arrive in two parts. Act only on clear requests for you. If a message is not a request for you, or is plainly the first half of one, reply with just - and do nothing."
   EXTRA=(); [[ -n "$VD_FEED" ]] && EXTRA+=(--feed "$VD_FEED"); [[ -n "$VD_HEAR_LOG" ]] && EXTRA+=(--log "$VD_HEAR_LOG")
   [[ -n "$VD_EARLY" ]] && EXTRA+=(--early "$VD_EARLY"); [[ -n "$VD_EARS" ]] && EXTRA+=(--ears "$VD_EARS")
   [[ "$PILL" != 0 ]] && EXTRA+=(--overlay-id "$ID")

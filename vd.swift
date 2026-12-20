@@ -56,6 +56,7 @@ let roleMap: [String: String] = [
     "AXSecureTextField": "password field", "AXCheckBox": "checkbox", "AXRadioButton": "radio", "AXPopUpButton": "popup",
     "AXLink": "link", "AXMenuButton": "menu button", "AXStaticText": "text", "AXSlider": "slider", "AXTab": "tab",
     "AXMenuItem": "menu item", "AXDisclosureTriangle": "disclosure", "AXSwitch": "switch",
+    "AXTimeField": "time field",
 ]
 let chromeSubroles: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
 
@@ -72,11 +73,27 @@ func readItem(_ el: AXUIElement, n: Int, win: CGRect, scale: CGFloat) -> Item? {
         if let s = v as? String { value = s } else if let num = v as? NSNumber { value = num.stringValue }
     }
     if short == "text" { if label.isEmpty || label == value { label = value ?? label; value = nil } }
+    if role == "AXTimeField" {  // its own value is empty: say what its parts show ("07 30 PM"), or nothing yet
+        var parts: [String] = []
+        func go(_ e: AXUIElement, _ d: Int) {
+            for k in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] where d < 6 {
+                if str(k, kAXRoleAttribute) == "AXIncrementor" { parts.append(str(k, "AXValueDescription") ?? "") } else { go(k, d + 1) }
+            }
+        }
+        go(el, 0)
+        let shown = parts.filter { !$0.isEmpty && !$0.hasPrefix("-") }
+        value = shown.count == parts.count && !parts.isEmpty ? shown.joined(separator: " ") : ""
+    }
     if label.isEmpty, let ph = str(el, kAXPlaceholderValueAttribute) { label = ph }
     if label.isEmpty, let h = str(el, kAXHelpAttribute) { label = h }
     if short == "text" && label.isEmpty { return nil }
     let r = CGRect(x: (fr.minX - win.minX) * scale, y: (fr.minY - win.minY) * scale, width: fr.width * scale, height: fr.height * scale)
-    return Item(n: n, el: el, role: secure ? "password field" : short, label: String(label.prefix(160)), value: value, rect: r, secure: secure)
+    // Browser tabs are radio buttons with a tab subrole: name them as tabs (no yes is ever needed to switch to one).
+    let kind = secure ? "password field" : (role == "AXRadioButton" && sub == "AXTabButton") ? "tab" : short
+    // Chrome adds its memory figure to a tab's name ("Google - Memory usage - 62.7 MB"), and the number moves from one
+    // read to the next, so the name would never match twice. A tab is named by its page alone (seen 19 Dec).
+    if kind == "tab" { label = label.replacingOccurrences(of: #"\s+-\s+Memory usage\s+-\s+[\d.,]+\s*[KMGT]?B"#, with: "", options: .regularExpression) }
+    return Item(n: n, el: el, role: kind, label: String(label.prefix(160)), value: value, rect: r, secure: secure)
 }
 
 let walkLimit = 400
@@ -172,10 +189,18 @@ func capture(windowID: CGWindowID, size: CGSize) -> Data? {
 // ---------------------------------------------------------------- one session = the apps the person shared
 // Words that spend, send or delete: they wait for the person's yes (or are refused when no one can be asked).
 let askFirst = try! NSRegularExpression(
-    pattern: "\\b(delete|erase|remove|uninstall|trash|format|empty|discard|archive|buy|pay|purchase|order|checkout|subscribe|unsubscribe|send|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
+    pattern: "\\b(delete|erase|remove|uninstall|trash|empty|discard|archive|buy|pay|purchase|order|subscribe|unsubscribe|send|submit|post|publish|block|report|accept|agree|confirm|transfer|sign out|log out|reset)\\b",
     options: [.caseInsensitive])
 let composeWords = try! NSRegularExpression(pattern: "\\b(message|reply|comment|compose|chat|write|post|tweet|email|mail|say something|send)\\b", options: [.caseInsensitive])
-func needsPerson(_ label: String) -> Bool { askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil }
+let closeWords = try! NSRegularExpression(pattern: "\\b(quit|close|shut down|restart|force quit|log out|lock screen|sleep)\\b", options: [.caseInsensitive])
+/// Words of the checks that ask whether a person is there ("I am human", "I'm not a robot", "Verify you are human").
+let humanCheckWords = try! NSRegularExpression(pattern: #"\b(human|robot|captcha|not a bot|real person|are you a person)\b"#, options: [.caseInsensitive])
+func humanCheck(_ s: String) -> Bool { humanCheckWords.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
+/// Steps on these wait for the person's yes: spend, send, delete, and a box asking whether a person is there (their
+/// spoken yes is their own click on it).
+func needsPerson(_ label: String) -> Bool {
+    askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil || humanCheck(label)
+}
 
 let keyCodes: [String: CGKeyCode] = [
     "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
@@ -187,6 +212,53 @@ let comboCodes: [String: CGKeyCode] = ["cmd+l": 37, "cmd+t": 17, "cmd+f": 3, "cm
                                        "cmd+1": 18, "cmd+2": 19, "cmd+3": 20, "cmd+4": 21, "cmd+5": 23, "cmd+6": 22,
                                        "cmd+7": 26, "cmd+8": 28, "cmd+9": 25]
 let ctrlCodes: [String: (CGKeyCode, CGEventFlags)] = ["ctrl+tab": (48, .maskControl), "ctrl+shift+tab": (48, [.maskControl, .maskShift])]
+let letterCodes: [String: CGKeyCode] = [
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14,
+    "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27,
+    "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41,
+    "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103,
+    "f12": 111, "forwarddelete": 117, "pgup": 116, "pgdn": 121, "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
+]
+/// "ctrl+cmd+f" -> (key code, modifier flags, the name written the one way: ctrl+option+shift+cmd+key).
+func parseKey(_ k: String) -> (CGKeyCode, CGEventFlags, String)? {
+    var parts = k.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+    if k.hasSuffix("++") { parts = Array(parts.dropLast(2)) + ["="] }        // cmd++ is zoom in: the = key
+    guard let last = parts.last, !last.isEmpty else { return nil }
+    var flags: CGEventFlags = []
+    for m in parts.dropLast() {
+        switch m {
+        case "cmd", "command", "meta", "super": flags.insert(.maskCommand)
+        case "ctrl", "control": flags.insert(.maskControl)
+        case "opt", "option", "alt": flags.insert(.maskAlternate)
+        case "shift": flags.insert(.maskShift)
+        case "fn": flags.insert(.maskSecondaryFn)
+        default: return nil
+        }
+    }
+    guard let code = keyCodes[last] ?? letterCodes[last] else { return nil }
+    let keyName = keyCodes[last] != nil ? (keyCodes.first { $0.value == code && ["return", "tab", "space", "delete", "escape", "left", "right", "down", "up", "pageup", "pagedown", "home", "end"].contains($0.key) }?.key ?? last) : last
+    var names: [String] = []
+    if flags.contains(.maskControl) { names.append("ctrl") }
+    if flags.contains(.maskAlternate) { names.append("option") }
+    if flags.contains(.maskShift) { names.append("shift") }
+    if flags.contains(.maskCommand) { names.append("cmd") }
+    if flags.contains(.maskSecondaryFn) { names.append("fn") }
+    return (code, flags, (names + [keyName]).joined(separator: "+"))
+}
+/// Browsers, by the name macOS gives them.
+let browserNames: Set<String> = ["google chrome", "safari", "arc", "firefox", "microsoft edge", "brave browser", "opera", "vivaldi", "orion", "zen"]
+/// Apps where Return in the message box sends the message.
+let chatApps: Set<String> = ["messages", "mail", "slack", "discord", "whatsapp", "telegram", "signal", "microsoft teams", "zoom.us",
+                             "zoom", "skype", "messenger", "outlook", "microsoft outlook", "spark", "airmail", "superhuman", "element", "beeper"]
+/// Shortcuts that quit, close, send or delete at once, in most Mac apps: they wait for the person's yes.
+let riskyKeys: [String: String] = [
+    "cmd+q": "quits the app", "cmd+w": "closes the window or tab", "shift+cmd+w": "closes the window",
+    "option+cmd+w": "closes every window", "option+cmd+escape": "force quit", "cmd+delete": "moves to the Trash",
+    "shift+cmd+delete": "empties the Trash", "option+shift+cmd+delete": "empties the Trash", "ctrl+cmd+q": "locks the screen",
+    "shift+cmd+q": "logs out", "option+shift+cmd+q": "logs out", "cmd+return": "often sends", "shift+cmd+d": "often sends mail",
+    "cmd+d": "can choose Don't Save", "ctrl+option+cmd+delete": "deletes",
+]
 
 struct Shared { var name: String; var pid: pid_t?; var byPid = false }
 /// --any (18 Dec, Colin: "most people let their agents use all apps"): any app on this Mac, opened by name, except the
@@ -246,20 +318,36 @@ final class Session {
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         // The page's description arrives over the next moments. Carry on as soon as the window holds a web page
-        // with something in it: at once when the app was already awake, up to 2 s when it builds it from nothing.
-        func pageReady() -> Bool {
-            guard let t = targetWindow(pid: p) else { return false }
+        // with something in it: at once when the app was already awake, up to 3 s when it builds it from nothing.
+        // 19 Dec: "a web area with children" came before the page's own items (a fresh Chrome's first look listed
+        // only the toolbar, and "Place order" was "nothing in the window"; 2 s later it was all there). So the web
+        // area must hold a few things, or its page must be small and still alike after a moment.
+        func pageItems() -> Int {
+            guard let t = targetWindow(pid: p) else { return 0 }
             var seen = 0
-            func go(_ el: AXUIElement, _ depth: Int) -> Bool {
-                if depth > 40 || seen > 3000 { return false }
+            func count(_ el: AXUIElement, _ depth: Int) -> Int {
+                if depth > 60 || seen > 400 { return 0 }
                 seen += 1
-                let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? []
-                if str(el, kAXRoleAttribute) == "AXWebArea" && !kids.isEmpty { return true }
-                return kids.contains { go($0, depth + 1) }
+                return 1 + (attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? []).reduce(0) { $0 + count($1, depth + 1) }
             }
-            return go(t.ax, 0)
+            var found = 0
+            func go(_ el: AXUIElement, _ depth: Int) {
+                if depth > 40 || found > 0 { return }
+                if str(el, kAXRoleAttribute) == "AXWebArea" { found = count(el, 0); return }
+                for k in attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] { go(k, depth + 1) }
+            }
+            go(t.ax, 0)
+            return found
         }
-        for _ in 0..<15 where !pageReady() { usleep(100_000) }
+        var last = -1, same = 0
+        for _ in 0..<30 {
+            let n = pageItems()
+            if n >= 12 { break }                          // a page with a few things in it
+            same = (n == last && n > 1) ? same + 1 : 0    // a small page (about:blank, an empty form) that stays small
+            if same >= 5 { break }
+            last = n
+            usleep(100_000)
+        }
     }
     /// Switch to another app the person shared, opening it if it is not running. Never an app outside the list.
     func useApp(_ name: String) -> String? {
@@ -351,7 +439,8 @@ final class Session {
         live = walk(t.ax, win: t.frame, scale: scale)
     }
     func gate(_ it: Item) -> String? {
-        guard needsPerson(it.label) else { return nil }
+        // A tab only shows a page: its name can hold any word ("httpbin.org/forms/post", "The Washington Post").
+        guard it.role != "tab", needsPerson(it.label) else { return nil }
         return askOrRefuse((it.role == "field" ? "Type into" : "Press") + " \u{201C}\(clip(it.label, 40))\u{201D}", at: screenCenter(it.el), label: it.label)
     }
     /// A step that can spend, send or delete: nil when the person said yes to this one step, else why it was not done.
@@ -365,6 +454,9 @@ final class Session {
         switch a {
         case .yes: return nil
         case .no: return "The person said no, so \"\(label)\" was not pressed. Don't try another way now; say so in a few words. If they ask for it again later, try again: they will be asked again."
+        // 19 Dec: a new request said while the question waited closed it as a no, and the agent then told the person
+        // "you said no" again and again (a cookie box with only Agree, on a recipe site). They hadn't: they moved on.
+        case .movedOn: return "The person went on to a new request without answering, so \"\(label)\" was not pressed. They did not say no: don't tell them they did. Their new request comes next; do it. If it needs this step, press it again and they will be asked again."
         case .timeout: return "The person did not answer, so \"\(label)\" was not pressed. Don't try another way now; say so in a few words. If they ask for it again later, try again: they will be asked again."
         case .stopped: return "Not done: the person said stop. Do nothing more; reply with just: Stopped."
         }
@@ -385,6 +477,11 @@ final class Session {
                 return (nil, "\(id) is \"\(it.label)\", not \"\(said)\". Nothing was pressed; name it by its label or by its id alone.")
             }
             raw = id
+        }
+        // Or the line's kind and label: tab "Corner Slice: order" (seen 18 Dec: the press failed, so it clicked).
+        if let m = raw.range(of: #"^[a-z ]+ "(.+)"$"#, options: .regularExpression), m.lowerBound == raw.startIndex,
+           let q = raw.firstIndex(of: "\""), Set(roleMap.values).union(["tab", "password field"]).contains(String(raw[..<q]).trimmingCharacters(in: .whitespaces)) {
+            raw = String(raw[raw.index(after: q)..<raw.index(before: raw.endIndex)])
         }
         for attempt in 0..<2 {
             if live.isEmpty || attempt == 1 { reread() }
@@ -414,6 +511,13 @@ final class Session {
         // A popup or menu button runs its menu inside the press, so the call would not come back until the menu
         // closes: give it a short limit and take "no answer" as "the menu is open".
         if let c = screenCenter(item.el) { tellOverlay(["point": c, "press": true]) }
+        if humanCheck(item.label), let c = screenCenter(item.el) {   // the person said yes (find asked): their click
+            let pt = CGPoint(x: c[0], y: c[1])
+            guard frontAt(pt) else { return ("the box is covered by another window", false) }
+            mouse(pt, right: false, clicks: 1)
+            log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": true, "how": "person's click"])
+            return ("ticked \"\(item.label)\" with the person's yes", true)
+        }
         let opensMenu = item.role == "popup" || item.role == "menu button"
         let app = AXUIElementCreateApplication(pid)
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0.35) }
@@ -441,6 +545,7 @@ final class Session {
         let n = item.n
         if item.secure { log("type", ["element": n, "refused": "password field"]); return ("Refused: \"\(item.label)\" is a password field. The person types passwords themselves.", false) }
         if let c = screenCenter(item.el) { tellOverlay(["point": c, "press": false, "typing": text]) }
+        if item.role == "time field" { return typeTime(item, text) }
         guard item.role == "field" else { return ("\"\(item.label)\" is a \(item.role), not a text field", false) }
         AXUIElementSetAttributeValue(item.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         var ok = AXUIElementSetAttributeValue(item.el, kAXValueAttribute as CFString, text as CFString) == .success
@@ -451,7 +556,7 @@ final class Session {
             landed = (attr(item.el, kAXValueAttribute) as? String) == text
         }
         if !ok || !landed {  // the field did not take it: select what is there and type it key by key
-            _ = key("cmd+a"); usleep(60_000); typeKeys(text); how = "keys"
+            _ = key("cmd+a"); usleep(60_000); keyboardHere(); typeKeys(text); how = "keys"
             var now = ""
             for _ in 0..<8 { usleep(60_000); now = (attr(item.el, kAXValueAttribute) as? String) ?? ""; if now == text { break } }
             ok = now == text || now.hasSuffix(text) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
@@ -463,14 +568,85 @@ final class Session {
         log("type", ["element": n, "label": item.label, "chars": text.count, "ok": ok, "how": how])
         return ("typed \(text.count) characters into \"\(item.label)\"", ok)
     }
+    /// The parts of a web page's time box (hours, minutes, AM/PM), in order.
+    func timeParts(_ el: AXUIElement) -> [AXUIElement] {
+        var out: [AXUIElement] = []
+        func go(_ e: AXUIElement, _ d: Int) {
+            if d > 6 { return }
+            for k in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+                if str(k, kAXRoleAttribute) == "AXIncrementor" { out.append(k) } else { go(k, d + 1) }
+            }
+        }
+        go(el, 0)
+        return out
+    }
+    func partText(_ e: AXUIElement) -> String {
+        if let s = str(e, "AXValueDescription"), !s.isEmpty { return s }
+        if let v = attr(e, kAXValueAttribute) { return "\(v)" }
+        return ""
+    }
+    /// A web page's time box (<input type=time>) has no text to set: Chrome shows it as hours, minutes and AM/PM
+    /// parts that take keys. 19 Dec: it was missing from the list, so in the demo the agent clicked at it by position
+    /// and typed four times (13 s) before 7:30 PM stuck. Now it is listed, and "7:30 PM", "19:30" or "730pm" is keyed
+    /// into its first part as Chrome expects (07, 30, p), then read back.
+    func typeTime(_ item: Item, _ text: String) -> (String, Bool) {
+        let t = text.lowercased().replacingOccurrences(of: ".", with: "")
+        guard let m = t.range(of: #"^\s*(\d{1,2})(?:[:\s]?(\d{2}))?\s*([ap])?m?\s*$"#, options: .regularExpression), m.lowerBound == t.startIndex,
+              let re = try? NSRegularExpression(pattern: #"^\s*(\d{1,2})(?:[:\s]?(\d{2}))?\s*([ap])?m?\s*$"#),
+              let g = re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) else {
+            log("type", ["element": item.n, "label": item.label, "refused": "not a time"])
+            return ("\"\(item.label)\" is a time box: give a time like 7:30 PM or 19:30", false)
+        }
+        func grp(_ i: Int) -> String? { let r = g.range(at: i); return r.location == NSNotFound ? nil : (t as NSString).substring(with: r) }
+        var h = Int(grp(1)!)!, mi = Int(grp(2) ?? "0")!
+        var ap = grp(3)
+        let parts = timeParts(item.el)
+        let twelve = parts.count >= 3
+        guard h < 24, mi < 60, !parts.isEmpty else {
+            log("type", ["element": item.n, "label": item.label, "refused": parts.isEmpty ? "no parts" : "bad time"])
+            return (parts.isEmpty ? "\"\(item.label)\" took no keys: try a click on it, then text alone" : "\(text) is not a time", false)
+        }
+        if twelve {
+            if h > 12 { h -= 12; ap = "p" } else if h == 12 && ap == nil { ap = "p" } else if h == 0 { h = 12; ap = "a" }
+        } else if let a = ap {
+            if a == "p" && h < 12 { h += 12 } else if a == "a" && h == 12 { h = 0 }
+            ap = nil
+        }
+        AXUIElementSetAttributeValue(parts[0], kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(80_000)
+        keyboardHere()
+        typeKeys(String(format: "%02d%02d", h, mi) + (twelve ? (ap ?? "") : ""))
+        usleep(150_000)
+        let now = parts.map(partText).joined(separator: " ")
+        let want = [String(format: "%02d", h), String(format: "%02d", mi)]
+        let ok = parts.count >= 2 && Int(partText(parts[0])) == h && Int(partText(parts[1])) == mi
+        log("type", ["element": item.n, "label": item.label, "how": "time", "ok": ok, "shows": now])
+        if !ok { return ("keyed \(want.joined(separator: ":")) into \"\(item.label)\", but it shows \(now): check it", false) }
+        return ("\"\(item.label)\" now shows \(now)" + (twelve && ap == nil ? " (AM or PM was not said, so that part was left as it was)" : ""), true)
+    }
+    /// True when the element sits inside a web page's content, not in the browser's own bars (Find, address).
+    func insideWebPage(_ el: AXUIElement) -> Bool {
+        var cur: AXUIElement? = el
+        for _ in 0..<40 {
+            guard let c = cur, let p = attr(c, kAXParentAttribute) else { return false }
+            let parent = p as! AXUIElement
+            if str(parent, kAXRoleAttribute) == "AXWebArea" { return true }
+            cur = parent
+        }
+        return false
+    }
     func key(_ name: String) -> (String, Bool) {
         let k = name.lowercased().replacingOccurrences(of: " ", with: "")
-        var flags: CGEventFlags = []
-        let code: CGKeyCode
-        if let c = keyCodes[k] { code = c } else if let c = comboCodes[k] { code = c; flags = .maskCommand }
-        else if let c = ctrlCodes[k] { code = c.0; flags = c.1 } else {
-            log("key", ["key": name, "refused": "not offered"])
-            return ("Refused: the key \"\(name)\" is not offered. Offered: \((Array(keyCodes.keys) + Array(comboCodes.keys) + Array(ctrlCodes.keys)).sorted().joined(separator: ", ")).", false)
+        // Any key with any modifiers (18 Dec: full use of the Mac). The ones that quit, close, send or delete at once
+        // wait for the person's yes, like a press of such a button.
+        guard let (code, flags, canon) = parseKey(k) else {
+            log("key", ["key": name, "refused": "unknown"])
+            return ("No key \"\(name)\". Write it like cmd+shift+t, ctrl+cmd+f, option+left, f5, return.", false)
+        }
+        // Closing a browser tab the person asked to close needs no second yes: a tab comes back with shift+cmd+t.
+        let tabClose = canon == "cmd+w" && browserNames.contains(appName.lowercased())
+        if !tabClose, let risk = riskyKeys[canon], let why = askOrRefuse("Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
+            log("key", ["key": canon, "refused": "risky"]); return (why, false)
         }
         if ["return", "enter", "space"].contains(k), let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
             let el = f as! AXUIElement
@@ -482,23 +658,35 @@ final class Session {
             }
             let role = str(el, kAXRoleAttribute) ?? ""
             let isField = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role)
-            // Return in a message or comment box sends it. Search and address fields are fine.
-            let sends = k != "space" && isField && !label.lowercased().contains("search") && !label.lowercased().contains("address")
-                && (role == "AXTextArea" || composeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil)
-            if needsPerson(label) || sends,
-               let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it" : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
+            // Return in a message or comment box sends it. Search and address fields are fine, and so is a document
+            // (TextEdit, Pages, Notes): there Return is a new line. A multi-line box counts as a message box only in
+            // a browser (a web chat or comment box) or a chat or mail app.
+            let app = appName.lowercased()
+            let plainWords = !label.lowercased().contains("search") && !label.lowercased().contains("address")
+            let sends = k != "space" && isField && plainWords
+                && ((role == "AXTextArea" && (browserNames.contains(app) || chatApps.contains(app)))
+                    || composeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil)
+            // Return in a one-line box on a web page submits its form (20 Dec: a date box sent a whole sign-up form).
+            // A search box, the address bar and a list box (Return picks the choice) are fine.
+            let submits = !sends && k != "space" && role == "AXTextField" && plainWords && browserNames.contains(app)
+                && str(el, kAXSubroleAttribute) != "AXSearchField" && insideWebPage(el)
+            if needsPerson(label) || sends || submits,
+               let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it"
+                                     : submits ? (label.isEmpty ? "Press Return to submit the form" : "Press Return in \u{201C}\(clip(label, 40))\u{201D} to submit the form")
+                                     : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
                                      at: screenCenter(el), label: label) {
                 log("key", ["key": name, "refused": label])
                 return (why, false)
             }
         }
+        keyboardHere()
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
             e?.flags = flags
             e?.postToPid(pid)
         }
-        log("key", ["key": k])
-        return ("key \(k)", true)
+        log("key", ["key": canon])
+        return ("key \(canon)", true)
     }
     /// Scrolls the biggest scrolling area of the window by its own scroll bar; a page without one gets Page Down/Up.
     func scroll(_ dir: String) -> (String, Bool) {
@@ -541,7 +729,7 @@ final class Session {
                 log("click", ["x": x, "y": y, "refused": hit.label])
                 return ("Refused: that point is on \"\(hit.label)\", a password field. The person types passwords themselves.", false)
             }
-            if needsPerson(hit.label), let why = askOrRefuse("Press \u{201C}\(clip(hit.label, 40))\u{201D}", at: screenCenter(hit.el), label: hit.label) {
+            if hit.role != "tab", needsPerson(hit.label), let why = askOrRefuse("Press \u{201C}\(clip(hit.label, 40))\u{201D}", at: screenCenter(hit.el), label: hit.label) {
                 log("click", ["x": x, "y": y, "refused": hit.label])
                 return (why, false)
             }
@@ -565,9 +753,382 @@ final class Session {
         return ("sent a mouse click to the point (\(Int(x)), \(Int(y))), where nothing is listed; an app in the background may ignore it, so check the window below", true)
     }
     /// Steps run strictly in the order given, one after another, and stop at the first one that fails.
+    // ---- full use of the Mac (18 Dec, Colin: "we'd want them to have full functionality"): the app's own menus,
+    // moving and sizing windows, and dragging. Each keeps the same rules: spend, send, delete, quit and close wait for
+    // the person's yes; password fields are never touched.
+
+    /// {"menu": "Move Tab to New Window"} or {"menu": "View > Zoom In"}: any command in the app's menu bar, pressed
+    /// without opening the menu. Most things a person does with the mouse have a menu command.
+    func postKey(_ code: CGKeyCode) { for d in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: d)?.postToPid(pid) } }
+    func menu(_ asked: String) -> (String, Bool) {
+        keyboardHere()   // a background app's menus grey out: they act on the front window
+        let app = AXUIElementCreateApplication(pid)
+        guard let bar = attr(app, kAXMenuBarAttribute) else { return ("\(appName) has no menu bar", false) }
+        let want = asked.split(separator: ">").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        func title(_ e: AXUIElement) -> String { (str(e, kAXTitleAttribute) ?? "").replacingOccurrences(of: "\u{2026}", with: "...") }
+        func norm(_ t: String) -> String { t.lowercased().replacingOccurrences(of: "...", with: "").trimmingCharacters(in: .whitespaces) }
+        var found: [(AXUIElement, [String])] = []
+        var topItem: [ObjectIdentifier: AXUIElement] = [:]
+        var currentTop: AXUIElement?
+        var near: [String] = []
+        func walkMenu(_ e: AXUIElement, _ path: [String], _ depth: Int) {
+            guard depth < 6, let kids = attr(e, kAXChildrenAttribute) as? [AXUIElement] else { return }
+            for k in kids {
+                if depth == 0 { currentTop = k }
+                let t = title(k)
+                let p = t.isEmpty ? path : path + [t]
+                if !t.isEmpty, (str(k, kAXRoleAttribute) ?? "") == "AXMenuItem" {
+                    let n = norm(t)
+                    if n == norm(want.last!) && (want.count == 1 || p.dropLast().map(norm).contains(norm(want[want.count - 2]))) {
+                        found.append((k, p)); if let c = currentTop { topItem[ObjectIdentifier(k)] = c }
+                    }
+                    else if want.last!.count >= 3, n.contains(norm(want.last!)) { near.append(p.joined(separator: " > ")) }
+                }
+                walkMenu(k, p, depth + 1)
+            }
+        }
+        if let ctx = openContextMenu() { walkMenu(ctx, ["right-click menu"], 1) }
+        if found.isEmpty { walkMenu(bar as! AXUIElement, [], 0) }
+        guard let (item, path) = found.first else {
+            log("menu", ["asked": asked, "found": false])
+            return ("no menu command \"\(asked)\" in \(appName)" + (near.isEmpty ? "" : ". Close ones: " + near.prefix(6).joined(separator: "; ")), false)
+        }
+        let label = path.joined(separator: " > ")
+        // An app in the background often has not refreshed which commands are on (Chrome does it as a menu opens), so a
+        // greyed-out command is still tried; the window read afterwards shows whether it worked.
+        let greyed = (attr(item, kAXEnabledAttribute) as? Bool) == false
+        if needsPerson(label) || closeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil,
+           let why = askOrRefuse("Choose \u{201C}\(clip(label, 50))\u{201D}", at: nil, label: label) { log("menu", ["label": label, "refused": true]); return (why, false) }
+        wake(pid)
+        var ok = false
+        if greyed, let top = topItem[ObjectIdentifier(item)] {
+            // Open its menu so the app works out which commands are on, then choose the item from the open menu.
+            _ = AXUIElementPerformAction(top, kAXPressAction as CFString)
+            usleep(250_000)
+            ok = (attr(item, kAXEnabledAttribute) as? Bool) != false && AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+            if !ok { _ = AXUIElementPerformAction(top, kAXCancelAction as CFString); postKey(53) }
+        } else {
+            ok = AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+        }
+        log("menu", ["label": label, "ok": ok, "greyed": greyed])
+        live = []
+        return (ok ? "chose \(label)" : "could not choose \(label)" + (greyed ? ": it is greyed out right now" : ""), ok)
+    }
+
+    /// {"window": "left" | "right" | "fill" | "center" | "next display" | "minimize"}: moves the app's front window.
+    func window(_ how: String) -> (String, Bool) {
+        guard let t = targetWindow(pid: pid) else { return ("\(appName) has no window open", false) }
+        let h = how.lowercased()
+        if h.contains("full screen") || h.contains("fullscreen") || h.contains("exit full") {
+            let on = !h.contains("exit")
+            let ok = AXUIElementSetAttributeValue(t.ax, "AXFullScreen" as CFString, on ? kCFBooleanTrue : kCFBooleanFalse) == .success
+            log("window", ["how": h, "ok": ok]); live = []
+            return (ok ? (on ? "made the window full screen" : "left full screen") : "\(appName) did not let its window go full screen", ok)
+        }
+        if h.contains("minim") {
+            let ok = AXUIElementSetAttributeValue(t.ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
+            log("window", ["how": h, "ok": ok]); return (ok ? "minimized the window" : "could not minimize it", ok)
+        }
+        // Screens in the accessibility system's coordinates (top-left origin, y down).
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        let areas = NSScreen.screens.map { sc -> CGRect in let v = sc.visibleFrame; return CGRect(x: v.minX, y: primaryH - v.maxY, width: v.width, height: v.height) }
+        guard !areas.isEmpty else { return ("no display found", false) }
+        let mid = CGPoint(x: t.frame.midX, y: t.frame.midY)
+        let here = areas.firstIndex { $0.contains(mid) } ?? 0
+        var area = areas[here]
+        var r = t.frame
+        switch h {
+        case let x where x.contains("next") || x.contains("other") || x.contains("display") || x.contains("monitor") || x.contains("screen"):
+            guard areas.count > 1 else { return ("there is only one display", false) }
+            let to = areas[(here + 1) % areas.count]
+            let fx = (r.minX - area.minX) / max(area.width, 1), fy = (r.minY - area.minY) / max(area.height, 1)
+            r.size = CGSize(width: min(r.width, to.width), height: min(r.height, to.height))
+            r.origin = CGPoint(x: min(to.minX + fx * to.width, to.maxX - r.width), y: min(to.minY + fy * to.height, to.maxY - r.height))
+            area = to
+        case let x where x.contains("left"): r = CGRect(x: area.minX, y: area.minY, width: area.width / 2, height: area.height)
+        case let x where x.contains("right"): r = CGRect(x: area.midX, y: area.minY, width: area.width / 2, height: area.height)
+        case let x where x.contains("fill") || x.contains("full") || x.contains("max") || x.contains("big"): r = area
+        case let x where x.contains("cent"): r.origin = CGPoint(x: area.midX - r.width / 2, y: area.midY - r.height / 2)
+        default: return ("window takes left, right, fill, center, next display, full screen, exit full screen or minimize", false)
+        }
+        var pos = r.origin, size = r.size
+        let ok1 = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &pos)!) == .success
+        let ok2 = AXUIElementSetAttributeValue(t.ax, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!) == .success
+        // A second position set: some apps clamp the size to the old screen until the window has moved.
+        _ = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &pos)!)
+        log("window", ["how": h, "ok": ok1 || ok2])
+        live = []
+        return (ok1 || ok2 ? "moved the window (\(h))" : "\(appName) did not let its window move", ok1 || ok2)
+    }
+
+    /// {"drag": [x1, y1, x2, y2]} in picture pixels: a real mouse drag inside the window (it moves the pointer).
+    /// For what has no menu command: dragging a file, a slider, a selection. The drop point is held to the same rules
+    /// as a press: dropping on Trash, Delete or Send waits for the person's yes.
+    func drag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) -> (String, Bool) {
+        if live.isEmpty { reread() }
+        guard frame.width > 0 else { return ("the app has no window open", false) }
+        let a = CGPoint(x: frame.minX + x1 / scale, y: frame.minY + y1 / scale), b = CGPoint(x: frame.minX + x2 / scale, y: frame.minY + y2 / scale)
+        guard frame.contains(a), frame.contains(b) else { return ("a drag must start and end inside the window; nothing was dragged", false) }
+        for (pt, name) in [(CGPoint(x: x1, y: y1), "start"), (CGPoint(x: x2, y: y2), "drop")] {
+            if let hit = live.filter({ $0.rect.contains(pt) }).min(by: { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }) {
+                if hit.secure { return ("Refused: the \(name) point is on a password field.", false) }
+                if name == "drop", needsPerson(hit.label), let why = askOrRefuse("Drop onto \u{201C}\(clip(hit.label, 40))\u{201D}", at: screenCenter(hit.el), label: hit.label) { return (why, false) }
+            }
+        }
+        wake(pid)
+        guard frontAt(a) else { return ("another window is on top of that spot and \(appName) could not be brought forward; nothing was dragged", false) }
+        let src = CGEventSource(stateID: .hidSystemState)
+        func post(_ t: CGEventType, _ p: CGPoint) { CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap) }
+        post(.mouseMoved, a); usleep(40_000)
+        post(.leftMouseDown, a); usleep(120_000)
+        for i in 1...12 { let f = CGFloat(i) / 12; post(.leftMouseDragged, CGPoint(x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f)); usleep(25_000) }
+        usleep(120_000); post(.leftMouseUp, b)
+        log("drag", ["from": [x1, y1], "to": [x2, y2]])
+        live = []
+        return ("dragged from (\(Int(x1)), \(Int(y1))) to (\(Int(x2)), \(Int(y2)))", true)
+    }
+
+    /// {"open": "https://bbc.co.uk" | "~/Documents/notes.txt" | "Safari"}: a website (in the app in use when it is a
+    /// browser, else the default one), a file or folder (in its usual app), or an app. Terminals and password managers stay closed.
+    func open(_ what: String) -> (String, Bool) {
+        var w = what.trimmingCharacters(in: .whitespaces)
+        var args: [String] = []
+        let looksWeb = w.hasPrefix("http") || (!w.contains(" ") && !w.hasPrefix("/") && !w.hasPrefix("~") && w.contains(".") && !w.lowercased().hasSuffix(".app"))
+        if looksWeb {
+            if !w.hasPrefix("http") { w = "https://" + w }
+            let browsers = ["google chrome", "safari", "arc", "firefox", "microsoft edge", "brave browser", "opera", "vivaldi", "orion", "zen"]
+            // In another app (TextEdit, say) with a browser among the chosen apps: the website goes to that browser,
+            // not to the Mac's default one, which may be a browser (or a window) the person never chose.
+            if !shared.isEmpty, !browsers.contains(appName.lowercased()),
+               let b = shared.first(where: { browsers.contains($0.name.lowercased()) }) {
+                if let why = useApp(b.name) { return (why, false) }
+            }
+            if !shared.isEmpty, browsers.contains(appName.lowercased()), pid > 0 {
+                // In the browser window in use, by its own keys: `open -a` would hand it to whichever copy of the
+                // browser macOS picks, which may be another window or profile than the one shared.
+                _ = key("cmd+t"); usleep(350_000)
+                guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return ("could not reach the address bar", false) }
+                let ok = AXUIElementSetAttributeValue(f as! AXUIElement, kAXValueAttribute as CFString, w as CFTypeRef) == .success
+                usleep(60_000); _ = key("return")
+                log("open", ["what": w, "how": "address bar", "ok": ok]); live = []
+                return ok ? ("opened \(w) in a new tab", true) : ("could not type the address", false)
+            }
+            args = [w]
+        } else if w.hasPrefix("/") || w.hasPrefix("~") {
+            w = ((w as NSString).expandingTildeInPath as NSString).resolvingSymlinksInPath
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: w, isDirectory: &isDir) else { return ("no file or folder at \(w)", false) }
+            let ext = (w as NSString).pathExtension.lowercased()
+            // An app by its path goes through the same rules as an app by its name (never terminals or password
+            // managers; with a list, only the chosen apps).
+            if ext == "app" {
+                let name = Bundle(path: w)?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? ((w as NSString).lastPathComponent as NSString).deletingPathExtension
+                return open(name)
+            }
+            // Never a program or a script: opening one runs it (a .command file runs in Terminal).
+            let runs: Set<String> = ["command", "sh", "zsh", "bash", "csh", "tcsh", "ksh", "fish", "tool", "terminal", "workflow", "scpt",
+                                     "scptd", "applescript", "py", "rb", "pl", "php", "js", "jar", "pkg", "mpkg", "dmg", "action",
+                                     "osax", "prefpane", "bundle", "plugin", "kext", "webloc", "inetloc", "fileloc", "url"]
+            if runs.contains(ext) || (!isDir.boolValue && FileManager.default.isExecutableFile(atPath: w)) {
+                log("open", ["what": w, "refused": "runs"])
+                return ("Refused: opening \((w as NSString).lastPathComponent) would run it. Wilco opens documents, folders, websites and apps, never programs or scripts.", false)
+            }
+            args = [w]
+        } else {
+            if neverApp(w) { return ("Refused: Wilco never opens \(w) (terminals and password managers are the person's alone).", false) }
+            if !anyApp && !shared.contains(where: { $0.name.lowercased() == w.lowercased() }) { return ("Refused: \(w) is not one of the apps the person chose.", false) }
+            if let why = useApp(w) { return (why, false) }
+            return ("opened \(appName)", true)
+        }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = args
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit() } catch { return ("could not open \(what)", false) }
+        log("open", ["what": what, "ok": p.terminationStatus == 0])
+        live = []
+        return p.terminationStatus == 0 ? ("opened \(w)", true) : ("could not open \(what)", false)
+    }
+    /// {"volume": "up" | "down" | "mute" | "unmute" | 0-100}
+    func volume(_ v: String) -> (String, Bool) {
+        let l = v.lowercased()
+        let script: String
+        switch l {
+        case "up": script = "set volume output volume ((output volume of (get volume settings)) + 12)"
+        case "down": script = "set volume output volume ((output volume of (get volume settings)) - 12)"
+        case "mute": script = "set volume with output muted"
+        case "unmute": script = "set volume without output muted"
+        default:
+            guard let n = Int(l.filter(\.isNumber)) else { return ("volume takes up, down, mute, unmute or a number 0-100", false) }
+            script = "set volume output volume \(min(max(n, 0), 100))"
+        }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript"); p.arguments = ["-e", script]
+        try? p.run(); p.waitUntilExit()
+        log("volume", ["to": l, "ok": p.terminationStatus == 0])
+        return p.terminationStatus == 0 ? ("volume \(l)", true) : ("could not change the volume", false)
+    }
+
+    /// Where a right-click or double-click goes: [x, y] in picture pixels, or a label / id from the list.
+    func pointOf(_ v: Any?) -> (CGPoint?, String, String?) {
+        func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
+        if live.isEmpty { reread() }
+        if let a = v as? [Any], a.count == 2, let x = num(a[0]), let y = num(a[1]) {
+            let pt = CGPoint(x: frame.minX + x / scale, y: frame.minY + y / scale)
+            guard frame.contains(pt) else { return (nil, "", "that point is outside the app's window") }
+            let hit = live.filter { $0.rect.contains(CGPoint(x: x, y: y)) }.min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
+            if hit?.secure == true { return (nil, "", "Refused: that point is on a password field.") }
+            return (pt, hit?.label ?? "(\(Int(x)), \(Int(y)))", nil)
+        }
+        let (it, why) = find(v)
+        guard let item = it, let c = screenCenter(item.el) else { return (nil, "", why ?? "no such element") }
+        if item.secure { return (nil, "", "Refused: \"\(item.label)\" is a password field.") }
+        return (CGPoint(x: c[0], y: c[1]), item.label, nil)
+    }
+    /// A real mouse event lands on whatever window is on top at that point, so before one is sent the app is brought
+    /// to the front (through accessibility, which works from the background) and the point is checked to be its own.
+    /// Keys go to the app in front: macOS drops most key presses sent to an app behind others, and its menus grey
+    /// out (18 Dec: typing "hello world" into a background TextEdit gave "he", and Select All and Undo did nothing).
+    /// So before keys or a menu choice, the app the person is working in comes to the front, as it would for them.
+    @discardableResult
+    func keyboardHere() -> Bool {
+        // Asked of Accessibility, not NSWorkspace: a command-line run has no run loop, so NSWorkspace never sees
+        // the change (18 Dec: TextEdit came to the front but the wait ran out, and the keys went too soon).
+        func frontPid() -> pid_t? {
+            guard let f = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) else { return nil }
+            var p: pid_t = 0
+            return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
+        }
+        if frontPid() == pid { return true }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let t = targetWindow(pid: pid) { AXUIElementPerformAction(t.ax, kAXRaiseAction as CFString) }
+        for _ in 0..<12 { usleep(50_000); if frontPid() == pid { usleep(120_000); return true } }
+        log("keyboard", ["front": false])
+        return false
+    }
+    func frontAt(_ at: CGPoint) -> Bool {
+        func owner() -> pid_t? {
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+            for w in list where (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 {
+                if let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b), r.contains(at) {
+                    return (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+                }
+            }
+            return nil
+        }
+        if owner() == pid { return true }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let t = targetWindow(pid: pid) { AXUIElementPerformAction(t.ax, kAXRaiseAction as CFString) }
+        for _ in 0..<10 { usleep(50_000); if owner() == pid { return true } }
+        return false
+    }
+    func mouse(_ at: CGPoint, right: Bool, clicks: Int) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        let (dn, up): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(30_000)
+        for n in 1...clicks {
+            for t in [dn, up] {
+                let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: at, mouseButton: right ? .right : .left)
+                e?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
+                e?.post(tap: .cghidEventTap); usleep(15_000)
+            }
+            usleep(40_000)
+        }
+    }
+    /// An open right-click (context) menu of the app, if any: its commands, so the next step can choose one by name.
+    var lastRightClick: CGPoint?
+    func openContextMenu() -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        for k in (attr(app, kAXChildrenAttribute) as? [AXUIElement]) ?? [] where str(k, kAXRoleAttribute) == "AXMenu" { return k }
+        // Most apps do not list an open right-click menu; it is found by the spot it opened at, next to the pointer.
+        guard let at = lastRightClick else { return nil }
+        let sw = AXUIElementCreateSystemWide()
+        for (dx, dy) in [(30.0, 14.0), (30.0, -14.0), (-30.0, 14.0), (-30.0, -14.0), (60.0, 40.0), (60.0, -40.0)] {
+            var el: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(sw, Float(at.x + dx), Float(at.y + dy), &el) == .success, var cur = el else { continue }
+            var owner: pid_t = 0; AXUIElementGetPid(cur, &owner)
+            guard owner == pid else { continue }
+            for _ in 0..<4 {
+                if str(cur, kAXRoleAttribute) == "AXMenu" { return cur }
+                guard let up = attr(cur, kAXParentAttribute) else { break }
+                cur = up as! AXUIElement
+            }
+        }
+        return nil
+    }
+    func menuTitles(_ m: AXUIElement) -> [String] {
+        ((attr(m, kAXChildrenAttribute) as? [AXUIElement]) ?? []).compactMap { str($0, kAXTitleAttribute) }.filter { !$0.isEmpty }
+    }
+    /// {"right_click": "Clip 1" | [x, y]}: opens the right-click menu and lists its commands; choose one with menu.
+    func rightClick(_ v: Any?) -> (String, Bool) {
+        let (pt, label, why) = pointOf(v)
+        guard let at = pt else { return (why ?? "nowhere to right-click", false) }
+        guard frontAt(at) else { return ("another window is on top of that spot and \(appName) could not be brought forward; nothing was clicked", false) }
+        mouse(at, right: true, clicks: 1)
+        lastRightClick = at
+        usleep(300_000)
+        log("right_click", ["on": label])
+        if let m = openContextMenu() {
+            return ("right-clicked \(label); its menu has: " + menuTitles(m).prefix(40).joined(separator: " | ") + ". Choose one with a menu step, or key escape to close it.", true)
+        }
+        return ("right-clicked \(label) (no menu showed; look to see what happened)", true)
+    }
+    /// {"double_click": "report.pdf" | [x, y]}: opens a file, selects a word, edits a clip.
+    func doubleClick(_ v: Any?) -> (String, Bool) {
+        let (pt, label, why) = pointOf(v)
+        guard let at = pt else { return (why ?? "nowhere to double-click", false) }
+        if needsPerson(label), let w = askOrRefuse("Double-click \u{201C}\(clip(label, 40))\u{201D}", at: [Double(at.x), Double(at.y)], label: label) { return (w, false) }
+        guard frontAt(at) else { return ("another window is on top of that spot and \(appName) could not be brought forward; nothing was clicked", false) }
+        mouse(at, right: false, clicks: 2)
+        log("double_click", ["on": label]); live = []
+        return ("double-clicked \(label)", true)
+    }
+    /// {"text": "00:15:15:00"} with no field: typed key by key into whatever has the keyboard now (a timecode box, a
+    /// value just clicked, a dialog). Never into a password field.
+    func typeHere(_ text: String, focusWaitMs: Int? = nil) -> (String, Bool) {
+        if let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
+            let el = f as! AXUIElement
+            if str(el, kAXRoleAttribute) == "AXSecureTextField" || str(el, kAXSubroleAttribute) == "AXSecureTextField" {
+                return ("Refused: the box with the keyboard is a password field. The person types passwords themselves.", false)
+            }
+        }
+        keyboardHere()
+        typeKeys(text)
+        var info: [String: Any] = ["where": "focused", "chars": text.count]
+        if let w = focusWaitMs { info["focus_wait_ms"] = w }
+        log("type", info)
+        return ("typed \(text.count) characters where the keyboard is", true)
+    }
+
     /// {"press": ["1", "2", "Multiply"]} is the same as three press steps.
     func run(_ given: [[String: Any]]) -> (String, Bool) {
         var steps: [[String: Any]] = []
+        // A shortcut that opens a box (cmd+f, cmd+l, cmd+k...) moves the keyboard a moment later. Text typed before
+        // the box has it loses its first letters (19 Dec: Chrome's Find got "ic" for "garlic", typed 45 ms after
+        // cmd+f). So text after such a key waits until the keyboard has moved, at most 600 ms.
+        var focusBeforeKey: AXUIElement? = nil
+        var awaitFocus = false
+        func focused() -> AXUIElement? {
+            guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return nil }
+            return (f as! AXUIElement)
+        }
+        func movesFocus(_ name: String) -> Bool {
+            let parts = name.lowercased().replacingOccurrences(of: " ", with: "").split(separator: "+").map(String.init)
+            guard parts.count > 1, parts.contains("cmd") || parts.contains("command") else { return false }
+            // Editing and moving keys stay in the same box.
+            return !["a", "c", "x", "v", "z", "b", "i", "u", "left", "right", "up", "down", "backspace", "delete"].contains(parts.last!)
+        }
+        func waitForFocusMove() -> Int {
+            let start = Date()
+            for _ in 0..<40 {
+                if let now = focused(), focusBeforeKey == nil || !CFEqual(now, focusBeforeKey!) {
+                    usleep(30_000)
+                    return Int(Date().timeIntervalSince(start) * 1000)
+                }
+                usleep(15_000)
+            }
+            return Int(Date().timeIntervalSince(start) * 1000)
+        }
         for st in given {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
@@ -580,15 +1141,32 @@ final class Session {
             if stopped() { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
+            var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
             if st["press"] != nil { r = press(st["press"]) }
             else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? "") }
-            else if let k = st["key"] as? String { r = key(k); pause = max(pause, 40_000); async = true }
+            else if let t = st["text"] as? String {
+                let waited = awaitFocus ? waitForFocusMove() : nil
+                r = typeHere(t, focusWaitMs: waited); pause = max(pause, 40_000); async = true
+            }
+            else if st["right_click"] != nil { r = rightClick(st["right_click"]) }
+            else if st["double_click"] != nil { r = doubleClick(st["double_click"]); pause = max(pause, 150_000); async = true }
+            else if let k = st["key"] as? String {
+                let before = movesFocus(k) ? focused() : nil
+                r = key(k); pause = max(pause, 40_000); async = true
+                if r.1 && movesFocus(k) { focusBeforeKey = before; armed = true }
+            }
             else if let c = st["click"] as? [Any], c.count == 2, let x = num(c[0]), let y = num(c[1]) { r = click(x, y); pause = max(pause, 40_000); async = true }
             else if let d = st["scroll"] as? String { r = scroll(d); pause = max(pause, 60_000); async = true }
+            else if let o = st["open"] as? String { r = open(o); pause = max(pause, 400_000); async = true }
+            else if let v = st["volume"] { r = volume("\(v)") }
+            else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000) }
+            else if let w = st["window"] as? String { r = window(w); pause = max(pause, 150_000) }
+            else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
             else if let w = num(st["wait"]) { usleep(UInt32(min(max(w, 0), 3000)) * 1000); r = ("waited", true); pause = 0 }
-            else { r = ("step \(i + 1) is not one of press, type, key, click, scroll, wait", false) }
+            else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
+            if st["wait"] == nil { awaitFocus = armed }
             usleep(pause)
         }
         settle(async: async)
@@ -620,10 +1198,17 @@ let stepSchema: [String: Any] = [
         "press": ["anyOf": [["type": "string"], ["type": "array", "items": ["type": "string"]]],
                   "description": "The usual way to use a button, link, checkbox, tab or menu item: its exact label (\"Save\", \"7\", \"Go to page two\"), or its id (\"e14\") where a label repeats. A list presses several in order: [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]"],
         "type": ["type": "string", "description": "The field to put text in, by label or id (give text too)"],
-        "text": ["type": "string"],
-        "key": ["type": "string", "description": "return, tab, escape, space, delete, up, down, left, right, pageup, pagedown, cmd+l, cmd+t, cmd+f, cmd+a, cmd+r, cmd+[ (back), cmd+] (forward), ctrl+tab (next tab), ctrl+shift+tab (previous tab), cmd+1 to cmd+9 (that tab)"],
+        "text": ["type": "string", "description": "With type: what to put in that field. Alone: typed key by key wherever the keyboard is now (after a click on a box, in a dialog, a timecode)"],
+        "key": ["type": "string", "description": "Any key or shortcut: return, tab, escape, space, delete, arrows, pageup, f1-f12, letters, with cmd/ctrl/option/shift: cmd+t, ctrl+cmd+f, option+left, cmd+shift+]. Quit, close, send and delete shortcuts ask the person first"],
         "click": ["type": "array", "items": ["type": "number"], "description": "[x, y] in picture pixels. Last resort, only for something you can see in the picture that has no line in the element list. Never click a thing that has a label: press it"],
         "scroll": ["type": "string", "enum": ["down", "up"]],
+        "menu": ["type": "string", "description": "A command from the app's menu bar, by its name or path: \"Move Tab to New Window\", \"View > Zoom In\", \"Format > Font > Bold\". Most things done by dragging or right-clicking have a menu command: try this first"],
+        "window": ["type": "string", "enum": ["left", "right", "fill", "center", "next display", "full screen", "exit full screen", "minimize"], "description": "Move or size the app's front window: half the screen, fill the screen, macOS full screen, or onto the next display (monitor)"],
+        "right_click": ["description": "A label, id or [x, y] in picture pixels: opens its right-click menu and lists the commands; then choose one with menu"],
+        "double_click": ["description": "A label, id or [x, y] in picture pixels"],
+        "open": ["type": "string", "description": "A website (bbc.co.uk), a file or folder (~/Documents/report.pdf), or an app by name"],
+        "volume": ["type": "string", "description": "up, down, mute, unmute, or 0-100"],
+        "drag": ["type": "array", "items": ["type": "number"], "description": "[x1, y1, x2, y2] in picture pixels: a real mouse drag inside the window. Only when no menu command does it"],
         "wait": ["type": "integer", "description": "milliseconds"],
     ],
 ]
@@ -930,7 +1515,7 @@ let confirmFile = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).
 let answerFile = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).appendingPathComponent("vd-answer-" + overlayId)
 let confirmOn = !overlayId.isEmpty && ProcessInfo.processInfo.environment["VD_CONFIRM"] != "0"
 let confirmWait = ProcessInfo.processInfo.environment["VD_CONFIRM_S"].flatMap { Double($0) } ?? 25
-enum Answer: String { case yes, no, timeout, stopped }
+enum Answer: String { case yes, no, timeout, stopped, movedOn = "moved" }
 /// VD_YES=named: the yes has to name the action ("yes, delete"), so a stray "yes" in the room can't approve it.
 let yesNamed = ProcessInfo.processInfo.environment["VD_YES"] == "named"
 func riskyWord(_ s: String) -> String {
@@ -951,7 +1536,7 @@ func askPerson(_ question: String, at: [Double]?) -> Answer {
         if stopped() { return .stopped }
         if let s = try? String(contentsOfFile: answerFile, encoding: .utf8) {
             let p = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
-            if p.count == 2, p[0] == nonce { return p[1] == "yes" ? .yes : .no }
+            if p.count == 2, p[0] == nonce { return p[1] == "yes" ? .yes : p[1] == "moved" ? .movedOn : .no }
         }
         usleep(50_000)
     }
@@ -1606,6 +2191,39 @@ case "do":
     // --no-look: a key or a page change needs no read-back (Chrome's full list costs about a second).
     if !CommandLine.arguments.contains("--no-look"), let (text, _) = s.look() { print(text) }
     exit(good ? 0 : 1)
+case "own-click":
+    // The person's own click, said out loud ("click I am human"), for the checks that ask whether a person is there.
+    // The agent never ticks those itself, and this is not one of its tools: only Wilco's listening runs it, straight
+    // from the person's own words. It moves the real pointer and clicks, as Apple's Voice Control does.
+    //   vd own-click --app A [--pid P=Name] [--any] --label "I am human" [--log f]
+    guard AXIsProcessTrusted() else { print("no Accessibility permission"); exit(3) }
+    guard let said = opt("--label"), humanCheck(said) else { print("Only for a box that asks whether you are a person."); exit(2) }
+    let s = Session(shared: sharedArgs(), logPath: opt("--log"))
+    var names = s.shared.map(\.name)
+    if let f = NSWorkspace.shared.frontmostApplication?.localizedName, anyApp, !names.contains(f) { names.insert(f, at: 0) }
+    let want = said.lowercased()
+    for name in names {
+        if name.lowercased() != s.appName.lowercased() || s.pid <= 0, s.useApp(name) != nil { continue }
+        s.reread()
+        let usable = s.live.filter { !$0.secure }
+        // The box itself, by its own words; else the words beside it, and the checkbox or button nearest to them.
+        var hit = usable.first { ["checkbox", "button", "switch", "radio"].contains($0.role) && humanCheck($0.label) }
+        if hit == nil, let words = usable.first(where: { humanCheck($0.label) && ($0.label.lowercased().contains(want) || want.contains($0.label.lowercased())) }) {
+            let near = usable.filter { ["checkbox", "button"].contains($0.role) }
+                .min { hypot($0.rect.midX - words.rect.midX, $0.rect.midY - words.rect.midY) < hypot($1.rect.midX - words.rect.midX, $1.rect.midY - words.rect.midY) }
+            if let n = near, hypot(n.rect.midX - words.rect.midX, n.rect.midY - words.rect.midY) < 400 * s.scale { hit = n } else { hit = words }
+        }
+        guard let it = hit, let c = screenCenter(it.el) else { continue }
+        let pt = CGPoint(x: c[0], y: c[1])
+        tellOverlay(["point": c, "press": true])
+        guard s.frontAt(pt) else { print("The box is covered by another window."); exit(1) }
+        s.mouse(pt, right: false, clicks: 1)
+        s.log("own_click", ["said": said, "label": it.label, "role": it.role, "app": s.appName])
+        print("clicked \"\(it.label)\" in \(s.appName)")
+        exit(0)
+    }
+    print("No box asking whether you are a person was found.")
+    exit(1)
 case "mcp":
     guard AXIsProcessTrusted() else { FileHandle.standardError.write("no Accessibility permission\n".data(using: .utf8)!); exit(3) }
     runMCP(Session(shared: sharedArgs(), logPath: opt("--log")))
