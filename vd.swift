@@ -389,8 +389,19 @@ final class Session {
         current = i
         items = []
         live = []
-        log("use_app", ["asked": name])
+        // Switching to an app brings it to the front, the way it would for the person (20 Dec: "open Spotify" read the
+        // window but left it behind the others, and Colin had to click it himself, which is the thing Wilco is for).
+        let front = keyboardHere() || reopenInFront(shared[i].name)
+        log("use_app", ["asked": name, "front": front])
         return nil
+    }
+    /// For an app whose window did not come forward (no window open, or it sits on another Space): ask macOS to open
+    /// it in front, which brings up a window the way clicking its Dock icon does.
+    func reopenInFront(_ name: String) -> Bool {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-a", name]
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        try? p.run(); p.waitUntilExit()
+        return keyboardHere()
     }
     /// (text, jpeg). The picture is that one window; nothing else on the screen is captured.
     func look() -> (String, Data?)? {
@@ -1257,7 +1268,7 @@ let toolList: [[String: Any]] = [
         "app": ["type": "string", "description": "Optional: a shared app to switch to first, so switching and the steps are one call (no use_app needed when you already know its labels)"],
         "steps": ["type": "array", "items": stepSchema]], "required": ["steps"]]],
     ["name": "use_app",
-     "description": anyApp ? "Switch to any app on this Mac by its name (it is opened if needed) and see it. Terminals and password managers are refused." : "Switch to another app the person shared (it is opened if needed) and see it. Only apps on the shared list work.",
+     "description": anyApp ? "Switch to any app on this Mac by its name: it is opened if needed and brought to the front, and you see it. Terminals and password managers are refused." : "Switch to another app the person shared: it is opened if needed and brought to the front, and you see it. Only apps on the shared list work.",
      "inputSchema": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"]]],
 ]
 let serverInstructions =
