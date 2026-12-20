@@ -209,6 +209,35 @@ git clone https://github.com/StopBanning/wilco.git && cd wilco
 ./make-app.sh    # dist/Wilco.app and dist/Wilco.zip
 ```
 
+### Trying Codex from the terminal
+
+Claude remains the default. After building, with Codex CLI 0.179.0 signed in to ChatGPT, try
+`VD_ENGINE=codex ./listen.sh Calculator`. Press Enter to listen. The prototype uses a warm
+`gpt-6.2-sol` thread at low effort on the standard tier. Set `VD_CODEX_MODEL` to change the model.
+The menu bar setup still targets Claude.
+
+Codex replies default to text (`VD_REPLY_VOICE=off`). To hear ChatGPT speak, point `VD_ELECTRON`
+at an existing Electron executable and run
+`VD_ENGINE=codex VD_REPLY_VOICE=chatgpt ./listen.sh Calculator`. VoiceOver takes priority.
+With speech enabled, Codex can propose a short `say` reply in the final `do` call. Wilco strips
+it before calling the screen tool. Early speech requires a successful batch and evidence in
+the returned window. For typing, the named field (or Find after Cmd+F) must contain exactly
+the requested text. A bare number must match the only distinct numeric value shown by a
+field or text element. For a press alone, an ambiguous result or an unsupported phrase,
+Wilco waits for the first sentence of the final answer. Once a reply is queued, no more
+tools can run in that turn. A failed or refused action gets a fixed spoken failure message.
+The full Codex reply stays on screen even if the experimental voice connection fails.
+Verify numbers and questions before relying on speech. Run `python3 tests/test_codex.py` offline
+to test streaming, voice restrictions and confirmation.
+
+In this mode Codex receives the transcript and shared app content, including screenshots.
+Speech sends short replies, including instant answers and confirmation questions, to a separate
+Codex voice session. Realtime cannot use Codex's explicit isolation. Wilco disables shell, apps,
+plugins and configured MCP servers there, checks for a read-only thread without environments,
+interrupts unexpected voice turns and rejects all voice tool requests. Codex can still expose
+built-ins such as its clock. Electron handles the audio connection with a silent input.
+The microphone stays local. Timing logs can include transcripts under `run/`.
+
 ## Status
 
 Early. Tested by us on Calculator, Chrome and web pages, not yet by the people it is made for. If you rely on voice

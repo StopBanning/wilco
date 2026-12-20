@@ -4,6 +4,7 @@
 //   vd look --pid P [--out f.jpg]    print one app's window as a numbered element list (and save its picture)
 //   vd mcp  --app A [--app B] [--pid P=Name] [--log f.jsonl]
 //                                    serve look / do / use_app over MCP (stdio), scoped to the apps the person shared
+//                                    --trace-find adds step timings and the Find field value to that local log
 //   vd fixture --state f.json        a throwaway test window with two Save buttons; writes what was pressed
 //   vd overlay --id X                the pill at the top of the screen and the written answer (no speech)
 //   vd show --id X --status "..."    tell that pill what to show (see "show" below)
@@ -272,7 +273,48 @@ func neverApp(_ name: String) -> Bool { neverApps.contains(name.lowercased()) } 
 let stepPause = UInt32(ProcessInfo.processInfo.environment["VD_STEP_MS"].flatMap { Double($0) } ?? 12) * 1000
 let fixedSettle = UInt32(ProcessInfo.processInfo.environment["VD_SETTLE_MS"].flatMap { Double($0) } ?? 0) * 1000
 
+// Opt-in MCP diagnostic for the local Find experiment. Buffer one do until its
+// own window report is ready. No extra AX reads or file writes between steps.
+final class DoTrace {
+    static func ms() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }
+    private let origin = ms()
+    private var keyEnd: Double?
+    private var keyPosted: Double?
+    private var step: [String: Any] = [:]
+    private var steps: [[String: Any]] = []
+    private var findValue: String?
+
+    func begin(_ action: [String: Any]) {
+        let start = Self.ms()
+        step = ["start_ms": start - origin, "fields": action.keys.sorted()]
+        if action["text"] != nil, let end = keyEnd {
+            step["key_to_text_ms"] = start - end
+        }
+    }
+    func focus(_ front: Bool?) {
+        if let front { step["front"] = front }
+    }
+    func postedKey() { keyPosted = Self.ms() }
+    func typing() {
+        if let posted = keyPosted { step["post_to_type_ms"] = Self.ms() - posted }
+    }
+    func end(_ action: [String: Any], ok: Bool) {
+        let end = Self.ms()
+        step["end_ms"] = end - origin
+        step["ok"] = ok
+        steps.append(step)
+        if action["key"] != nil { keyEnd = end }
+        else if action["wait"] == nil { keyEnd = nil; keyPosted = nil }
+    }
+    func window(_ shown: [Item]) {
+        let fields = shown.filter { !$0.secure && $0.role == "field" && $0.label == "Find" }
+        if fields.count == 1 { findValue = fields[0].value.map { String($0.prefix(120)) } }
+    }
+    var report: [String: Any] { ["steps": steps, "find_value": findValue as Any? ?? NSNull()] }
+}
+
 final class Session {
+    var trace: DoTrace?
     var shared: [Shared]
     var current = 0
     var items: [Item] = []  // the list the agent was last shown: ids mean these
@@ -427,6 +469,7 @@ final class Session {
         }
         text += shown.map { $0.line(showId: $0.role != "text" && ($0.label.isEmpty || count[$0.label.lowercased(), default: 0] > 1)) }.joined(separator: "\n")
         if items.count >= walkLimit || lastWalkCut { text += "\n(The list stops here; scroll to see more of the page.)" }
+        trace?.window(shown)
         log("look", ["elements": items.count, "picture_bytes": jpeg?.count ?? 0, "window": t.title,
                      "walk_ms": Int(t1.timeIntervalSince(t0) * 1000), "capture_ms": Int(t2.timeIntervalSince(t1) * 1000)])
         return (text, jpeg)
@@ -529,6 +572,7 @@ final class Session {
         return (ok ? "pressed \"\(item.label)\"" : "the app did not accept a press on \"\(item.label)\"", ok)
     }
     func typeKeys(_ text: String) {
+        trace?.typing()
         for ch in text {
             var u = Array(String(ch).utf16)
             for down in [true, false] {
@@ -685,6 +729,7 @@ final class Session {
             e?.flags = flags
             e?.postToPid(pid)
         }
+        trace?.postedKey()
         log("key", ["key": canon])
         return ("key \(canon)", true)
     }
@@ -996,7 +1041,9 @@ final class Session {
             var p: pid_t = 0
             return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
         }
-        if frontPid() == pid { return true }
+        let front = frontPid()
+        trace?.focus(front.map { $0 == pid })
+        if front == pid { return true }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if let t = targetWindow(pid: pid) { AXUIElementPerformAction(t.ax, kAXRaiseAction as CFString) }
@@ -1142,6 +1189,7 @@ final class Session {
             var r: (String, Bool)
             var pause: UInt32 = stepPause
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
+            trace?.begin(st)
             if st["press"] != nil { r = press(st["press"]) }
             else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? "") }
             else if let t = st["text"] as? String {
@@ -1164,6 +1212,7 @@ final class Session {
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
             else if let w = num(st["wait"]) { usleep(UInt32(min(max(w, 0), 3000)) * 1000); r = ("waited", true); pause = 0 }
             else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
+            trace?.end(st, ok: r.1)
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
             if st["wait"] == nil { awaitFocus = armed }
@@ -1275,6 +1324,10 @@ func runMCP(_ s: Session) {
                 if s.shared.isEmpty && ((a["app"] as? String) ?? "").isEmpty { content.append(["type": "text", "text": "Say which app: give do an app's name. Nothing was done."]); isError = true; break }
                 if let app = a["app"] as? String, !app.isEmpty, app.lowercased() != s.appName.lowercased() {
                     if let why = s.useApp(app) { content.append(["type": "text", "text": why + " Nothing was done."]); isError = true; break }
+                }
+                if args.contains("--trace-find") { s.trace = DoTrace() }
+                defer {
+                    if let trace = s.trace { s.log("do", trace.report); s.trace = nil }
                 }
                 let (report, good) = s.run(steps)
                 if CommandLine.arguments.contains("--do-text-only"), let (text, _) = s.look() {
