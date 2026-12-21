@@ -5,7 +5,8 @@ name: Windows
 
 on:
   push:
-    branches: [windows]
+    branches: [main]
+    paths: ['windows/**', '*.ps1', 'plat.py', 'hear.py', 'instant.py', '.github/workflows/windows.yml']
   pull_request:
     paths: ['windows/**', '*.ps1', 'plat.py', 'hear.py', 'instant.py', '.github/workflows/windows.yml']
   workflow_dispatch:

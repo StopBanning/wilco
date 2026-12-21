@@ -162,8 +162,8 @@ tested" list below is covered, apart from what is named here.
 
 ## How to try it on a PC (exact steps)
 
-Until it is merged, Windows is on the `windows` branch of github.com/StopBanning/wilco: download that branch as a zip,
-or `git clone -b windows https://github.com/StopBanning/wilco`.
+Windows is on `main` of github.com/StopBanning/wilco: download it as a zip, or
+`git clone https://github.com/StopBanning/wilco`.
 
 **1. Install, once.**
 - **Rust:** the rustup installer from <https://rustup.rs>, with the MSVC toolchain. If asked, also install Visual
