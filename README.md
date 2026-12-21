@@ -9,6 +9,7 @@
 <a href="https://github.com/StopBanning/wilco/releases/latest"><img src="https://img.shields.io/github/v/release/StopBanning/wilco?label=download&color=2ea043" alt="Latest release"></a>
 <img src="https://img.shields.io/badge/macOS-15%2B-blue" alt="macOS 15 or later">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT licence"></a>
+<a href="https://www.opensourcealternatives.to"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives" height="20"></a>
 </p>
 
 <p align="center">
