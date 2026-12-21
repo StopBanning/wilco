@@ -169,16 +169,19 @@ tested" list below is covered, apart from what is named here.
   longer have the recognizer this uses; `Wilco.exe --check` says so. Then use Larynx (see "Not done yet").
 
 **2. Get Wilco: the ready-built download (no Rust needed).**
-GitHub's Windows runner builds and checks Wilco on every change to the Windows parts, and keeps the result for 30
-days. Open the newest green run of the
-[Windows workflow](https://github.com/StopBanning/wilco/actions/workflows/windows.yml?query=branch%3Amain+is%3Asuccess),
-scroll to **Artifacts** and download **Wilco-windows-…** (you need to be signed in to GitHub). Unzip it into a folder
-of your own, such as Documents\Wilco (not Program Files: Wilco keeps its `run` folder next to itself). Then:
+Download **[Wilco-windows-preview.zip](https://github.com/StopBanning/wilco/releases/download/windows-preview/Wilco-windows-preview.zip)**
+from the [preview release](https://github.com/StopBanning/wilco/releases/tag/windows-preview) (no sign-in needed).
+Unzip it into a folder of your own, such as Documents\Wilco (not Program Files: Wilco keeps its `run` folder next to
+itself). Then:
 - `Wilco.exe` is not signed yet, so the first time Windows says **"Windows protected your PC"**. Choose **More info**,
   then **Run anyway**. You only do this once. (This is the Windows twin of the Mac's "Open Anyway".)
 - If PowerShell refuses the scripts as downloaded from the internet, run this once in that folder:
   `Get-ChildItem -Recurse | Unblock-File`.
 - `VERSION.txt` says which commit it was built from.
+- Want something newer than the preview? GitHub's Windows runner builds and checks Wilco on every change to the Windows
+  parts and keeps each result for 30 days: open the newest green run of the
+  [Windows workflow](https://github.com/StopBanning/wilco/actions/workflows/windows.yml?query=branch%3Amain+is%3Asuccess),
+  scroll to **Artifacts** and download **Wilco-windows-…** (that one needs you to be signed in to GitHub).
 
 **Or build it yourself** (needs Rust: the rustup installer from <https://rustup.rs>, with the MSVC toolchain, and
 Visual Studio Build Tools with "Desktop development with C++"). Get the code with
