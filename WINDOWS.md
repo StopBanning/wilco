@@ -157,31 +157,42 @@ tested" list below is covered, apart from what is named here.
   can talk over Narrator.
 - `vd fixture`, the Mac's test window, has no Windows version.
 - The JPEG quality setting (`VD_JPEG_Q`) is not used yet.
-- There is no installer. For now the exes and scripts sit in one folder; the step after is a zip or MSIX.
+- There is no installer yet: the download is a folder of exes and scripts (see below). The step after is MSIX.
 - `larynx serve` for Windows, in the Larynx repo. Once it exists, stt.ps1 is only a fallback.
 
 ## How to try it on a PC (exact steps)
 
-Windows is on `main` of github.com/StopBanning/wilco: download it as a zip, or
-`git clone https://github.com/StopBanning/wilco`.
-
 **1. Install, once.**
-- **Rust:** the rustup installer from <https://rustup.rs>, with the MSVC toolchain. If asked, also install Visual
-  Studio Build Tools with "Desktop development with C++".
 - **Python 3:** from python.org, with "py launcher" ticked.
 - **Claude Code:** run `irm https://claude.ai/install.ps1 | iex` in PowerShell, then run `claude` once to sign in.
-- **Speech:** in Settings > Time & language > Speech, install your language's speech pack.
+- **Speech:** in Settings > Time & language > Speech, install your language's speech pack. Windows 11 24H2 may no
+  longer have the recognizer this uses; `Wilco.exe --check` says so. Then use Larynx (see "Not done yet").
 
-**2. Build** (in Windows PowerShell, from the repo folder):
+**2. Get Wilco: the ready-built download (no Rust needed).**
+GitHub's Windows runner builds and checks Wilco on every change to the Windows parts, and keeps the result for 30
+days. Open the newest green run of the
+[Windows workflow](https://github.com/StopBanning/wilco/actions/workflows/windows.yml?query=branch%3Amain+is%3Asuccess),
+scroll to **Artifacts** and download **Wilco-windows-…** (you need to be signed in to GitHub). Unzip it into a folder
+of your own, such as Documents\Wilco (not Program Files: Wilco keeps its `run` folder next to itself). Then:
+- `Wilco.exe` is not signed yet, so the first time Windows says **"Windows protected your PC"**. Choose **More info**,
+  then **Run anyway**. You only do this once. (This is the Windows twin of the Mac's "Open Anyway".)
+- If PowerShell refuses the scripts as downloaded from the internet, run this once in that folder:
+  `Get-ChildItem -Recurse | Unblock-File`.
+- `VERSION.txt` says which commit it was built from.
+
+**Or build it yourself** (needs Rust: the rustup installer from <https://rustup.rs>, with the MSVC toolchain, and
+Visual Studio Build Tools with "Desktop development with C++"). Get the code with
+`git clone https://github.com/StopBanning/wilco`, then in Windows PowerShell, from the repo folder:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1
 cargo test --manifest-path windows\Cargo.toml
 ```
 
-This puts `ears.exe`, `vd.exe` and `Wilco.exe` next to `hear.py`. All 36 tests should pass on Windows too.
+This puts `ears.exe`, `vd.exe` and `Wilco.exe` next to `hear.py`. All the tests should pass (56 on GitHub's runner).
 
-**3. Check each part on its own.** The safe ones come first, and none of them opens the microphone.
+**3. Check each part on its own,** in the Wilco folder. The safe ones come first, and none of them opens the
+microphone.
 
 ```
 .\Wilco.exe --check | Out-Host           # what is missing, in words (Out-Host makes PowerShell wait for it)

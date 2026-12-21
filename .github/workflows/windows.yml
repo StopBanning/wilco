@@ -6,9 +6,9 @@ name: Windows
 on:
   push:
     branches: [main]
-    paths: ['windows/**', '*.ps1', 'plat.py', 'hear.py', 'instant.py', '.github/workflows/windows.yml']
+    paths: ['windows/**', '*.ps1', '*.py', 'prompt.txt', '.github/workflows/windows.yml']
   pull_request:
-    paths: ['windows/**', '*.ps1', 'plat.py', 'hear.py', 'instant.py', '.github/workflows/windows.yml']
+    paths: ['windows/**', '*.ps1', '*.py', 'prompt.txt', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 permissions:
@@ -69,6 +69,59 @@ jobs:
       - name: Smoke test on the runner's desktop
         shell: pwsh
         run: windows/ci/smoke.ps1
+
+      # The download: everything a PC needs to run Wilco without Rust or Visual Studio. Only after every check above
+      # passed (no always()), so a red build never becomes the download.
+      - name: Package Wilco for Windows
+        shell: pwsh
+        run: |
+          $sha = '${{ github.sha }}'.Substring(0, 7)
+          $pkg = Join-Path $env:RUNNER_TEMP 'Wilco'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          $rel = 'windows\target\release'
+          Copy-Item "$rel\ears.exe", "$rel\vd.exe" $pkg
+          Copy-Item "$rel\wilco.exe" (Join-Path $pkg 'Wilco.exe')
+          # Every file the tray app, talk.ps1 and hear.py open next to themselves.
+          $files = 'talk.ps1', 'listen.ps1', 'stt.ps1', 'hear.py', 'instant.py', 'wake.py', 'plat.py', 'prompt.txt',
+                   'LICENSE', 'NOTICE', 'WINDOWS.md'
+          Copy-Item $files $pkg
+          Set-Content -Path (Join-Path $pkg 'VERSION.txt') -Value "Wilco for Windows (preview), built from $sha by GitHub's Windows runner."
+          "WILCO_SHA=$sha" | Out-File -Append $env:GITHUB_ENV
+          Get-ChildItem $pkg | Format-Table Name, Length
+
+      # The package on its own, away from the repo: the files are all there, Python finds hear.py's own modules,
+      # and the exes start. This is the check that catches a file left out of the list above.
+      - name: Package works on its own
+        shell: pwsh
+        run: |
+          $pkg = Join-Path $env:RUNNER_TEMP 'Wilco'
+          $try = Join-Path $env:RUNNER_TEMP 'try-the-download'
+          Copy-Item -Recurse $pkg $try
+          Set-Location $try
+          $need = 'Wilco.exe', 'ears.exe', 'vd.exe', 'talk.ps1', 'listen.ps1', 'stt.ps1', 'hear.py', 'instant.py',
+                  'wake.py', 'plat.py', 'prompt.txt', 'LICENSE', 'NOTICE'
+          $missing = $need | Where-Object { -not (Test-Path $_) }
+          if ($missing) { Write-Output "missing from the package: $($missing -join ', ')"; exit 1 }
+          python -I hear.py --help | Select-Object -First 2
+          if ($LASTEXITCODE -ne 0) { Write-Output 'hear.py could not start from the package'; exit 1 }
+          # Wilco.exe is a windowed program, so its --check words are caught in a file rather than a pipe.
+          $out = Join-Path $env:RUNNER_TEMP 'check.txt'
+          $p = Start-Process -FilePath (Join-Path $try 'Wilco.exe') -ArgumentList '--check' -NoNewWindow -PassThru -RedirectStandardOutput $out
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Output 'Wilco.exe --check did not finish in 60 s'; exit 1 }
+          $check = Get-Content -Raw $out
+          Write-Output $check
+          if ($check -notmatch [regex]::Escape("helpers: $try")) { Write-Output "Wilco.exe --check did not name its helpers folder ($try)"; exit 1 }
+          .\vd.exe apps | Select-Object -First 5
+          if ($LASTEXITCODE -ne 0) { Write-Output 'vd.exe apps failed from the package'; exit 1 }
+          Write-Output 'the package runs on its own'
+
+      - name: Upload the download
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wilco-windows-${{ env.WILCO_SHA }}
+          path: ${{ runner.temp }}/Wilco/
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Keep the evidence
         if: always()
