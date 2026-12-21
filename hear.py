@@ -511,6 +511,14 @@ def choppy(text):
     bits = [p for p in re.split(r"[.,!?]+", text) if p.strip()]
     return len(bits) >= 4 and word_count(text) / len(bits) < 1.5
 
+# A whole command in a word or two is finished, whether or not the speech model put a full stop after it: "Undo." went
+# after 0.7 s more, "Undo" after 2 s more (21 Dec). It still waits that 0.7 s, because people who speak slowly go on
+# ("Close that ... tab"), and half a command sent early would run twice.
+WHOLE = re.compile(r"(?:undo|redo|pause)(?: it| that)?|zoom (?:in|out)|bigger|smaller|close (?:it|that)"
+                   r"|submit(?: it| that)?|(?:next|previous) page|(?:press|hit) (?:enter|return)|select all", re.I)
+def whole_command(text):
+    return WHOLE.fullmatch(text.strip(" .!?,")) is not None
+
 agent_asked = [0.0]           # when the agent last ended what it said with a question
 
 def sure_done(text):
@@ -543,7 +551,8 @@ def _arm_held_timer():
     # A reply of one or two words with an end mark ("No.", "Do it.") is short, not cut off: the grace, not the
     # 2 s wait (18 Dec: those words are on the unfinished and opener lists, which are for longer sentences).
     short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?" and not names_a_field(joined)
-    wait = 0.0 if sure_done(joined) else GRACE if (finished(joined) or short_reply) and not choppy(joined) else PATIENCE
+    done = finished(joined) or short_reply or whole_command(joined)
+    wait = 0.0 if sure_done(joined) else GRACE if done and not choppy(joined) else PATIENCE
     if wait <= 0:
         threading.Thread(target=flush_held, daemon=True).start()
     else:
