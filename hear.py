@@ -156,24 +156,40 @@ speech_on = threading.Event()        # set while it speaks and for the echo's ta
 def voiceover_on():
     return plat.screen_reader_on()
 
-def for_speech(text):
-    """The words worth saying: no markdown, the first sentence, and the next only while it all stays short (about
-    eight seconds of speech); the rest stays on screen."""
-    t = re.sub(r"[*_`#>|]+", "", text)
-    t = re.sub(r"\s+", " ", t).strip()
-    parts = re.split(r"(?<=[.?!])\s+", t)
+# "Read it back to me", "What does it say?": they asked for the words themselves, so they get them whole.
+READ_ME = re.compile(r"\b(read|reads|reading|spell)\b|\bwhat (does|do|did) (it|that|this|he|she|they)\b.* say\b"
+                     r"|\bsay (it|that|this) (again|back)\b|\b(go|keep|carry) (on|going|reading)\b", re.I)
+reading = [False]                    # the request being answered asked for something to be read out
+
+def for_speech(text, whole=False):
+    """The words worth saying: no markdown, and a short pause between the lines of a list. The first sentence, and the
+    next ones only while it all stays short (about eight seconds), because the person can't speak until it ends. When
+    they asked for something to be read (whole), up to about forty seconds of it. A question at the end is always
+    said, since what they say next answers it. The rest stays on screen."""
+    lines = []
+    for line in re.sub(r"[*_`#>|]+", "", text).splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        # 21 Dec: "1. Tens of thousands ..." lost everything after "1.", taken for a sentence of its own.
+        line = re.sub(r"^(\d{1,2})[.)] ", r"\1, ", re.sub(r"^[-\u2022] ", "", line))
+        if line:
+            lines.append(line if line[-1] in ".?!,:;" else line + ",")
+    t = " ".join(lines).rstrip(",")
+    parts = re.split(r"(?<=[.?!])[\"'\u201d\u2019)]*\s+", t)
+    room, most = (600, 600) if whole else (140, 200)
     said = ""
-    for part in parts:
-        if said and len(said) + len(part) > 140:
+    for i, part in enumerate(parts):
+        if said and len(said) + len(part) > room:
+            if parts[-1].endswith("?"):
+                said += " " + parts[-1]
             break
         said = (said + " " + part).strip()
-    if len(said) > 200:
-        said = said[:200].rsplit(" ", 1)[0] + "."
+    if len(said) > most:
+        said = said[:most].rsplit(" ", 1)[0].rstrip(",;:") + "."
     return said
 
-def speak(text):
+def speak(text, whole=False):
     if SPEAK and text:
-        speak_q.put(for_speech(text))
+        speak_q.put(for_speech(text, whole))
 
 # Sounds: a soft tick when it has your request, a chime when it needs
 # you, and a sound as it falls asleep and wakes, so a person who isn't looking at the pill still knows. Quiet, macOS's
@@ -327,6 +343,8 @@ confirm_at = [0.0]
 def ask(text, source):
     clear_stop()
     agent_asked[0] = 0.0                    # whatever it asked has its answer now
+    # "Yes" to "Go on?" carries on reading.
+    reading[0] = READ_ME.search(text) is not None or (reading[0] and text.lower().strip(" .!?,") in YES)
     if done_here and source != "instant-fallback":
         text = "(Already done for the person just now, without you: " + "; ".join(done_here) + ".)\n" + text
         done_here.clear()
@@ -371,7 +389,7 @@ def read_claude():
                 agent_asked[0] = time.time() if said.rstrip().endswith("?") else 0.0
                 out("  " + said)
                 if not stop_seen[0]:
-                    speak(said)
+                    speak(said, whole=reading[0])
             if stop_seen[0]:
                 pill(state="ready", status="Stopped")
             elif listening.is_set():
