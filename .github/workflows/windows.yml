@@ -102,8 +102,10 @@ jobs:
                   'wake.py', 'plat.py', 'prompt.txt', 'LICENSE', 'NOTICE'
           $missing = $need | Where-Object { -not (Test-Path $_) }
           if ($missing) { Write-Output "missing from the package: $($missing -join ', ')"; exit 1 }
-          python -I hear.py --help | Select-Object -First 2
-          if ($LASTEXITCODE -ne 0) { Write-Output 'hear.py could not start from the package'; exit 1 }
+          # Whole output first, then show a little: cutting the pipe short would stop the program and fake a failure.
+          $help = python -I hear.py --help; $code = $LASTEXITCODE
+          $help | Select-Object -First 2
+          if ($code -ne 0) { Write-Output 'hear.py could not start from the package'; exit 1 }
           # Wilco.exe is a windowed program, so its --check words are caught in a file rather than a pipe.
           $out = Join-Path $env:RUNNER_TEMP 'check.txt'
           $p = Start-Process -FilePath (Join-Path $try 'Wilco.exe') -ArgumentList '--check' -NoNewWindow -PassThru -RedirectStandardOutput $out
@@ -111,8 +113,9 @@ jobs:
           $check = Get-Content -Raw $out
           Write-Output $check
           if ($check -notmatch [regex]::Escape("helpers: $try")) { Write-Output "Wilco.exe --check did not name its helpers folder ($try)"; exit 1 }
-          .\vd.exe apps | Select-Object -First 5
-          if ($LASTEXITCODE -ne 0) { Write-Output 'vd.exe apps failed from the package'; exit 1 }
+          $apps = .\vd.exe apps; $code = $LASTEXITCODE
+          $apps | Select-Object -First 5
+          if ($code -ne 0) { Write-Output 'vd.exe apps failed from the package'; exit 1 }
           Write-Output 'the package runs on its own'
 
       - name: Upload the download
