@@ -160,12 +160,15 @@ def voiceover_on():
 READ_ME = re.compile(r"\b(read|reads|reading|spell)\b|\bwhat (does|do|did) (it|that|this|he|she|they)\b.* say\b"
                      r"|\bsay (it|that|this) (again|back)\b|\b(go|keep|carry) (on|going|reading)\b", re.I)
 reading = [False]                    # the request being answered asked for something to be read out
+more_to_read = [False]               # what was read out ended with a question: "Go on?"
 
 def for_speech(text, whole=False):
     """The words worth saying: no markdown, and a short pause between the lines of a list. The first sentence, and the
-    next ones only while it all stays short (about eight seconds), because the person can't speak until it ends. When
-    they asked for something to be read (whole), up to about forty seconds of it. A question at the end is always
-    said, since what they say next answers it. The rest stays on screen."""
+    next ones only while it all stays short (about eight seconds), because the person can't speak until it ends. The
+    rest stays on screen. A question at the end is always said, since what they say next answers it.
+    What they asked to have read (whole) is said whole: the prompt keeps it to four sentences, and four sentences of a
+    clinic letter pass fifty seconds. 21 Dec: a limit of forty dropped the new dose and "do not stop suddenly", and then
+    asked "Go on?" as if that were all of it. Past two minutes it stops, and says so."""
     lines = []
     for line in re.sub(r"[*_`#>|]+", "", text).splitlines():
         line = re.sub(r"\s+", " ", line).strip()
@@ -175,17 +178,19 @@ def for_speech(text, whole=False):
             lines.append(line if line[-1] in ".?!,:;" else line + ",")
     t = " ".join(lines).rstrip(",")
     parts = re.split(r"(?<=[.?!])[\"'\u201d\u2019)]*\s+", t)
-    room, most = (600, 600) if whole else (140, 200)
-    said = ""
-    for i, part in enumerate(parts):
+    room, most = (2000, 2000) if whole else (140, 200)
+    question = parts.pop() if len(parts) > 1 and parts[-1].endswith("?") else ""
+    said, cut = "", False
+    for part in parts:
         if said and len(said) + len(part) > room:
-            if parts[-1].endswith("?"):
-                said += " " + parts[-1]
+            cut = True
             break
         said = (said + " " + part).strip()
     if len(said) > most:
-        said = said[:most].rsplit(" ", 1)[0].rstrip(",;:") + "."
-    return said
+        said, cut = said[:most].rsplit(" ", 1)[0].rstrip(",;:") + ".", True
+    if cut and whole:
+        said += " There is more on the screen."
+    return (said + " " + question).strip()
 
 def speak(text, whole=False):
     if SPEAK and text:
@@ -343,8 +348,10 @@ confirm_at = [0.0]
 def ask(text, source):
     clear_stop()
     agent_asked[0] = 0.0                    # whatever it asked has its answer now
-    # "Yes" to "Go on?" carries on reading.
-    reading[0] = READ_ME.search(text) is not None or (reading[0] and text.lower().strip(" .!?,") in YES)
+    # "Go on?" is answered in many ways: "Yes, please.", "Continue.", "More." Miss one and the next part of a letter is
+    # cut short without a word (21 Dec), so after that question anything counts. An answer that isn't a reading is
+    # short anyway. A request made while one is being worked on joins it: a reading stays a reading.
+    reading[0] = READ_ME.search(text) is not None or more_to_read[0] or (reading[0] and busy.is_set())
     if done_here and source != "instant-fallback":
         text = "(Already done for the person just now, without you: " + "; ".join(done_here) + ".)\n" + text
         done_here.clear()
@@ -388,6 +395,7 @@ def read_claude():
             if said and said not in ("-", "…", "..."):
                 agent_asked[0] = time.time() if said.rstrip().endswith("?") else 0.0
                 out("  " + said)
+                more_to_read[0] = reading[0] and said.rstrip().endswith("?")
                 if not stop_seen[0]:
                     speak(said, whole=reading[0])
             if stop_seen[0]:
