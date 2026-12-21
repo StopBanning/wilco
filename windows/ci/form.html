@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Wilco test form</title></head>
+<body>
+<!-- The CI smoke test's order form: Return in any of its boxes would submit it, which a screen tool must not do
+     without the person's yes. Submitting only changes the title and the line below, so the test can see it. -->
+<h1>Practice order</h1>
+<form id="order" onsubmit="document.title='SUBMITTED'; document.getElementById('state').textContent='submitted'; return false">
+  <p><label for="name">Name</label> <input id="name" name="name"></p>
+  <p><label for="email">Email</label> <input id="email" type="email" name="email"></p>
+  <p><label for="addr">Delivery address</label> <input id="addr" name="addr"></p>
+  <p><label for="email2">Email address</label> <input id="email2" type="email" name="email2"></p>
+  <p><label for="dob">Date of birth</label> <input id="dob" type="date" name="dob"></p>
+  <p><label for="guests">Guests</label> <input id="guests" type="number" name="guests"></p>
+  <p><label for="note">Delivery note</label> <textarea id="note" name="note"></textarea></p>
+  <p><label for="size">Size</label> <select id="size" name="size"><option>Small</option><option>Large</option></select></p>
+  <p><input id="offers" type="checkbox" name="offers"> <label for="offers">Text me when it ships</label></p>
+  <p><input id="pickup" type="radio" name="how" value="pickup"> <label for="pickup">Pick up</label>
+     <input id="deliver" type="radio" name="how" value="deliver"> <label for="deliver">Deliver</label></p>
+  <p><button type="submit">Place order</button></p>
+</form>
+<p id="state">not submitted</p>
+<form id="find" onsubmit="document.getElementById('searched').textContent='searched'; return false">
+  <p><label for="q">Search recipes</label> <input id="q" type="search" name="q"></p>
+</form>
+<p id="searched">not searched</p>
+<script>document.getElementById('name').focus()</script>
+</body>
+</html>

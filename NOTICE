@@ -1,0 +1,13 @@
+Wilco
+Copyright (c) 2026 Colin McCarthy and Wilco contributors. MIT License (see LICENSE).
+
+Wilco for Windows (the windows/ folder) uses code adapted from:
+
+Larynx for Windows (https://github.com/StopBanning/larynx, windows/), MIT License, same author.
+  - windows/src/wav.rs: read, parse and resample are from Larynx's windows/src/wav.rs.
+  - windows/src/win/mic.rs: the WASAPI capture loop is adapted from Larynx's windows/src/win/audio.rs.
+
+instant.py's idea (simple browser requests run without an AI turn) is from freefall's local browser shortcuts (MIT).
+
+Rust crates used by Wilco for Windows, each under its own licence (MIT or Apache-2.0): windows (Microsoft),
+serde_json, regex.
