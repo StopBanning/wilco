@@ -224,6 +224,7 @@ let letterCodes: [String: CGKeyCode] = [
 func parseKey(_ k: String) -> (CGKeyCode, CGEventFlags, String)? {
     var parts = k.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
     if k.hasSuffix("++") { parts = Array(parts.dropLast(2)) + ["="] }        // cmd++ is zoom in: the = key
+    if let named = ["plus": "=", "equals": "=", "minus": "-"][parts.last ?? ""] { parts[parts.count - 1] = named }
     guard let last = parts.last, !last.isEmpty else { return nil }
     var flags: CGEventFlags = []
     for m in parts.dropLast() {
@@ -472,10 +473,24 @@ final class Session {
         case .stopped: return "Not done: the person said stop. Do nothing more; reply with just: Stopped."
         }
     }
+    /// Two things agents name in their own words (27 of the 71 "nothing is labelled" refusals recorded 17 to 20 Dec):
+    /// the browser's address bar, which Chrome lists as "Address and search bar", and a Mac app's one box without a
+    /// name, which is TextEdit's document. Never a plain "Address": that could be where the person lives.
+    func byPlainName(_ raw: String) -> Item? {
+        let low = raw.lowercased().replacingOccurrences(of: #"^the "#, with: "", options: .regularExpression)
+        let fields = live.filter { $0.role == "field" }
+        if ["address bar", "url bar", "location bar", "omnibox"].contains(low), browserNames.contains(appName.lowercased()) {
+            return fields.first { !insideWebPage($0.el) && ($0.label.lowercased().contains("address") || $0.label.lowercased() == "smart search field") }
+        }
+        let unnamed = fields.filter { $0.label.isEmpty }
+        guard unnamed.count == 1, !browserNames.contains(appName.lowercased()) else { return nil }
+        let own = ["document", "the document", "text", "field", "text field", "text area", "body", "page"]
+        return own.contains(low) || low == targetWindow(pid: pid)?.title.lowercased() ? unnamed[0] : nil
+    }
     /// The element a step names, as it is NOW, or why it may not be used.
     /// A label is looked up on the live window (read again if the label is not there, or the element is gone).
     /// "e14" is an id from the list the agent was last shown, refused if that element has changed since.
-    func find(_ v: Any?) -> (Item?, String?) {
+    func find(_ v: Any?, typing: Bool = false) -> (Item?, String?) {
         var raw = (v as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
         if let n = v as? NSNumber { raw = "e\(n.intValue)" }
         guard !raw.isEmpty else { return (nil, "that step names no element") }
@@ -496,7 +511,11 @@ final class Session {
         }
         for attempt in 0..<2 {
             if live.isEmpty || attempt == 1 { reread() }
-            let hits = live.filter { $0.role != "text" && $0.label.lowercased() == raw.lowercased() }
+            var hits = live.filter { $0.role != "text" && $0.label.lowercased() == raw.lowercased() }
+            // Text goes into the box, not the button beside it with the same name ("font size", "Search").
+            let boxes = hits.filter { $0.role == "field" || $0.role == "time field" }
+            if typing && boxes.count == 1 { hits = boxes }
+            if hits.isEmpty, attempt == 1, let known = byPlainName(raw) { hits = [known] }     // only after a fresh look
             if hits.count > 1 {
                 items = live
                 return (nil, "\(hits.count) elements are labelled \"\(raw)\": \(hits.map { "e\($0.n)" }.joined(separator: ", ")). Use the id of the one you mean (the picture and centre points tell them apart).")
@@ -519,6 +538,7 @@ final class Session {
     func press(_ v: Any?) -> (String, Bool) {
         let (it, why) = find(v)
         guard let item = it else { log("press", ["asked": "\(v ?? "")", "refused": why ?? ""]); return (why!, false) }
+        if item.role == "field", !insideWebPage(item.el) { return putCursor(in: item) }   // a Mac app's box takes no press
         // A popup or menu button runs its menu inside the press, so the call would not come back until the menu
         // closes: give it a short limit and take "no answer" as "the menu is open".
         if let c = screenCenter(item.el) { tellOverlay(["point": c, "press": true]) }
@@ -550,19 +570,57 @@ final class Session {
             usleep(4_000)
         }
     }
+    /// The keyboard is in a Mac app's document (a letter, an email being written) and not in this one-line box.
+    /// Never so for a box in a web page or a browser's own bar: those take the keyboard when asked.
+    func documentHasKeyboard(insteadOf box: AXUIElement) -> Bool {
+        guard str(box, kAXRoleAttribute) != "AXTextArea", !browserNames.contains(appName.lowercased()), !insideWebPage(box),
+              let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return false }
+        let el = f as! AXUIElement
+        guard !CFEqual(el, box), ["AXTextArea", "AXWebArea"].contains(str(el, kAXRoleAttribute) ?? "") else { return false }
+        if let a = axFrame(el), let b = axFrame(box), b.insetBy(dx: -4, dy: -4).contains(a) { return false }   // the box's own editor
+        return true
+    }
+    enum Keyboard { case there, clicked, elsewhere }
+    /// Put the keyboard in a box, and be sure of it. TextEdit's font size box takes text but not the keyboard, which
+    /// stayed in the document: the Return that came next went there, with everything selected, so "make it bigger"
+    /// replaced the person's whole text with an empty line (most uses of that box, 18 to 20 Dec; reproduced 21 Dec).
+    /// Such a box is clicked, as a person would. `elsewhere`: it still would not take it, so nothing may be typed.
+    func giveKeyboard(to el: AXUIElement) -> Keyboard {
+        AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard documentHasKeyboard(insteadOf: el) else { return .there }
+        usleep(60_000)
+        guard documentHasKeyboard(insteadOf: el) else { return .there }
+        guard let f = axFrame(el) else { return .elsewhere }
+        let at = CGPoint(x: f.minX + min(f.width / 3, 12), y: f.midY)       // on its text, not the arrow at its end
+        guard frontAt(at) else { return .elsewhere }
+        mouse(at, right: false, clicks: 1)
+        for _ in 0..<10 { usleep(30_000); if !documentHasKeyboard(insteadOf: el) { return .clicked } }
+        return .elsewhere
+    }
+    func putCursor(in item: Item) -> (String, Bool) {
+        let got = giveKeyboard(to: item.el)
+        log("click", ["element": item.n, "label": item.label, "how": "focus", "ok": got != .elsewhere])
+        return got == .elsewhere ? ("\"\(item.label)\" did not take the keyboard, which is still in the document", false) : ("put the cursor in \"\(item.label)\"", true)
+    }
     func type(_ v: Any?, _ text: String) -> (String, Bool) {
-        let (it, why) = find(v)
+        let (it, why) = find(v, typing: true)
         guard let item = it else { log("type", ["asked": "\(v ?? "")", "refused": why ?? ""]); return (why!, false) }
         let n = item.n
         if item.secure { log("type", ["element": n, "refused": "password field"]); return ("Refused: \"\(item.label)\" is a password field. The person types passwords themselves.", false) }
         if let c = screenCenter(item.el) { tellOverlay(["point": c, "press": false, "typing": text]) }
         if item.role == "time field" { return typeTime(item, text) }
         guard item.role == "field" else { return ("\"\(item.label)\" is a \(item.role), not a text field", false) }
-        AXUIElementSetAttributeValue(item.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        var ok = AXUIElementSetAttributeValue(item.el, kAXValueAttribute as CFString, text as CFString) == .success
+        let keyboard = giveKeyboard(to: item.el)
+        guard keyboard != .elsewhere else {
+            log("type", ["element": n, "label": item.label, "chars": text.count, "ok": false, "how": "no keyboard"])
+            return ("\"\(item.label)\" did not take the keyboard, so nothing was typed. Use a menu command instead", false)
+        }
+        let had = str(item.el, kAXRoleAttribute) == "AXTextArea" ? ((attr(item.el, kAXValueAttribute) as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        // A box that had to be clicked gets its text as keys: it uses only what is typed into it.
+        var ok = keyboard == .there && AXUIElementSetAttributeValue(item.el, kAXValueAttribute as CFString, text as CFString) == .success
         var how = "set"
         var landed = false
-        for _ in 0..<6 where !landed {  // a web page takes a moment to show a value it accepted
+        for _ in 0..<6 where ok && !landed {  // a web page takes a moment to show a value it accepted
             usleep(60_000)
             landed = (attr(item.el, kAXValueAttribute) as? String) == text
         }
@@ -577,7 +635,9 @@ final class Session {
             }
         }
         log("type", ["element": n, "label": item.label, "chars": text.count, "ok": ok, "how": how])
-        return ("typed \(text.count) characters into \"\(item.label)\"", ok)
+        // The list shows only the start of a long text, so an agent may not know what it typed over: say so.
+        let over = had.isEmpty || text.contains(had) ? "" : " in place of the \(had.count) that were there" + (insideWebPage(item.el) ? "" : " (key cmd+z brings them back)")
+        return ("typed \(text.count) characters into \"\(item.label)\"\(over)", ok)
     }
     /// The parts of a web page's time box (hours, minutes, AM/PM), in order.
     func timeParts(_ el: AXUIElement) -> [AXUIElement] {
@@ -780,11 +840,7 @@ final class Session {
                 return (why, false)
             }
             if ProcessInfo.processInfo.environment["VD_RAW_CLICK"] == nil {
-                if hit.role == "field" {
-                    let ok = AXUIElementSetAttributeValue(hit.el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
-                    log("click", ["x": x, "y": y, "label": hit.label, "how": "focus", "ok": ok])
-                    return ("put the cursor in \"\(hit.label)\"", true)
-                }
+                if hit.role == "field" { return putCursor(in: hit) }
                 if AXUIElementPerformAction(hit.el, kAXPressAction as CFString) == .success {
                     log("click", ["x": x, "y": y, "label": hit.label, "how": "press", "ok": true])
                     return ("clicked \"\(hit.label)\"", true)
@@ -1243,7 +1299,7 @@ let stepSchema: [String: Any] = [
     "properties": [
         "press": ["anyOf": [["type": "string"], ["type": "array", "items": ["type": "string"]]],
                   "description": "The usual way to use a button, link, checkbox, tab or menu item: its exact label (\"Save\", \"7\", \"Go to page two\"), or its id (\"e14\") where a label repeats. A list presses several in order: [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]"],
-        "type": ["type": "string", "description": "The field to put text in, by label or id (give text too)"],
+        "type": ["type": "string", "description": "The field to put text in, by label or id (give text too). It replaces what the field had; to add to a document, use key cmd+down and then text"],
         "text": ["type": "string", "description": "With type: what to put in that field. Alone: typed key by key wherever the keyboard is now (after a click on a box, in a dialog, a timecode)"],
         "key": ["type": "string", "description": "Any key or shortcut: return, tab, escape, space, delete, arrows, pageup, f1-f12, letters, with cmd/ctrl/option/shift: cmd+t, ctrl+cmd+f, option+left, cmd+shift+]. Quit, close, send and delete shortcuts ask the person first"],
         "click": ["type": "array", "items": ["type": "number"], "description": "[x, y] in picture pixels. Last resort, only for something you can see in the picture that has no line in the element list. Never click a thing that has a label: press it"],
