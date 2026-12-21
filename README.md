@@ -132,6 +132,9 @@ Wilco itself costs nothing. The thinking is done by Claude Code on your own Clau
 (Pro or higher). One request is usually a few seconds of the model's time, and Wilco sleeps through conversations that
 aren't for it, so it doesn't spend your plan on them.
 
+Keep Claude Code up to date (`claude update`). The newest versions use Sonnet 5.6, which keeps its answers shorter, so
+you wait less before you can speak again.
+
 ## Settings
 
 **Settings…** in the menu changes which apps Wilco may use, how it asks before acting, the Claude model, its name and
@@ -160,7 +163,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 |---|---|
 | `VD_TEACH=1` | Once: say "Hey" and its name three times, and it learns how it hears *your* voice say it (kept on your Mac). Helps with accents and speech that is hard for speech-to-text. |
 | `VD_NAME` | Its name, and so its wake phrase. Heard by how it sounds, so near spellings count. |
-| `VD_MODEL` | The Claude model (default `sonnet`, the fastest in our tests; `haiku` also works). |
+| `VD_MODEL` | The Claude model (default `sonnet`, the best in our tests). `opus` did as well but costs more to run. `haiku` costs the least, but in every test session it missed a request or lost part of a list. |
 | `VD_THEME` | The pill's look: `glass` (default), `white` or `black`. |
 | `VD_TEXT_SCALE` | Bigger words on the pill, for example `1.5`. |
 | `VD_MARK` | The status mark: `top` (default), `badge`, `pill` or `none`. |
