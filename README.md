@@ -103,17 +103,30 @@ higher).
 <img src="docs/images/setup-light.png" alt="The Set up Wilco window: Apple's command line tools, Claude Code, sign in to Claude, Microphone, Accessibility and Screen Recording, each turning green when done" width="560">
 </picture></p>
 
-Wilco then lives in the menu bar. Its menu starts, pauses and stops listening; **Setup…** brings the setup window back,
-for example after a macOS update asks for permissions again. Updating Wilco keeps your permissions: every release is
-signed with the same key, so macOS knows it is still Wilco.
+Wilco then lives in the menu bar. Its menu starts, pauses and stops listening. **Start listening when Wilco opens**, in
+the same menu, is for whoever can't click: with it on (it turns on **Open at login** too), Wilco opens and listens by
+itself after a restart, once you are logged in. It is off until you turn it on, because then the microphone goes on
+without anybody asking for it. **Setup…** brings the setup window back, for example after a macOS update asks for
+permissions again. Updating Wilco keeps your permissions: every release is signed with the same key, so macOS knows it
+is still Wilco.
 
 ## Safety
 
 - **Your yes first.** Anything that buys, sends, deletes, quits or closes waits for you: Wilco asks out loud and on
   screen, and nothing happens until you say "yes" or press Yes. Silence, "no" or "stop" means it isn't done.
+- **When a "yes" could be a noise, it asks again.** Speech-to-text sometimes turns the sound of a machine, like a
+  ventilator, into a word like "Yeah". When Wilco can't be sure that you said it, it asks you to name the action: "yes,
+  send". Nobody has tried it beside a real ventilator yet, so if you use one, set **Before it buys, sends or deletes** in
+  Settings to **Ask; I say the action**: then a plain "yes" never counts.
 - **Never:** terminals (where one misheard word could run a command), password managers, or password fields. It never
   opens a program or script.
 - **Stop any time:** say "stop" (or "cancel", "never mind"), or press the stop button on the pill.
+- **Nothing done late after an outage:** when Claude can't be reached, because the internet or Claude's service is down,
+  Wilco says so and keeps trying for about a minute. Then it drops the request and tells you, instead of doing it minutes
+  later, and it says when Claude is back.
+- **Back by itself after a crash:** if Wilco's own program ends in the middle of something, everything it had started ends
+  with it, so nothing goes on clicking without you. The app then starts it again as it was: listening, asleep, or with
+  its microphone off. It tells you, and it never does what you had asked for a second time by itself.
 - **Only what it sees:** it refuses to press something that changed since it last looked, and a mouse click only lands
   on the app it is working in.
 
@@ -122,7 +135,8 @@ signed with the same key, so macOS knows it is still Wilco.
 - **Your voice stays on your Mac.** Each piece of sound is turned into text on the Mac (by Larynx, or macOS's own
   recognizer) and deleted at once.
 - **Only while awake.** What you say goes to Claude, through your own Claude Code, only while Wilco is awake. Asleep,
-  nothing is sent anywhere.
+  nothing is sent anywhere. When Claude doesn't answer, Wilco checks whether its address can be reached; that check sends
+  nothing.
 - **No account, no analytics.** There is no Wilco server. A timing log of each request stays on your Mac
   (`VD_NO_LOG=1` turns it off).
 
@@ -176,6 +190,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_GLOW=0` | No glow around the screen while it works. |
 | `VD_SOUNDS=0` | No sounds. |
 | `VD_SLOW_NOTICE` | Seconds of waiting on the AI before Wilco says "Still working on it" (default 20; again, more plainly, at 60). 0 turns it off. |
+| `VD_GIVE_UP` | Seconds it keeps trying after it said that it can't reach Claude, before it drops the request (default 45). |
 | `VD_SPEAK=0` | Nothing read aloud. `VD_VOICE` and `VD_RATE` pick the voice and speed. |
 | `VD_YES=named` | Say the action to approve it ("yes, delete") instead of a plain "yes". |
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
@@ -186,6 +201,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_PAUSE` | Milliseconds of quiet that end what you said (default 800). |
 | `VD_PATIENCE` | Seconds it waits for the rest when what you said sounds unfinished (default 2). Raise it if you need longer pauses. |
 | `VD_MIN_LEVEL` | How loud a sound must be to count as speech (default 0.004). Raise it if a TV gets picked up; lower it if a soft voice is missed. |
+| `VD_VOICE_FILTER=0` | Go only by how loud a sound is. Otherwise, on macOS 15 and later, Wilco also asks the Mac's own voice filter whether somebody is speaking when a machine is running nearby. |
 | `VD_SPEECH` | `larynx` or `apple`: which on-device speech-to-text to use (default: Larynx when installed). |
 | `VD_LARYNX` | Where Larynx's `larynx` program is, if it isn't in Applications. |
 
@@ -199,6 +215,10 @@ users).
 microphone → ears (cuts speech at your pauses) → speech to text, on the Mac → hear.py (wake, sleep, yes/no)
            → Claude Code, whose only tools are vd's look and do → the app you asked about
 ```
+
+**In a noisy room** Wilco learns how loud the room is and listens for what stands out from it. We tried it with made-up
+noise from machines (a ventilator, an oxygen machine, a CPAP, fans, a dishwasher), music and a crowd, and it picked out
+9 of 10 requests whole. What still goes wrong is a video or TV that talks out loud: turn it down or pause it first.
 
 | File | What it is |
 |---|---|
