@@ -9,7 +9,7 @@ on Windows. Expect a first round of fixes on the first PC test. The Mac version 
 
 | Mac | Windows | Where |
 |---|---|---|
-| `ears` (Swift, Core Audio) | `ears.exe` (WASAPI): the same JSON lines, stdin commands, `--feed`, `--pace`, `--status` and cut rules | `windows/src/cutter.rs`, `ears.rs`, `win/mic.rs` |
+| `ears` (Swift, Core Audio) | `ears.exe` (WASAPI): the same JSON lines, stdin commands, `--feed`, `--pace`, `--status` and cut rules, except the Mac's voice filter (no `voice`, `aside` or `leads` in its lines) | `windows/src/cutter.rs`, `ears.rs`, `win/mic.rs` |
 | `vd` (Swift, Accessibility) | `vd.exe` (UI Automation): `look` / `do` / `use_app` over MCP, `apps`, `look`, `do`, `show`, `overlay` | `windows/src/session.rs`, `gates.rs`, `mcp.rs`, `win/uia.rs`, `win/vd_main.rs` |
 | the pill (`vd overlay`) | a small window at the top of the screen, in front, that never takes the keyboard: state, steps, answer, **Stop**, and **Yes / No** when it asks. They are real buttons, so Narrator and Tab reach them | `win/overlay.rs` |
 | `say` | `vd say [-v Voice] [-r words-per-minute] [--list] -- text` (SAPI, Windows' own voices) | `win/vd_main.rs` |

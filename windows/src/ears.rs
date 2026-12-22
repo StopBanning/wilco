@@ -96,6 +96,7 @@ impl Ears {
 
     pub fn close(&mut self) {
         self.cutter.close();
+        self.cutter.new_microphone();
         self.flush();
     }
     pub fn set_muted(&mut self, m: bool) {

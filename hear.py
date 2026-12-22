@@ -342,6 +342,8 @@ def watch_stop_button():
                 confirm_at[0] = time.time()
                 log(event="confirm_asked", question=c.get("question"))
                 earcon("needs")
+                if not has_filter[0] and noise_lately(60) >= 2:
+                    name_the_action(c, aloud=False)             # a small "yes" won't do: said and shown from the start
                 out("  " + c.get("question", "") + " (" + (c.get("hint") or "Say yes or no.").lower().rstrip(".") + ")")
                 speak(c.get("question", "") + " " + (c.get("hint") or "Say yes or no."))
         elif not c and confirm[0]:
@@ -549,6 +551,18 @@ GRACE = float(os.environ.get("VD_GRACE", "0.7"))     # after a short piece that 
 held = []                     # [(wav path, words)] of the request being said
 held_lock = threading.Lock()
 held_timer = [None]
+held_due = [0.0]              # when what is held goes (time.monotonic()) if nothing more is said
+held_moment = [False]         # a sound without words already gave the person a moment more
+held_from = [0.0]             # when the first piece of it was begun
+
+class Said(str):
+    """Words, and when the person began to say them: a yes said before the question is no answer to it."""
+    began = None
+
+def spoken(text, began):
+    s = Said(text)
+    s.began = began
+    return s
 
 def word_count(text):
     return len([w for w in re.findall(r"[\w']+", text.lower()) if w not in ("um", "uh", "erm")])
@@ -605,12 +619,28 @@ def _arm_held_timer():
     short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?" and not names_a_field(joined)
     done = finished(joined) or short_reply or whole_command(joined)
     wait = 0.0 if sure_done(joined) else GRACE if done and not choppy(joined) else PATIENCE
+    held_due[0], held_moment[0] = time.monotonic() + wait, False
+    _start_held_timer(wait)
+
+def _start_held_timer(wait):
     if wait <= 0:
         threading.Thread(target=flush_held, daemon=True).start()
     else:
         held_timer[0] = threading.Timer(wait, flush_held)
         held_timer[0].daemon = True
         held_timer[0].start()
+
+def resume_held():
+    """The sound that stopped the wait had no words in it (a cough, a door, a machine): the wait goes on where it was. It
+    used to start again each time, and after a knock it never went on, so beside a machine that breathes a half-said
+    request could wait for ever (22 Dec). After the first such sound the person has a moment to go on."""
+    with held_lock:
+        if not held or held_timer[0] is not None:
+            return
+        if not held_moment[0]:
+            held_moment[0] = True
+            held_due[0] = max(held_due[0], time.monotonic() + GRACE)
+        _start_held_timer(held_due[0] - time.monotonic())
 
 def join_wavs(paths, out_path):
     gap = b"\0\0" * 4000                        # 0.25 s of quiet between pieces
@@ -637,10 +667,80 @@ def flush_held():
         except OSError:
             pass
     if text:
-        words.put(text)
+        words.put(spoken(text, held_from[0]))
 
-def take_piece(path, text):
+# ---- machines (22 Dec). A ventilator, an oxygen machine or a dishwasher beside the microphone is cut into pieces like
+# speech, and the speech engine makes a word of some of them: 20 of 147 pieces of made-up machine noise came back as
+# "Yeah." or "Okay.", which is how people say yes. So the machine could have answered "Press Send?".
+NOISE_WORDS = {"yeah", "yep", "yup", "yes", "okay", "ok", "sure", "oh", "ah", "um", "uh", "hm", "hmm", "mm", "ha", "so", "and"}
+noises = []                   # when a piece of sound had no words in it, in the last ten minutes
+
+def noise_lately(seconds):
+    now = time.time()
+    noises[:] = [t for t in noises if now - t < 600]
+    return sum(now - t < seconds for t in noises)
+
+def only_noise(text):
+    return all(w in NOISE_WORDS for w in re.findall(r"[a-z']+", text.lower())) and not re.search(r"\d", text)
+
+# ears asks the Mac's voice filter whether somebody speaks in a piece of sound ("voice"). It misses some hoarse and
+# whispered voices, so its "nobody" is never the last word: a piece with real words in it counts, and when that keeps
+# happening ears is told to go by loudness alone.
+with_voice, without_voice, trusted = [0], [0], [True]
+
+def judge_filter(voice, text):
+    if voice is None or not text or only_noise(text):
+        return
+    count = with_voice if voice else without_voice
+    count[0] += 1
+    trust = without_voice[0] * 4 <= with_voice[0]
+    if trust != trusted[0]:
+        trusted[0] = trust
+        log(event="voice_filter", trusted=trust, heard=with_voice[0], missed=without_voice[0])
+        ears_say("trust" if trust else "distrust")
+
+def machine(voice, text):
+    """A piece of sound that is no more than a machine's noise, whatever word the speech engine made of it."""
+    return not text or (voice is False and only_noise(text) and noise_lately(600) > 0)
+
+has_filter = [False]          # whether ears has a voice filter (macOS 15 and later) that hears this person
+
+def unsure_yes(voice, text, word):
+    """A small yes that nobody may have said: the voice filter heard nobody in it, or there is no filter (Windows,
+    macOS 14) and there is noise around. Saying one word more costs little; a wrong yes can't be taken back."""
+    return only_noise(text) and yes_or_no(text, word) == "yes" and (voice is False or (voice is None and noise_lately(60) >= 2))
+
+def name_the_action(c, aloud=True):
+    """From now on the yes to this question has to be more than one small word: "yes, send"."""
+    hint = "Say \u201cyes, %s\u201d or no." % (c.get("word") or "do it")
+    if c.get("hint") != hint:
+        c["hint"] = hint
+        pill(json=json.dumps({"confirm": c.get("question", ""), "nonce": c.get("nonce", ""), "hint": hint}))
+    elif not aloud:
+        return
+    if aloud:
+        speak(hint)
+
+working_on = [""]             # what the pill says while the agent works
+
+def back_to_listening():
+    """The pill said "Hearing you" for a sound that was nothing: back to what it said before."""
+    if asleep.is_set() or not listening.is_set() or teach_left[0] > 0:
+        return
+    if busy.is_set():
+        pill(state="busy", status="Waiting for your OK" if confirm[0] is not None else working_on[0])
+    else:
+        pill(state="ready", status="Listening")
+
+def take_piece(path, text, began=None):
     """A finished piece of sound and its words: held for the rest, or handed on at once."""
+    if not text:                                  # a cough, a click, a machine: nothing new, so any wait goes on
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        resume_held()
+        return
     low = text.lower().strip(" .!?,")
     # Asleep, only a piece that wakes it is worth waiting on ("Hey Wilco, open Wikipedia and search for ... red
     # pandas"); anything else is dropped at once, as before.
@@ -664,24 +764,12 @@ def take_piece(path, text):
             os.remove(path)
         except OSError:
             pass
-        if text:
-            words.put(text)
+        words.put(spoken(text, began))
         return
     with held_lock:
-        if not text and not held:                 # a cough, a click: nothing to wait for
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            return
-        if not text:                              # nothing new: wait on as before
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            _arm_held_timer()
-            return
         before = held[:]
+        if not before:
+            held_from[0] = began
         held.append((path, text))
         _cancel_held_timer()
     if before:
@@ -723,8 +811,14 @@ def read_ears(proc):
         elif ev == "muted" or (ev == "end" and not a.feed):
             talking.clear()
         elif ev == "short":
+            # A knock, or a machine that was switched on: whatever was sent of it early belongs to it, not to what comes next.
             talking.clear()
+            early_sent[0] = False; early_text[0] = None
             log(event="short", loud_ms=m.get("loudMs"))
+            resume_held()
+            back_to_listening()
+        elif ev == "leads":
+            log(event="leads", by=m.get("by"), why=m.get("why"))
         elif ev == "speech":
             talking.set()
             heard_at[0] = time.time()
@@ -753,10 +847,13 @@ def read_ears(proc):
                 speech_end=m["at"] - m["silenceMs"] / 1000.0, cut_at=m["at"])
             if go:
                 early_sent[0] = True
-                words.put(text)
+                words.put(spoken(text, m["at"] - m.get("seconds", 0)))
         elif ev == "segment":
-            talking.clear()
-            heard_at[0] = time.time()
+            voice = m.get("voice")                       # whether the voice filter heard somebody in it; None: no filter
+            aside = m.get("aside") is True               # nobody was heard in it, but there may be words in it all the same
+            if not aside:
+                talking.clear()
+                heard_at[0] = time.time()
             started = m.get("at", time.time()) - m.get("seconds", 0)
             c = confirm[0]
             if c is not None and started < confirm_at[0]:
@@ -767,13 +864,17 @@ def read_ears(proc):
                         f and os.remove(f)
                     except OSError:
                         pass
-                early_sent[0] = False; early_text[0] = None
+                if not aside:
+                    early_sent[0] = False; early_text[0] = None
+                    back_to_listening()
                 continue
             seg_n[0] += 1
             t0 = time.time()
-            was_early, early_sent[0] = early_sent[0], False
             rest = m.get("restPath")
-            reuse, early_text[0] = early_text[0], None
+            was_early, reuse = False, None
+            if not aside:
+                was_early, early_sent[0] = early_sent[0], False
+                reuse, early_text[0] = early_text[0], None
             keep = None                                  # the sound this piece's words came from, for joining
             if was_early and m.get("early"):
                 # The sentence already went: only what was said after it (if anything) is new.
@@ -798,10 +899,27 @@ def read_ears(proc):
                     except OSError:
                         pass
                 continue
+            judge_filter(voice, text)
+            if voice is False and not trusted[0]:
+                voice = None                             # it misses this person's voice: its "nobody" says nothing
+            has_filter[0] = voice is not None
+            meant = text
+            if machine(voice, text):
+                noises.append(time.time()); text = ""
+            if c is not None and meant and yes_or_no(meant, c.get("word", "")) == "yes" and (not text or unsure_yes(voice, meant, c.get("word", ""))):
+                log(event="confirm_unsure", text=meant, voice=voice)
+                name_the_action(c, aloud=bool(text) or c.get("hint", "").count("\u201c") == 0)
+                text = ""
+            if not text:
+                if not aside:
+                    log(event="noise", word=meant, seconds=m["seconds"], voice=voice)
+                    back_to_listening()
+                take_piece(keep, "")
+                continue
             ended = m["at"] - m["silenceMs"] / 1000.0
             log(event="heard", text=text if not asleep.is_set() else "[asleep, %d chars]" % len(text), seconds=m["seconds"], asr_ms=round((time.time() - t0) * 1000),
                 speech_end=ended, cut_at=m["at"])
-            take_piece(keep, text)
+            take_piece(keep, text, started)
         elif ev == "error":
             if proc is ears and not ears_failed.is_set():        # tried again every so often (watch_ears): said once
                 ears_failed.set()
@@ -812,9 +930,13 @@ def read_ears(proc):
             talking.clear()
             log(event="feed_end")
 
+in_hand = threading.Event()      # words taken from the queue and not yet dealt with: a test waits for them before it ends
+
 def handle_words():
     while True:
+        in_hand.clear()
         text = words.get()
+        in_hand.set()
         if teach_left[0] > 0:
             heard = wakeword.name_part(text)
             if not heard:
@@ -843,6 +965,9 @@ def handle_words():
         c = confirm[0]
         if c and text:
             ans = yes_or_no(text, c.get("word", ""))
+            if ans == "yes" and (getattr(text, "began", None) or confirm_at[0]) < confirm_at[0]:
+                log(event="before_question", text=text)       # held for the rest, and the question came meanwhile
+                continue
             if ans:
                 answer_confirm(ans, text); busy_now()
                 if ans == "no" and (low in STOP_WORDS or low.replace(",", "") in STOP_WORDS):
@@ -894,7 +1019,8 @@ def handle_words():
             hit = None
         if hit and run_instant(hit, text):
             continue
-        pill(state="busy", status=text[:60])
+        working_on[0] = text[:60]
+        pill(state="busy", status=working_on[0])
         earcon("heard")
         ask(text, "voice")
 
@@ -1231,8 +1357,11 @@ try:
             time.sleep(0.2)
         time.sleep(1)
         # Done when nothing is waiting and the agent has been quiet for 5 s (or 90 s have passed).
-        give_up = time.time() + 90
-        while time.time() < give_up and (busy.is_set() or not words.empty() or held or time.time() - last_out[0] < 5):
+        # Three looks in a row: on their way from `held` to the agent the words are in neither for a moment (22 Dec).
+        give_up, still = time.time() + 90, 0
+        while time.time() < give_up and still < 3:
+            waiting = busy.is_set() or in_hand.is_set() or not words.empty() or held or time.time() - last_out[0] < 5
+            still = 0 if waiting else still + 1
             time.sleep(0.2)
         log(event="test_end", pending=pending[0])
         finish()

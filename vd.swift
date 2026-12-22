@@ -2070,7 +2070,8 @@ final class Overlay: NSObject, NSApplicationDelegate {
             nearText = q + "\n" + ((m["hint"] as? String) ?? "Say yes or no."); nearIsTyping = false
             layoutNear(lastPoint ?? at ?? CGPoint(x: 400, y: 400)); showNear(true); pointerHide?.cancel()
             placeConfirm(); confirmPanel.orderFrontRegardless()
-            savedTitle = title; title = "Waiting for your OK"
+            if title != "Waiting for your OK" { savedTitle = title }      // asked again with another hint
+            title = "Waiting for your OK"
             draw(); return
         }
         if let l = m["level"] as? Double {
