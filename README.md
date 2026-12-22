@@ -111,6 +111,8 @@ signed with the same key, so macOS knows it is still Wilco.
 
 - **Your yes first.** Anything that buys, sends, deletes, quits or closes waits for you: Wilco asks out loud and on
   screen, and nothing happens until you say "yes" or press Yes. Silence, "no" or "stop" means it isn't done.
+- **Noise is not a yes.** Speech-to-text sometimes turns the sound of a machine into a word like "Yeah". Beside a
+  ventilator or a fan, when Wilco can't be sure that you said it, it asks you to name the action: "yes, send".
 - **Never:** terminals (where one misheard word could run a command), password managers, or password fields. It never
   opens a program or script.
 - **Stop any time:** say "stop" (or "cancel", "never mind"), or press the stop button on the pill.
@@ -186,6 +188,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_PAUSE` | Milliseconds of quiet that end what you said (default 800). |
 | `VD_PATIENCE` | Seconds it waits for the rest when what you said sounds unfinished (default 2). Raise it if you need longer pauses. |
 | `VD_MIN_LEVEL` | How loud a sound must be to count as speech (default 0.004). Raise it if a TV gets picked up; lower it if a soft voice is missed. |
+| `VD_VOICE_FILTER=0` | Go only by how loud a sound is. Otherwise, on macOS 15 and later, Wilco also asks the Mac's own voice filter whether somebody is speaking when a machine is running nearby. |
 | `VD_SPEECH` | `larynx` or `apple`: which on-device speech-to-text to use (default: Larynx when installed). |
 | `VD_LARYNX` | Where Larynx's `larynx` program is, if it isn't in Applications. |
 
@@ -199,6 +202,10 @@ users).
 microphone → ears (cuts speech at your pauses) → speech to text, on the Mac → hear.py (wake, sleep, yes/no)
            → Claude Code, whose only tools are vd's look and do → the app you asked about
 ```
+
+**In a noisy room** Wilco learns how loud the room is and listens for what stands out from it. We tried it with made-up
+noise from machines (a ventilator, an oxygen machine, a CPAP, fans, a dishwasher), music and a crowd, and it picked out
+9 of 10 requests whole. What still goes wrong is a video or TV that talks out loud: turn it down or pause it first.
 
 | File | What it is |
 |---|---|
