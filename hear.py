@@ -635,22 +635,76 @@ def new_start_note():
     """A new program knows nothing of the talk so far. It is told so, once, in front of its first request."""
     if cut_off[0] is None:
         return ""
-    was = cut_off[0][-300:]
-    return ("(You were started again just now and don't remember what was said before." + (" The person's last request, \u201c"
-            + was + "\u201d, was cut off. Some of it may already be done, so look first, and only do it if they ask for it again."
-            if was else "") + ")\n")
+    was, came_back = cut_off[0][-300:], CAME_BACK and not answered_once[0]
+    note = "Wilco ended by itself and was started again just now, so you" if came_back else "You were started again just now and"
+    note += " don't remember what was said before."
+    if was:
+        note += " The person's last request, \u201c" + was + "\u201d, was cut off, and may be done already, or half done."
+    elif came_back:
+        note += " What they asked for last may be done already, or half done."
+    if was or came_back:                         # a message must not go out twice, nor six clicks become eight
+        note += (" If they ask for it again, look first and do only what is still missing. If it looks done already, say so "
+                 "and ask before you do it a second time.")
+    return "(" + note + ")\n"
+
+# ---- when Wilco's own program ends by itself (22 Dec): the app starts it again and tells it how it was: "listening",
+# "quiet" (the same, but it keeps ending: not a word until it has stayed a while), "asleep" or "paused" (the microphone
+# was turned off, and stays off). The app only has the pill's words for that, and those are often about the work instead
+# ("Working", or a step's name). So how it really is gets kept in a file, and there "asleep" and "paused" count for more.
+CAME_BACK = os.environ.get("VD_CAME_BACK", "")
+STAYS = float(os.environ.get("VD_STAYS", "15"))
+STATE_FILE = os.path.join(plat.run_dir(), "wilco-state-" + a.overlay_id) if a.overlay_id else None
+
+state_lock = threading.Lock()
+
+def keep_state(gone=False):
+    if not STATE_FILE:
+        return
+    with state_lock:
+        try:
+            if gone:
+                os.remove(STATE_FILE)
+                return
+            with open(STATE_FILE + ".new", "w") as f:
+                f.write("paused" if not listening.is_set() else "asleep" if asleep.is_set() else "listening")
+            os.replace(STATE_FILE + ".new", STATE_FILE)
+        except OSError:
+            pass
+
+if CAME_BACK:
+    try:
+        with open(STATE_FILE or os.devnull) as f:
+            kept = f.read()
+        CAME_BACK = kept if kept in ("asleep", "paused") else CAME_BACK
+    except OSError:
+        pass
+else:
+    keep_state(gone=True)                        # started by a person: how the last one was no longer counts
+
+def come_back():
+    log(event="came_back", was=CAME_BACK)
+    cut_off[0] = ""
+    if CAME_BACK == "asleep":                    # in silence: it may be the middle of the night
+        pill_idle()
+    elif CAME_BACK == "listening":
+        speak("I stopped for a moment, but I'm back. If you just asked me for something, please say it again.")
+    elif CAME_BACK == "quiet":
+        later(STAYS, lambda: listening.is_set() and not asleep.is_set() and speak("I'm back, and I'm listening."))
 
 def close_question():
     """The screen tool that asked it belonged to the program that ended: a yes said now must not answer it."""
     if confirm[0] is None:
         return
     confirm[0] = None
-    for f in (CONFIRM_FILE, ANSWER_FILE):
+    forget_question()
+    pill(json=json.dumps({"confirm": ""}))
+
+def forget_question():
+    for f in filter(None, (CONFIRM_FILE, ANSWER_FILE)):
         try:
             os.remove(f)
         except OSError:
             pass
-    pill(json=json.dumps({"confirm": ""}))
 
 # ---- when Claude can't be reached (21 Dec). Five times in three days its address stopped answering for some minutes, while
 # the rest of the internet worked. Measured with Claude Code 2.1.351: when nothing comes back at all, it reports that after
@@ -1286,7 +1340,7 @@ def read_ears(proc):
                 ears_failed.set()
                 log(event="mic_failed", why=m.get("message", "?"))
                 out("Listening failed: " + m.get("message", "?"))
-                pill(state="warn", status="Not listening")
+                pill(state="warn", status="Not listening: no microphone")        # "Not listening" alone: turned off
         elif ev == "end" and a.feed:
             talking.clear()
             log(event="feed_end")
@@ -1494,6 +1548,7 @@ def set_listening(on):
             ears_failed.clear()
             start_ears()
             listening.set()
+            keep_state()
         out("(listening: talk, then pause; Enter stops it)")
         pill(state="ready", status="Listening")
         if teach_left[0] > 0:
@@ -1503,6 +1558,7 @@ def set_listening(on):
     else:
         with ears_lock:
             listening.clear()
+            keep_state()
             stop_ears()
         out("(not listening, microphone closed: Enter listens again)")
         pill(state="ready", status="Not listening")
@@ -1571,6 +1627,7 @@ def fall_asleep(why):
     if asleep.is_set() or not listening.is_set():
         return
     asleep.set(); asleep_since[0] = time.time(); ignored_run[0] = silent_run[0] = 0
+    keep_state()
     log(event="asleep", why=why)
     earcon("asleep")
     out('(asleep: nothing is sent until you say "%s, wake up" or "Hey %s" and your request, or press Enter)' % (NAME, NAME))
@@ -1578,6 +1635,7 @@ def fall_asleep(why):
 
 def wake(why):
     asleep.clear(); ignored_run[0] = silent_run[0] = 0; last_activity[0] = time.time()
+    keep_state()
     log(event="awake", why=why)
     earcon("awake")
     out("(awake)")
@@ -1688,7 +1746,7 @@ def watch_slow():
             log(event="slow_notice", quiet_s=round(quiet, 1))
             speak("The AI is slow to answer right now. I'm still waiting for it. Say stop if you don't want to wait.")
 
-def finish():
+def finish(code=0):
     ending.set()
     clear_stop()
     stop_ears()
@@ -1701,20 +1759,32 @@ def finish():
         if f.endswith(".wav"):
             os.remove(os.path.join(SPOOL, f))
     pill(quit="")
-    os._exit(0)
+    if code == 0:
+        keep_state(gone=True)
+    os._exit(code)
 
 ready = larynx_ready()
 if not ready or ready.get("event") != "ready":
     out("Larynx could not start: " + json.dumps(ready))
-    finish()
+    finish(1)                                    # not what anybody asked for: the app tries again
+clear_stop()                                     # left by a Wilco that ended before it could tidy up: the app gives every
+forget_question()                                # one the same id, and an old question must not be asked again
 for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_ears, watch_slow, watch_line):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
-if a.feed or os.environ.get("VD_LISTEN_NOW") == "1":
+if CAME_BACK == "asleep":
+    asleep.set(); asleep_since[0] = time.time()
+if a.feed or (os.environ.get("VD_LISTEN_NOW") == "1" and CAME_BACK != "paused"):
     set_listening(True)
     if not a.feed:
         out("Listening now, on %s: just talk, then pause. Enter in this window stops it (and starts it again)." % a.model)
         out('It falls asleep after %d min with no request, or %d things in a row not meant for it: then say "Hey %s" or press Enter.' % (SLEEP_IDLE_S // 60, SLEEP_IGNORED, NAME))
+    if CAME_BACK:
+        come_back()
+elif CAME_BACK:
+    come_back()
+    pill_idle()
+    out("(not listening, microphone closed: Enter listens again)")
 else:
     # The microphone opens only when the person says so, here.
     pill(state="ready", status="Press Enter to listen")

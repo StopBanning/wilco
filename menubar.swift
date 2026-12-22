@@ -113,7 +113,9 @@ var speakSetup: Bool {
 }
 var setupSpeech: Process?
 func speakAloud(_ text: String) {
-    guard speakSetup else { return }
+    if speakSetup { sayAloud(text) }
+}
+func sayAloud(_ text: String) {
     setupSpeech?.terminate()
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
     p.arguments = (defaults.string(forKey: "voice").flatMap { $0.isEmpty ? nil : ["-v", $0] } ?? []) + [text]
@@ -464,13 +466,116 @@ func markIcon(filled: Bool) -> NSImage {
     return img
 }
 
+// ---------------------------------------------------------------- the program that listens
+/// Runs Wilco's own program (talk.sh, which becomes hear.py) and keeps it running. When it ends without being asked to,
+/// someone who can't use their hands can't start it again, so it starts again by itself: at once, then a little later
+/// each time it ends soon. What it had started is ended first. (Measured 22 Dec: with that program gone, Claude went on for
+/// ten seconds and four more clicks, and nobody was there to hear "stop".)
+final class Runner {
+    /// The process, ready to run. `back` is nil when a person starts it. Else it is how Wilco was when it ended by itself:
+    /// "listening", "quiet" (the same, but it ended soon more than twice: no more words about it yet), "asleep", "paused".
+    var make: (_ back: String?) -> Process = { _ in Process() }
+    var tell: (String) -> Void = { _ in }         // its status, for the menu
+    var state: () -> String = { "" }              // the status the menu shows: the pill's news change it too
+    var keepsEnding: () -> Void = {}              // four times in a row, each time soon after a start
+    var stopFile = ""                             // the screen tool looks for it between two steps
+    var waits: [Double] = [1, 5, 15, 60, 300]
+    var settled: Double = 120                     // it ran this long: earlier ends no longer count
+
+    private(set) var process: Process?
+    private var input: FileHandle?, asked = false, changed = false
+    private var again: DispatchWorkItem?, soon = 0, startedAt = Date(), was = "listening"
+    var running: Bool { process != nil }
+    var waiting: Bool { again != nil }
+
+    /// Nil, or why it could not start.
+    @discardableResult func start(_ back: String? = nil) -> Error? {
+        guard process == nil else { return nil }
+        again?.cancel(); again = nil
+        if back == nil { soon = 0; was = "listening" }
+        let p = make(back), pipe = Pipe(), stop = stopFile
+        p.standardInput = pipe
+        p.terminationHandler = { [weak self] p in
+            let meant = p.terminationReason == .exit && p.terminationStatus == 0     // "goodbye", or its input was closed
+            if !meant { Runner.endRest(of: p.processIdentifier, stopFile: stop) }
+            DispatchQueue.main.async { self?.ended(p, meant) }
+        }
+        do { try p.run() } catch {
+            if back != nil { soon += 1; startLater() }
+            return error
+        }
+        process = p; input = pipe.fileHandleForWriting; asked = false; changed = false; startedAt = Date()
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)       // writing to it as it ends must not end the app
+        tell("Starting\u{2026}")
+        return nil
+    }
+    /// Enter, as in the terminal: listening on or off, or wake it from sleep.
+    func enter() { try? input?.write(contentsOf: Data("\n".utf8)) }
+    func stop() {
+        changed = false; again?.cancel(); again = nil
+        if process == nil { tell("Off") } else { close() }
+    }
+    /// A setting changed. Waiting to start again by itself, it will use it anyway.
+    func restart() {
+        guard process != nil else { return }
+        close(); changed = true
+    }
+    /// The app is closing: at most three seconds.
+    func quit(wait: Bool = true) {
+        again?.cancel(); again = nil
+        guard let p = process else { return }
+        process = nil
+        try? input?.close()
+        let deadline = Date().addingTimeInterval(wait ? 3 : 0)
+        while p.isRunning && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+        if p.isRunning { killpg(p.processIdentifier, SIGTERM) }                      // with all it had started
+    }
+
+    private func close() {
+        guard let p = process else { return }
+        asked = true
+        try? input?.close()                       // hear.py ends cleanly when its input ends
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if p.isRunning { p.terminate() } }
+    }
+    private func ended(_ p: Process, _ meant: Bool) {
+        guard process === p else { return }       // the app is closing
+        let last = state().lowercased(), wanted = asked, new = changed
+        process = nil; input = nil; asked = false; changed = false
+        tell("Off")
+        if new { start(); return }
+        if wanted || meant { return }
+        soon = Date().timeIntervalSince(startedAt) < settled ? soon + 1 : 1
+        // How it was. Had it not got that far, it is still what it was before.
+        if last.hasPrefix("asleep") { was = "asleep" } else if last == "not listening" { was = "paused" } else if !last.hasPrefix("starting") { was = "listening" }
+        if soon == 4 && was == "listening" { keepsEnding() }
+        startLater()
+    }
+    private func startLater() {
+        let back = was == "listening" && soon > 2 ? "quiet" : was
+        let w = DispatchWorkItem { [weak self] in self?.again = nil; self?.start(back) }
+        again = w
+        tell("Starting again\u{2026}")
+        DispatchQueue.main.asyncAfter(deadline: .now() + waits[min(max(soon, 1), waits.count) - 1], execute: w)
+    }
+    /// Ends what is left of its group: "stop" first, so that the screen tool ends between two steps, with no key or button
+    /// left down. By the number of the program itself: were it ever not the head of a group, nothing is ended.
+    private static func endRest(of group: pid_t, stopFile: String) {
+        guard group > 1, killpg(group, 0) == 0 else { return }
+        if !stopFile.isEmpty { FileManager.default.createFile(atPath: stopFile, contents: nil) }
+        usleep(400_000)
+        for (signal, tries) in [(SIGTERM, 25), (SIGKILL, 100)] {
+            killpg(group, signal)
+            for _ in 0..<tries where killpg(group, 0) == 0 { usleep(20_000) }
+        }
+        if !stopFile.isEmpty { try? FileManager.default.removeItem(atPath: stopFile) }
+    }
+}
+
 // ---------------------------------------------------------------- the app
 final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    var run: Process?
-    var input: FileHandle?
+    let runner = Runner()
     var status = "Off"
-    var restartWhenDone = false
     let overlayId = "wilco\(getpid())"
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -479,6 +584,11 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.toolTip = "Wilco"
         let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
         item.menu = menu
+        runner.make = { [unowned self] in self.listener($0) }
+        runner.tell = { [unowned self] in self.setStatus($0) }
+        runner.state = { [unowned self] in self.status }
+        runner.stopFile = NSTemporaryDirectory() + "vd-stop-" + overlayId
+        runner.keepsEnding = { if voice != "-" { sayAloud("Wilco keeps stopping. I'll keep trying, and tell you when it's back.") } }
         // The pill's news, mirrored here: what state it is in, in words.
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("vd.overlay." + overlayId), object: nil, queue: .main) { [weak self] note in
             guard let self, let s = note.object as? String, let d = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] else { return }
@@ -492,7 +602,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func setStatus(_ s: String) {
         status = s
-        let on = run != nil && !s.lowercased().hasPrefix("asleep") && s != "Not listening" && s != "Off"
+        let on = runner.running && !s.lowercased().hasPrefix("asleep") && !s.hasPrefix("Not listening") && s != "Off"
         item.button?.image = markIcon(filled: on)
         item.button?.toolTip = "Wilco: " + s
     }
@@ -503,10 +613,13 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let head = NSMenuItem(title: "Wilco: " + status, action: nil, keyEquivalent: ""); head.isEnabled = false
         menu.addItem(head)
         menu.addItem(.separator())
-        if run == nil {
+        if runner.waiting {
+            add(menu, "Start now", #selector(start))
+            add(menu, "Don't start again", #selector(stop))
+        } else if !runner.running {
             add(menu, "Start listening", #selector(start), key: "")
         } else {
-            let asleepOrOff = status.lowercased().hasPrefix("asleep") || status == "Not listening"
+            let asleepOrOff = status.lowercased().hasPrefix("asleep") || status.hasPrefix("Not listening")
             add(menu, asleepOrOff ? "Listen again" : "Pause listening", #selector(toggle))
             add(menu, "Stop Wilco", #selector(stop))
         }
@@ -711,7 +824,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // ---- listening
     @objc func start() {
-        guard run == nil else { return }
+        guard !runner.running else { return }
         let needs = missing()
         if !needs.isEmpty { welcome(); return }
         if !anyApp && chosenApps.isEmpty {
@@ -719,67 +832,43 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             a.informativeText = "Wilco is set to use only the apps you choose. Pick some under \u{201C}Apps Wilco may use\u{201D} in its menu, or turn on Any app."
             a.runModal(); item.button?.performClick(nil); return
         }
+        if let error = runner.start() {
+            let a = NSAlert(); a.messageText = "Wilco could not start"; a.informativeText = error.localizedDescription; a.runModal()
+        }
+    }
+    /// Its program, with the settings as they are now. No window from here: when it starts again by itself, nobody may be
+    /// able to close one.
+    func listener(_ back: String?) -> Process {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = [helpers + "/talk.sh"] + (anyApp ? [] : chosenApps)
         var env = ProcessInfo.processInfo.environment
         let extra = [claudePath().map { ($0 as NSString).deletingLastPathComponent }, "/opt/homebrew/bin", "/usr/local/bin"].compactMap { $0 }
         env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
-        env["VD_LISTEN"] = "1"; env["VD_LISTEN_NOW"] = "1"; env["VD_HOME"] = home; env["VD_ID"] = overlayId
+        env["VD_LISTEN"] = "1"; env["VD_LISTEN_NOW"] = back == "paused" ? "0" : "1"; env["VD_HOME"] = home; env["VD_ID"] = overlayId
+        env["VD_CAME_BACK"] = back
         env["VD_MODEL"] = model
         if let v = voice { if v == "-" { env["VD_SPEAK"] = "0" } else { env["VD_VOICE"] = v } }
         for (k, e) in settingEnv { if let v = defaults.string(forKey: k), !v.isEmpty { env[e] = v } }
         for (k, e) in settingFlags where defaults.object(forKey: k) as? Bool == false { env[e] = "0" }
         if anyApp { env["VD_ANY"] = "1" }
         env.removeValue(forKey: "CLAUDECODE")
-        let pipe = Pipe(); p.standardInput = pipe
         let logURL = URL(fileURLWithPath: home + "/wilco.log")
         if !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
         if let fh = try? FileHandle(forWritingTo: logURL) {
             fh.seekToEndOfFile()
-            fh.write("\n--- \(Date()) start: \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".data(using: .utf8)!)
+            let why = back.map { " again, it ended by itself (\($0))" } ?? ""
+            fh.write("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".data(using: .utf8)!)
             p.standardOutput = fh; p.standardError = fh
         }
         p.environment = env
-        p.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.run = nil; self.input = nil
-                self.setStatus("Off")
-                if self.restartWhenDone { self.restartWhenDone = false; self.start() }
-            }
-        }
-        do { try p.run() } catch {
-            let a = NSAlert(); a.messageText = "Wilco could not start"; a.informativeText = error.localizedDescription; a.runModal(); return
-        }
-        run = p; input = pipe.fileHandleForWriting
-        setStatus("Starting…")
+        return p
     }
-    /// Enter, as in the terminal: listening on or off, or wake it from sleep.
-    @objc func toggle() { input?.write("\n".data(using: .utf8)!) }
-    @objc func stop() {
-        guard let p = run else { return }
-        try? input?.close()                       // hear.py ends cleanly when its input ends
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if p.isRunning { p.terminate() } }
-    }
-    func restartIfRunning() {
-        guard run != nil else { return }
-        restartWhenDone = true
-        stop()
-    }
-    @objc func quit() {
-        if let p = run {
-            run = nil
-            try? input?.close()
-            let deadline = Date().addingTimeInterval(3)
-            while p.isRunning && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
-            if p.isRunning { p.terminate() }
-        }
-        NSApp.terminate(nil)
-    }
-    func applicationWillTerminate(_ n: Notification) {
-        if let p = run, p.isRunning { try? input?.close(); p.terminate() }
-    }
+    @objc func toggle() { runner.enter() }
+    @objc func stop() { runner.stop() }
+    func restartIfRunning() { runner.restart() }
+    @objc func quit() { runner.quit(); NSApp.terminate(nil) }
+    func applicationWillTerminate(_ n: Notification) { runner.quit(wait: false) }
 }
 
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
