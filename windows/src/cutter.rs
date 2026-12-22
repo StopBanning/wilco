@@ -1,5 +1,7 @@
-//! The pause rule, the same as ears.swift's Cutter: plain sound level against a moving floor. Fed 10 ms frames of
-//! 16 kHz mono samples, in order. Nothing here is Windows-only, so it is tested on any machine.
+//! The pause rule, the same as ears.swift's Cutter: plain sound level against what the room sounds like without speech.
+//! Fed 10 ms frames of 16 kHz mono samples, in order. Nothing here is Windows-only, so it is tested on any machine.
+
+use std::collections::VecDeque;
 
 pub const RATE: usize = 16_000;
 pub const FRAME: usize = 160; // 10 ms at 16 kHz
@@ -35,13 +37,72 @@ pub enum Event {
     Listening,
 }
 
+/// What the room sounds like when nobody speaks, and so how loud speech has to be.
+///
+/// In a quiet room speech is 2.8 times the floor, and at least `min_level`; the floor follows the quiet frames.
+/// That alone fails next to a machine (22 Dec: an air compressor, a fan, a vacuum cleaner 9 dB below the voice): its
+/// hum is over the line from the start, so no frame is ever quiet, the floor never follows, and a piece ran to its
+/// 30 s limit. So: when two seconds go by without one quiet moment, the room is noisy, and speech is what stands out
+/// from the quietest moment of those two seconds and from how the noise itself goes up and down.
+struct Room {
+    floor: f32,                   // the level of the quiet frames, moved slowly
+    spread: f32,                  // how far those frames stray from it
+    tenth: VecDeque<f32>,         // the last 100 ms, as power
+    lows: VecDeque<(usize, f32)>, // 100 ms levels that can still be the quietest of the last two seconds
+    at: usize,
+    noisy: bool,
+}
+
+const ROOM_WINDOW: usize = 200; // two seconds of frames
+
+impl Room {
+    fn new() -> Room {
+        Room { floor: 0.003, spread: 0.0, tenth: VecDeque::new(), lows: VecDeque::new(), at: 0, noisy: false }
+    }
+
+    /// The level this frame has to be over to count as speech.
+    fn need(&mut self, rms: f32, min_level: f32) -> f32 {
+        self.at += 1;
+        self.tenth.push_back(rms * rms);
+        if self.tenth.len() > 10 {
+            self.tenth.pop_front();
+        }
+        let now = (self.tenth.iter().sum::<f32>() / self.tenth.len() as f32).sqrt();
+        while self.lows.back().is_some_and(|b| b.1 >= now) {
+            self.lows.pop_back();
+        }
+        self.lows.push_back((self.at, now));
+        if self.lows[0].0 + ROOM_WINDOW <= self.at {
+            self.lows.pop_front();
+        }
+        let low = self.lows[0].1;
+        self.noisy = self.at > 50 && low > if self.noisy { min_level * 0.6 } else { min_level };
+        if self.noisy {
+            (low * 1.5).max(self.floor + self.spread * 3.0).max(min_level)
+        } else {
+            (self.floor * 2.8).max(min_level)
+        }
+    }
+
+    /// A frame nobody spoke in.
+    fn learn(&mut self, rms: f32) {
+        self.floor = (self.floor * 0.995 + rms * 0.005).min(0.05).max(0.0008);
+        self.spread = self.spread * 0.995 + (rms - self.floor).abs() * 0.005;
+    }
+}
+
 pub struct Cutter {
     pub rules: Rules,
-    floor: f32,
+    loudness: Loudness,
+    room: Room,
     in_speech: bool,
     quiet_run: usize,
     speech_frames: usize,
-    recent: Vec<bool>,
+    recent: Vec<(bool, f32)>,     // loud or not, and the level, for the last start_window_ms
+    lately: VecDeque<bool>,       // loud or not, for the last 80 ms
+    heard: Vec<f32>,              // the levels of the open piece, frame by frame
+    judged: f32,                  // the level they were judged by
+    clear: usize,                 // how many of its frames were clearly loud: twice what speech needs
     ring: Vec<f32>,
     piece: Vec<f32>,
     pub muted: bool,
@@ -53,18 +114,37 @@ pub struct Cutter {
     pub levels: Vec<f32>,
 }
 
-fn level(f: &[f32]) -> f32 {
-    let mut s: f32 = 0.0;
-    for x in f {
-        s += x * x;
+/// How loud 10 ms of sound are, without a constant that the microphone adds.
+///
+/// A webcam's turned out to add one (22 Dec, a Logitech C270: 0.0078 on every sample, in a room whose own sound was
+/// 0.0016). That is no sound at all, but it counted as one that never stops, so a voice 12 dB softer than usual was
+/// never heard: 0 of 120 requests, where the same room without the constant gave 117. The constant is the average of
+/// about the last second. Only the measuring leaves it out; the recording stays as it is. (Taking away everything
+/// below 20 Hz did as much, but made every click longer; below 80 Hz cost deep, soft voices 9 of 120.)
+/// The same in ears.swift: change both.
+#[derive(Default)]
+struct Loudness {
+    constant: f64,
+    n: f64,
+}
+
+impl Loudness {
+    fn of(&mut self, f: &[f32]) -> f32 {
+        let mut sum = 0.0;
+        for v in f {
+            self.n = (self.n + 1.0).min(RATE as f64);
+            self.constant += (*v as f64 - self.constant) / self.n;
+            let x = *v as f64 - self.constant;
+            sum += x * x;
+        }
+        (sum / f.len().max(1) as f64).sqrt() as f32
     }
-    (s / (f.len().max(1) as f32)).sqrt()
 }
 
 impl Cutter {
     pub fn new(rules: Rules) -> Cutter {
-        Cutter { rules, floor: 0.003, in_speech: false, quiet_run: 0, speech_frames: 0, recent: vec![],
-                 ring: vec![], piece: vec![], muted: false, early_at: None, speech_at_early: 0, level_frames: 0,
+        Cutter { rules, loudness: Loudness::default(), room: Room::new(), in_speech: false, quiet_run: 0, speech_frames: 0, recent: vec![],
+                 lately: VecDeque::new(), heard: vec![], judged: 0.0, clear: 0, ring: vec![], piece: vec![], muted: false, early_at: None, speech_at_early: 0, level_frames: 0,
                  events: vec![], levels: vec![] }
     }
 
@@ -78,16 +158,22 @@ impl Cutter {
             return;
         }
         let r = self.rules.clone();
-        let rms = level(f);
+        let rms = self.loudness.of(f);
         self.level_frames += 1;
         if self.level_frames % 3 == 0 {
             self.levels.push(rms);
         }
-        // Speech is well above the floor and above an absolute minimum; the floor follows quiet stretches only.
-        let loud = rms > (self.floor * 2.8).max(r.min_level);
+        let need = self.room.need(rms, r.min_level);
+        let loud = rms > need;
         if !loud {
-            self.floor = self.floor * 0.995 + rms * 0.005;
-            self.floor = self.floor.min(0.05).max(0.0008);
+            self.room.learn(rms);
+        }
+        self.lately.push_back(loud);
+        if self.lately.len() > 8 {
+            self.lately.pop_front();
+        }
+        if self.in_speech && self.room.noisy && need > self.judged * 1.2 {
+            self.judge_again(need);
         }
         if !self.in_speech {
             self.ring.extend_from_slice(f);
@@ -96,25 +182,38 @@ impl Cutter {
                 let extra = self.ring.len() - keep;
                 self.ring.drain(..extra);
             }
-            self.recent.push(loud);
+            self.recent.push((loud, rms));
             if self.recent.len() > r.start_window_ms / 10 {
                 self.recent.remove(0);
             }
-            let loud_run = self.recent.iter().filter(|x| **x).count(); // a short dip no longer resets it
+            let loud_run = self.recent.iter().filter(|x| x.0).count(); // a short dip no longer resets it
             if loud && loud_run * 10 >= r.start_ms {
                 self.in_speech = true;
                 self.piece = std::mem::take(&mut self.ring);
                 self.quiet_run = 0;
                 self.speech_frames = loud_run;
+                self.heard = self.recent.iter().map(|x| x.1).collect();
+                self.judged = need;
+                self.clear = self.heard.iter().filter(|x| **x > need * 2.0).count();
                 self.recent.clear();
                 self.events.push(Event::Speech);
             }
             return;
         }
         self.piece.extend_from_slice(f);
+        self.heard.push(rms);
         if loud {
-            self.quiet_run = 0;
             self.speech_frames += 1;
+        }
+        if rms > need * 2.0 {
+            self.clear += 1;
+        }
+        // One or two loud frames are a key, a click, a valve, not a voice that goes on: they no longer hold a piece open
+        // (22 Dec: somebody typing nearby kept every request open). Except when nothing in the piece was clearly loud
+        // yet: a very soft voice only peeks over the line now and then (8 of 120 were cut in two without this).
+        let peeking = !self.room.noisy && self.clear < 8;
+        if loud && (peeking || self.lately.iter().filter(|x| **x).count() >= 3) {
+            self.quiet_run = 0;
         } else {
             self.quiet_run += 1;
         }
@@ -133,12 +232,37 @@ impl Cutter {
         }
     }
 
+    /// The room turns out to be louder than it was taken for: what was kept so far is judged again by what counts as
+    /// speech in it. A machine that was switched on is dropped; somebody who spoke over it is kept, and may have
+    /// finished already.
+    fn judge_again(&mut self, need: f32) {
+        self.judged = need;
+        self.speech_frames = self.heard.iter().filter(|v| **v > need).count();
+        self.quiet_run = self.heard.iter().rev().take_while(|v| **v <= need).count();
+        if self.speech_frames * 10 >= self.rules.min_speech_ms {
+            return;
+        }
+        self.events.push(Event::Short { loud_ms: self.speech_frames * 10 });
+        let keep = (RATE * self.rules.pre_roll_ms / 1000).min(self.piece.len());
+        self.ring = self.piece.split_off(self.piece.len() - keep);
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.in_speech = false;
+        self.recent.clear();
+        self.piece.clear();
+        self.heard.clear();
+        self.speech_frames = 0;
+        self.quiet_run = 0;
+        self.early_at = None;
+        self.speech_at_early = 0;
+    }
+
     pub fn close(&mut self) {
         if !self.in_speech {
             return;
         }
-        self.in_speech = false;
-        self.recent.clear();
         // Keep a little of the quiet at the end; the speech model likes a clean stop.
         let keep_tail = RATE * 300 / 1000;
         let trailing = self.quiet_run * FRAME;
@@ -157,11 +281,7 @@ impl Cutter {
         } else {
             self.events.push(Event::Short { loud_ms: self.speech_frames * 10 });
         }
-        self.piece.clear();
-        self.speech_frames = 0;
-        self.quiet_run = 0;
-        self.early_at = None;
-        self.speech_at_early = 0;
+        self.reset();
     }
 
     pub fn set_muted(&mut self, m: bool) {
@@ -174,9 +294,14 @@ impl Cutter {
         self.events.push(if m { Event::Muted } else { Event::Listening });
     }
 
+    /// Another microphone adds another constant, or none.
+    pub fn new_microphone(&mut self) {
+        self.loudness = Loudness::default();
+    }
+
     /// The end of a recording is silence that never ends: close what is open.
     pub fn finish_feed(&mut self) {
-        let quiet = [0f32; FRAME];
+        let quiet = [self.loudness.constant as f32; FRAME];
         for _ in 0..(self.rules.pause_ms / 10 + 1) {
             self.feed(&quiet);
         }
@@ -278,6 +403,144 @@ mod tests {
         c.set_muted(false);
         assert_eq!(c.drain(), vec![Event::Muted, Event::Listening]);
         assert!(c.levels.is_empty());
+    }
+
+    /// Steady noise, a little different in every frame, the same every time.
+    fn hum(ms: usize, amp: f32) -> Vec<f32> {
+        let mut seed = 1u32;
+        (0..RATE * ms / 1000).map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            amp * 1.732 * ((seed >> 8) as f32 / 8_388_608.0 - 1.0)
+        }).collect()
+    }
+
+    fn over(noise: Vec<f32>, voices: &[(usize, usize, f32)]) -> Vec<f32> {
+        let mut a = noise;
+        for &(from, ms, amp) in voices {
+            for (i, v) in tone(ms, amp).into_iter().enumerate() {
+                a[from * RATE / 1000 + i] += v;
+            }
+        }
+        a
+    }
+
+    fn pieces(ev: &[Event]) -> Vec<f32> {
+        ev.iter().filter_map(|e| if let Event::Piece { samples, .. } = e { Some(samples.len() as f32 / RATE as f32) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_machine_does_not_hold_a_request_open() {
+        // The voice is 6 dB over the machine. Before 22 Dec this was one piece of 30 s.
+        let a = over(hum(20_000, 0.02), &[(6_000, 1_500, 0.0566), (12_000, 1_000, 0.0566)]);
+        let ev = run(Rules::default(), &a);
+        let p = pieces(&ev);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0] > 1.6 && p[0] < 2.4 && p[1] > 1.1 && p[1] < 1.9, "{p:?}");
+    }
+
+    #[test]
+    fn a_machine_switched_on_is_dropped_and_said_so() {
+        let mut a = tone(1_000, 0.0);
+        a.extend(hum(8_000, 0.02));
+        let ev = run(Rules::default(), &a);
+        assert_eq!(pieces(&ev).len(), 0);
+        assert!(matches!(ev.last(), Some(Event::Short { .. })), "whoever was told of speech is told it was none");
+    }
+
+    #[test]
+    fn a_request_begun_before_the_machine_is_kept_whole() {
+        let mut a = tone(1_000, 0.0);
+        a.extend(over(hum(9_000, 0.02), &[(0, 1_800, 0.0849)]));
+        let ev = run(Rules::default(), &a);
+        let p = pieces(&ev);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0] > 1.8 && p[0] < 2.6, "{p:?}");
+    }
+
+    #[test]
+    fn a_long_sentence_in_a_quiet_room_is_one_piece() {
+        // Twelve seconds without a quiet moment look like a noisy room; the sentence must not be cut for it.
+        let mut a = tone(500, 0.0);
+        for i in 0..60 {
+            a.extend(tone(200, if i % 2 == 0 { 0.08 } else { 0.02 }));
+        }
+        a.extend(tone(1_500, 0.0));
+        let ev = run(Rules::default(), &a);
+        let p = pieces(&ev);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0] > 12.0, "{p:?}");
+    }
+
+    #[test]
+    fn typing_does_not_hold_a_request_open() {
+        let mut a = tone(500, 0.0);
+        a.extend(tone(120, 0.015)); // begun softly
+        a.extend(tone(880, 0.1));
+        for _ in 0..20 {
+            a.extend(tone(190, 0.0));
+            a.extend(tone(20, 0.3));
+        }
+        let ev = run(Rules::default(), &a);
+        assert!(pieces(&ev)[0] < 1.8, "{:?}", pieces(&ev));
+    }
+
+    #[test]
+    fn a_very_soft_voice_is_not_cut_where_it_dips() {
+        // It is over the line for 100 ms at first, and after that for 20 ms in every 200.
+        let mut a = tone(2_000, 0.001);
+        a.extend(tone(100, 0.0085));
+        for _ in 0..12 {
+            a.extend(tone(180, 0.001));
+            a.extend(tone(20, 0.0085));
+        }
+        a.extend(tone(1_500, 0.0));
+        let p = pieces(&run(Rules::default(), &a));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0] > 2.5, "{p:?}");
+    }
+
+    #[test]
+    fn a_microphone_that_adds_a_constant_hears_a_soft_voice() {
+        // As a webcam gave it: 0.0078 on every sample. The voice's level is 0.0106, under 2.8 times that.
+        let mut a = over(hum(6_000, 0.0016), &[(3_000, 1_000, 0.015)]);
+        let plain = pieces(&run(Rules::default(), &a));
+        a.iter_mut().for_each(|x| *x += 0.0078);
+        let p = pieces(&run(Rules::default(), &a));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p, plain, "the constant changes nothing");
+        assert!(matches!(run(Rules::default(), &a).last(), Some(Event::Piece { .. })), "the end of the recording is no sound");
+    }
+
+    #[test]
+    fn another_microphone_is_not_a_sound() {
+        let mut c = Cutter::new(Rules::default());
+        let mut f = Framer::default();
+        f.take(&hum(3_000, 0.0016).iter().map(|x| x + 0.0078).collect::<Vec<_>>(), &mut c);
+        c.close();
+        c.new_microphone();
+        f.take(&hum(3_000, 0.0016), &mut c);
+        assert!(c.drain().is_empty());
+    }
+
+    #[test]
+    fn a_constant_is_not_loud_but_a_deep_voice_is() {
+        let level = |hz: f32, constant: f32| {
+            let mut l = Loudness::default();
+            let x: Vec<f32> = (0..RATE * 3).map(|i| constant + 0.1 * (i as f32 * hz * 2.0 * std::f32::consts::PI / RATE as f32).sin()).collect();
+            x.chunks(FRAME).map(|f| l.of(f)).skip(100).fold((1.0f32, 0.0f32), |m, v| (m.0.min(v), m.1.max(v)))
+        };
+        let (low, high) = level(200.0, 0.3);
+        assert!(low > 0.0700 && high < 0.0712, "{low} {high}: 0.1 loud at its peaks is 0.0707, whatever is added");
+        let mut l = Loudness::default();
+        let still: Vec<f32> = vec![0.0078; RATE];
+        assert!(still.chunks(FRAME).all(|f| l.of(f) < 1e-6), "not at the start either");
+    }
+
+    #[test]
+    fn a_soft_voice_right_after_the_machine_stops() {
+        let mut a = hum(8_000, 0.02);
+        a.extend(over(hum(6_000, 0.0003), &[(3_000, 1_000, 0.03)]));
+        assert_eq!(pieces(&run(Rules::default(), &a)).len(), 1);
     }
 
     #[test]
