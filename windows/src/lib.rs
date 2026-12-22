@@ -8,6 +8,7 @@ pub mod ears;
 pub mod gates;
 pub mod mcp;
 pub mod notify;
+pub mod opening;
 pub mod session;
 pub mod signals;
 pub mod wav;

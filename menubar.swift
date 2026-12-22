@@ -123,6 +123,11 @@ func sayAloud(_ text: String) {
 }
 
 // ---------------------------------------------------------------- settings
+/// Off until somebody turns it on: a microphone never opens by itself unless a person chose that.
+var listensWhenOpened: Bool {
+    get { defaults.bool(forKey: "listenOnOpening") }
+    set { defaults.set(newValue, forKey: "listenOnOpening") }
+}
 var chosenApps: [String] {
     get { defaults.stringArray(forKey: "apps") ?? [] }
     set { defaults.set(newValue, forKey: "apps") }
@@ -571,10 +576,45 @@ final class Runner {
     }
 }
 
+/// "Start listening when Wilco opens": after a restart nobody has to click anything. When something is missing, the setup
+/// window shows it as ever, and this looks again until it is there. (A check that failed for a moment at login would else
+/// leave somebody who can't use their hands in front of a window with nothing but green marks.)
+final class Opener {
+    var wanted: () -> Bool = { false }            // the setting, as it is now
+    var alone: () -> Bool = { true }              // a second Wilco would answer the same voice
+    var missing: () -> [String] = { [] }          // in plain words
+    var start: () -> Bool = { true }
+    var say: (String) -> Void = { _ in }          // only when it takes long: with everything in place it starts without a word
+    /// Seconds. The copy that just moved itself to Applications is gone in a moment; to one that stays, this leaves it.
+    var every = 5.0, slower = 30.0, slowAfter = 120.0, sayAfter = 20.0, leaveAfter = 15.0
+
+    private var next: DispatchWorkItem?, opened = Date(), said = false
+
+    /// Wilco opened, and this is missing.
+    func begin(_ needs: [String]) { opened = Date(); look(needs) }
+    /// A person started or stopped it, or closes Wilco: from here on it is theirs.
+    func end() { next?.cancel(); next = nil }
+
+    private func look(_ known: [String]? = nil) {
+        next = nil
+        let waited = Date().timeIntervalSince(opened), one = alone()
+        guard wanted(), one || waited < leaveAfter else { return }
+        let needs = known ?? missing()
+        if needs.isEmpty && one && start() { return }
+        if !needs.isEmpty && waited >= sayAfter && !said {
+            said = true
+            say("Wilco isn't listening yet. Still to do: " + needs.joined(separator: ", ") + ".")
+        }
+        let w = DispatchWorkItem { [weak self] in self?.look() }
+        next = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + (waited < slowAfter ? every : slower), execute: w)
+    }
+}
+
 // ---------------------------------------------------------------- the app
 final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    let runner = Runner()
+    let runner = Runner(), opener = Opener()
     var status = "Off"
     let overlayId = "wilco\(getpid())"
 
@@ -594,10 +634,21 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, let s = note.object as? String, let d = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] else { return }
             if let st = d["status"] as? String, !st.isEmpty, d["level"] == nil { self.setStatus(st) }
         }
-        if translocated || !missing().isEmpty || !defaults.bool(forKey: "setUp") || defaults.bool(forKey: "setupWalking") {
+        let needs = missing()
+        if translocated || !needs.isEmpty || !defaults.bool(forKey: "setUp") || defaults.bool(forKey: "setupWalking") {
             defaults.set(true, forKey: "setUp")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.welcome() }
         }
+        opener.wanted = { listensWhenOpened && !translocated }      // that copy has to move to Applications first
+        opener.alone = { NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").count < 2 }
+        opener.missing = { [unowned self] in self.toListen(self.missing()) }
+        opener.start = { [unowned self] in self.setupWindow?.close(); return self.runner.start() == nil }
+        opener.say = { if voice != "-" { sayAloud($0) } }
+        opener.begin(toListen(needs))
+    }
+    /// What it still needs before it can listen, in plain words.
+    func toListen(_ needs: [Need]) -> [String] {
+        needs.map(\.what) + (!anyApp && chosenApps.isEmpty ? ["choose the apps it may use, in its menu"] : [])
     }
 
     func setStatus(_ s: String) {
@@ -685,6 +736,8 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         login.isEnabled = Bundle.main.bundleIdentifier != nil
         menu.addItem(login)
+        let listens = add(menu, "Start listening when Wilco opens", #selector(toggleListens))
+        listens.state = listensWhenOpened ? .on : .off; listens.isEnabled = login.isEnabled
         add(menu, "Settings…", #selector(showSettings), key: ",")
         add(menu, "Setup…", #selector(welcome))
         add(menu, "Show what it heard (log)", #selector(openLog))
@@ -811,10 +864,22 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func pickModel(_ s: NSMenuItem) { model = s.representedObject as? String ?? "sonnet"; restartIfRunning() }
     @objc func toggleLogin() {
         do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
-        } catch {
-            let a = NSAlert(); a.messageText = "Could not change that"; a.informativeText = error.localizedDescription; a.runModal()
-        }
+            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister(); return }
+            try SMAppService.mainApp.register()
+        } catch where SMAppService.mainApp.status != .requiresApproval {
+            let a = NSAlert(); a.messageText = "Could not change that"; a.informativeText = error.localizedDescription; a.runModal(); return
+        } catch {}
+        guard SMAppService.mainApp.status == .requiresApproval else { return }
+        let a = NSAlert(); a.messageText = "macOS doesn't let Wilco open at login"
+        a.informativeText = "Somebody turned that off in System Settings. Turn on Wilco there, under General > Login Items."
+        a.addButton(withTitle: "Open Login Items"); a.addButton(withTitle: "Not now")
+        if a.runModal() == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+    }
+    /// For somebody who can't click: after a restart Wilco opens and listens. That takes both, so it turns on "Open at
+    /// login" too. Nothing changes for the Wilco that runs now.
+    @objc func toggleListens() {
+        listensWhenOpened.toggle()
+        if listensWhenOpened && SMAppService.mainApp.status != .enabled { toggleLogin() }
     }
     @objc func openLog() {
         let f = home + "/wilco.log"
@@ -832,6 +897,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             a.informativeText = "Wilco is set to use only the apps you choose. Pick some under \u{201C}Apps Wilco may use\u{201D} in its menu, or turn on Any app."
             a.runModal(); item.button?.performClick(nil); return
         }
+        opener.end()
         if let error = runner.start() {
             let a = NSAlert(); a.messageText = "Wilco could not start"; a.informativeText = error.localizedDescription; a.runModal()
         }
@@ -865,9 +931,9 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return p
     }
     @objc func toggle() { runner.enter() }
-    @objc func stop() { runner.stop() }
+    @objc func stop() { opener.end(); runner.stop() }
     func restartIfRunning() { runner.restart() }
-    @objc func quit() { runner.quit(); NSApp.terminate(nil) }
+    @objc func quit() { opener.end(); runner.quit(); NSApp.terminate(nil) }
     func applicationWillTerminate(_ n: Notification) { runner.quit(wait: false) }
 }
 

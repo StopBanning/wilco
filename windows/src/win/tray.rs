@@ -13,6 +13,7 @@
 use super::apps::{self, wide};
 use crate::again::Again;
 use crate::notify;
+use crate::opening::{Next, Opening};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::fs::OpenOptions;
@@ -38,6 +39,7 @@ const WM_ENDED: u32 = WM_APP + 2;
 const TIMER_RESTART: usize = 1;
 const TIMER_KILL: usize = 2;
 const TIMER_AGAIN: usize = 3;
+const TIMER_OPENING: usize = 4;
 const FIRST_CMD: usize = 1000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -73,6 +75,7 @@ enum Act {
     GetVoices,
     Model(String),
     Login,
+    Listens,
     Set(&'static str, &'static str),
     Flag(&'static str),
     EditSettings,
@@ -97,6 +100,8 @@ struct Tray {
     again: Again,
     /// It ended by itself and starts again when the timer rings, as it was.
     waiting: Option<&'static str>,
+    /// It opened then, is set to listen by itself, and something was still missing.
+    opening: Option<(Opening, Instant)>,
     acts: Vec<Act>,
     taskbar_created: u32,
     overlay_id: String,
@@ -425,6 +430,7 @@ fn build_menu() -> HMENU {
         sep(menu);
 
         item(menu, &mut acts, "Open at login", Act::Login, login_on(), true, false);
+        item(menu, &mut acts, "Start listening when Wilco opens", Act::Listens, listens_when_opened(&m), true, false);
         // Settings: the Mac's Settings window, as submenus of choices.
         let sm = CreatePopupMenu().unwrap_or_default();
         for (key, _, title, opts) in CHOICES {
@@ -542,7 +548,14 @@ fn run_act(a: Act) {
             save(&m);
             restart_if_running();
         }
-        Act::Login => set_login(!login_on()),
+        Act::Login => {
+            let on = !login_on();
+            set_login(on);
+            if on {
+                say_if_blocked();
+            }
+        }
+        Act::Listens => toggle_listens(),
         Act::Set(k, v) => {
             m.insert(k.into(), json!(v));
             save(&m);
@@ -618,6 +631,15 @@ fn login_on() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
+/// Windows has its own switch for what opens at login (Settings > Apps > Startup). Off there, the entry above does nothing.
+fn login_blocked() -> bool {
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    let name = wide("Wilco");
+    let (mut buf, mut len) = ([0u8; 12], 12u32);
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
+    r.is_ok() && buf[0] & 1 == 1
+}
+
 fn set_login(on: bool) {
     let key = wide(RUN_KEY);
     let name = wide("Wilco");
@@ -634,6 +656,69 @@ fn set_login(on: bool) {
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()));
         }
+    }
+}
+
+// ---------------------------------------------------------------- listening as soon as it opens
+
+/// Off until somebody turns it on: a microphone never opens by itself unless a person chose that.
+fn listens_when_opened(m: &Map<String, Value>) -> bool {
+    m.get("listenOnOpening").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// For somebody who can't click: after a restart Wilco opens and listens. That takes both, so it turns on "Open at login"
+/// too. Nothing changes for the Wilco that runs now.
+fn toggle_listens() {
+    let mut m = load();
+    let on = !listens_when_opened(&m);
+    m.insert("listenOnOpening".into(), json!(on));
+    save(&m);
+    if on {
+        if !login_on() {
+            set_login(true);
+        }
+        say_if_blocked();
+    }
+}
+
+fn say_if_blocked() {
+    if login_blocked() && message("Windows doesn't let Wilco open at login", "Somebody turned that off in Settings. Turn on Wilco there, under Apps > Startup. Open it now?", MB_YESNO) == IDYES {
+        open("ms-settings:startupapps");
+    }
+}
+
+/// It opened and is set to listen: it starts once nothing is missing. A person who starts or stops it, or turns this off
+/// meanwhile, ends that.
+fn look() {
+    let m = load();
+    let (hwnd, waited) = TRAY.with(|t| {
+        let t = t.borrow();
+        (t.hwnd, t.opening.as_ref().map(|o| o.1.elapsed()))
+    });
+    let Some(waited) = waited.filter(|_| listens_when_opened(&m)) else {
+        TRAY.with(|t| t.borrow_mut().opening = None);
+        return;
+    };
+    let mut needs: Vec<&str> = missing().iter().map(|n| n.what).collect();
+    if !any_app(&m) && chosen_apps(&m).is_empty() {
+        needs.push("choose the apps it may use, in its menu");
+    }
+    match TRAY.with(|t| t.borrow_mut().opening.as_mut().map(|o| o.0.next(waited, &needs))) {
+        Some(Next::Start) => {
+            TRAY.with(|t| t.borrow_mut().opening = None);
+            if listen(None).is_err() {
+                come_back(Duration::ZERO, "Starting"); // a little later once more
+            }
+        }
+        Some(Next::Look { after, say }) => {
+            if let Some(s) = say {
+                say_aloud(&s);
+            }
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_OPENING, after.as_millis() as u32, None);
+            }
+        }
+        None => {}
     }
 }
 
@@ -722,7 +807,11 @@ fn start() {
         return;
     }
     no_longer_waiting();
-    TRAY.with(|t| t.borrow_mut().again.by_hand());
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        t.again.by_hand();
+        t.opening = None;
+    });
     if let Err(e) = listen(None) {
         set_status("Off");
         message("Wilco could not start", &e.to_string(), MB_OK | MB_ICONWARNING);
@@ -875,7 +964,11 @@ fn toggle() {
 }
 
 fn stop() {
-    TRAY.with(|t| t.borrow_mut().restart_when_done = false);
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        t.restart_when_done = false;
+        t.opening = None;
+    });
     if no_longer_waiting() {
         set_status("Off");
     } else {
@@ -996,6 +1089,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if back.is_some() && listen(back).is_err() {
                     come_back(Duration::ZERO, "Starting"); // not even that: later once more
                 }
+            } else if wp.0 == TIMER_OPENING {
+                look();
             }
             LRESULT(0)
         }
@@ -1039,6 +1134,7 @@ pub fn main() -> i32 {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class = wide("WilcoTray");
+        let second = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).is_ok(); // another Wilco is open already
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
         // Titled like the pill's window, so the pill's news reaches it too (never shown).
@@ -1057,6 +1153,11 @@ pub fn main() -> i32 {
             t.taskbar_created = RegisterWindowMessageW(PCWSTR(tc.as_ptr()));
         });
         add_icon();
+        // A second Wilco does not: two would answer the same voice.
+        if !second && listens_when_opened(&load()) {
+            TRAY.with(|t| t.borrow_mut().opening = Some((Opening::default(), Instant::now())));
+            look(); // before the message below, which waits for a click
+        }
         if !missing().is_empty() {
             welcome();
         }
