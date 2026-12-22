@@ -148,6 +148,12 @@ voice, how patiently it listens, and the pill's look.
 Its name is up to you: call it anything, and it wakes to "Hey" and that name. Names of two or three syllables that
 are not everyday words work best. In our tests with 20 voices, "Wilco, wake up" was heard 20 times out of 20.
 
+While Wilco is asleep its microphone stays on, so its name wakes it however long it has slept. A sentence that starts with
+"wake up" wakes it too. Until then, what it hears is turned into words on your Mac, checked for that and thrown away:
+nothing is sent or saved. A microphone that is on also keeps the Mac from going to sleep by itself. If you would rather
+have it turn off after 20 minutes asleep, that is **Microphone while asleep** in Settings; from then on, only Wilco's menu
+turns it back on. Saying "stop listening" or "mute" turns it off in the same way, and "goodbye" ends Wilco.
+
 <details>
 <summary><b>Running from the terminal, and every setting</b></summary>
 
@@ -175,7 +181,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
 | `VD_SLEEP_MIN` | Minutes with no request before it falls asleep (default 5). |
 | `VD_SLEEP_IGNORED` | Things not meant for it before it falls asleep (default 3, counted since your last request). Things you tell it for a request that's coming don't count, up to 8. |
-| `VD_CLOSE_MIN` | Minutes asleep before the microphone closes (default 20). |
+| `VD_CLOSE_MIN` | Minutes asleep before the microphone turns off (default 0: it stays on, so its name wakes it however long it has slept). |
 | `VD_WAKE` | Your own wake phrase, as a regular expression. |
 | `VD_PAUSE` | Milliseconds of quiet that end what you said (default 800). |
 | `VD_PATIENCE` | Seconds it waits for the rest when what you said sounds unfinished (default 2). Raise it if you need longer pauses. |

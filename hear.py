@@ -72,10 +72,14 @@ def log(**d):
 
 pill_q = queue.Queue()
 
+ears_failed = threading.Event()  # the microphone would not start; it is tried again every so often (watch_ears)
+
 def pill(**d):
     """18 Dec: was a vd launch the caller waited for (about 40 ms each, several per request, one just before the
     request went to the agent). Now in order, on its own thread."""
     if a.overlay_id:
+        if ears_failed.is_set() and str(d.get("status", "")).startswith(("Listening", "Asleep")):
+            d.update(state="warn", status="Not listening")       # never "say Wilco, wake up" while it can't hear
         args = [plat.exe(HERE, "vd"), "show", "--id", a.overlay_id]
         for k, v in d.items():
             args += ["--" + k, v]
@@ -417,17 +421,21 @@ def read_claude():
 # ---- the ears and the words
 # Speech to text: Larynx when it is installed (VD_SPEECH=larynx), else the Mac's own recognizer inside ears
 # (VD_SPEECH=apple): nothing else to install.
-SPEECH = os.environ.get("VD_SPEECH") or ("larynx" if os.path.exists(LARYNX) else "apple")
-SPEECH_CMD = [LARYNX, "serve"] if SPEECH == "larynx" else [a.ears or os.path.join(HERE, "ears"), "--serve"]
-if plat.WINDOWS:                 # Windows: Larynx's serve when VD_LARYNX names one, else stt.ps1 (see plat.py)
-    SPEECH_CMD = plat.stt_cmd(HERE, LARYNX)
-larynx = subprocess.Popen(SPEECH_CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, text=True, bufsize=1)
+def start_speech():
+    global larynx
+    speech = os.environ.get("VD_SPEECH") or ("larynx" if os.path.exists(LARYNX) else "apple")
+    cmd = [LARYNX, "serve"] if speech == "larynx" else [a.ears or os.path.join(HERE, "ears"), "--serve"]
+    if plat.WINDOWS:             # Windows: Larynx's serve when VD_LARYNX names one, else stt.ps1 (see plat.py)
+        cmd = plat.stt_cmd(HERE, LARYNX)
+    larynx = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+start_speech()
 ears_cmd = [a.ears or plat.exe(HERE, "ears"), "--pause", a.pause, "--early", a.early, "--out", SPOOL]
 if a.feed:
     ears_cmd += ["--feed-dir", a.feed] if os.path.isdir(a.feed) else ["--feed", a.feed, "--pace"]
 OVERLAY_ENV = dict(os.environ, VD_OVERLAY=a.overlay_id) if a.overlay_id else None   # the pill's waveform and pointer
 ears = None                      # runs only while listening, so the microphone is closed the rest of the time
+ears_lock = threading.RLock()    # turning it off and opening it again (watch_ears) never cross: off stays off
 listening = threading.Event()
 words = queue.Queue()
 
@@ -485,10 +493,37 @@ def finished(text):
 FILLER = re.compile(r"^(um+|uh+|hmm+|mm+|ah+|oh|okay|ok|so|yeah|and)\W*$", re.I)
 
 larynx_lock = threading.Lock()
+SPEECH_WAIT = float(os.environ.get("VD_SPEECH_WAIT") or 60)      # seconds for one piece: only an engine that hangs takes that long
+
+def at_most(seconds, proc, fn, *args):
+    """fn(*args), which reads from proc: proc is ended when that takes longer, so nothing waits on it for ever."""
+    t = threading.Timer(seconds, proc.kill)
+    t.daemon = True
+    t.start()
+    try:
+        return fn(*args)
+    finally:
+        t.cancel()
 
 def transcribe(path, n):
+    """The words in a piece of sound, "" when there are none; it never raises. An engine that ended or hung used to leave
+    Wilco deaf with its microphone open, and every later piece of sound lying on the disk (21 Dec: found when the
+    microphone began to stay on all night). Now it is started again and asked once more."""
     with larynx_lock:
-        return _transcribe(path, n)
+        for again in (False, True):
+            try:
+                if again:
+                    log(event="speech_restarted", code=larynx.poll())
+                    larynx.kill()
+                    start_speech()
+                    if (at_most(SPEECH_WAIT, larynx, larynx_ready) or {}).get("event") != "ready":
+                        break
+                text = at_most(SPEECH_WAIT, larynx, _transcribe, path, n)
+                if text is not None:
+                    return text
+            except (OSError, ValueError) as e:
+                log(event="speech_failed", why=repr(e)[:200])
+    return ""
 
 def _transcribe(path, n):
     larynx.stdin.write(json.dumps({"cmd": "transcribe", "path": path, "mode": "ai", "id": n}) + "\n")
@@ -497,7 +532,7 @@ def _transcribe(path, n):
         m = json.loads(line)
         if m.get("id") == n:
             return (m.get("text") or "").strip()
-    return ""
+    return None                  # it ended without an answer
 
 seg_n = [0]
 early_sent = [False]          # this piece's early cut was sent, so its final piece carries only the rest
@@ -680,6 +715,9 @@ def read_ears(proc):
         ev = m.get("event")
         if ev == "ready" and m.get("source") == "microphone":
             out("(microphone: %s)" % m.get("device", "?"))
+            if ears_failed.is_set() and proc is ears:
+                ears_failed.clear()
+                pill(state="ready", status=ASLEEP if asleep.is_set() else "Listening")
         elif ev == "asking":
             out("macOS is asking whether this may use the microphone: answer it in the window that just appeared.")
         elif ev == "muted" or (ev == "end" and not a.feed):
@@ -689,6 +727,7 @@ def read_ears(proc):
             log(event="short", loud_ms=m.get("loudMs"))
         elif ev == "speech":
             talking.set()
+            heard_at[0] = time.time()
             log(event="speech")
             with held_lock:
                 if held:
@@ -717,6 +756,7 @@ def read_ears(proc):
                 words.put(text)
         elif ev == "segment":
             talking.clear()
+            heard_at[0] = time.time()
             started = m.get("at", time.time()) - m.get("seconds", 0)
             c = confirm[0]
             if c is not None and started < confirm_at[0]:
@@ -763,8 +803,11 @@ def read_ears(proc):
                 speech_end=ended, cut_at=m["at"])
             take_piece(keep, text)
         elif ev == "error":
-            out("Listening failed: " + m.get("message", "?"))
-            pill(state="warn", status="Not listening")
+            if proc is ears and not ears_failed.is_set():        # tried again every so often (watch_ears): said once
+                ears_failed.set()
+                log(event="mic_failed", why=m.get("message", "?"))
+                out("Listening failed: " + m.get("message", "?"))
+                pill(state="warn", status="Not listening")
         elif ev == "end" and a.feed:
             talking.clear()
             log(event="feed_end")
@@ -961,8 +1004,10 @@ def run_instant(hit, text):
 
 def set_listening(on):
     if on:
-        start_ears()
-        listening.set()
+        with ears_lock:
+            ears_failed.clear()
+            start_ears()
+            listening.set()
         out("(listening: talk, then pause; Enter stops it)")
         pill(state="ready", status="Listening")
         if teach_left[0] > 0:
@@ -970,19 +1015,22 @@ def set_listening(on):
             speak("Say hey %s, three times, with a pause after each." % NAME)
             pill(state="ready", status="Say \u201cHey %s\u201d \u00d7 3" % NAME)
     else:
-        listening.clear()
-        stop_ears()
+        with ears_lock:
+            listening.clear()
+            stop_ears()
         out("(not listening, microphone closed: Enter listens again)")
         pill(state="ready", status="Not listening")
 
 # ---- falling asleep (so it never sits through a meeting sending each sentence to the agent): after a few
 # pieces in a row that were not for it, or some minutes with no request, it stops sending anything anywhere. Asleep,
 # speech is still turned into words here on the Mac, only to listen for the wake phrase ("Hey Wilco", or "wake up");
-# nothing else is sent or kept. Enter wakes it too. Asleep long enough, the microphone closes (Enter opens it).
+# nothing else is sent or kept. Enter wakes it too. The microphone stays open however long it sleeps (21 Dec): it used
+# to close after 20 minutes, and then only Enter or the menu opened it, a lock-out for anyone who can't use their hands.
+# VD_CLOSE_MIN (in Settings: "Microphone while asleep") closes it after that many minutes for people who want that.
 SLEEP_IGNORED = int(os.environ.get("VD_SLEEP_IGNORED", "3"))
 SLEEP_SILENT = max(8, SLEEP_IGNORED)     # not for it, or told to it for later ("..."), with no request in between
 SLEEP_IDLE_S = float(os.environ.get("VD_SLEEP_MIN", "5")) * 60
-CLOSE_AFTER_S = float(os.environ.get("VD_CLOSE_MIN", "20")) * 60
+CLOSE_AFTER_S = float(os.environ.get("VD_CLOSE_MIN") or 0) * 60          # 0: never
 # Its name, and so the wake phrase: VD_NAME (default Wilco), heard by sound (wake.py), so "Hey Wilko" counts too.
 # VD_WAKE replaces all that with a regular expression of the person's own.
 NAME = (os.environ.get("VD_NAME") or "Wilco").strip()
@@ -1026,6 +1074,7 @@ def woke(text):
         return text[m.end():].lstrip(" ,.!?").strip() if m else None
     return wakeword.match(text or "", NAME, also=HEARD_AS)
 asleep = threading.Event()
+ASLEEP = "Asleep \u00b7 say \u201c%s, wake up\u201d" % NAME        # heard 20/20 in our tests
 # Since the last request it did something for:
 ignored_run = [0]        # how many answers were "-"
 silent_run = [0]         # how many were "-" or "..."
@@ -1039,7 +1088,7 @@ def fall_asleep(why):
     log(event="asleep", why=why)
     earcon("asleep")
     out('(asleep: nothing is sent until you say "%s, wake up" or "Hey %s" and your request, or press Enter)' % (NAME, NAME))
-    pill(state="ready", status="Asleep \u00b7 say \u201c%s, wake up\u201d" % NAME)   # heard 20/20 in our tests
+    pill(state="ready", status=ASLEEP)
 
 def wake(why):
     asleep.clear(); ignored_run[0] = silent_run[0] = 0; last_activity[0] = time.time()
@@ -1051,18 +1100,60 @@ def wake(why):
 def busy_now():
     last_activity[0] = time.time(); ignored_run[0] = silent_run[0] = 0
 
+heard_at = [0.0]                 # when somebody last began or ended a piece of talking
+
+def mid_sentence():
+    """Somebody is talking, or what they said is still on its way to the agent."""
+    return talking.is_set() or bool(held) or time.time() - heard_at[0] < 3
+
 def watch_sleep():
     while True:
         time.sleep(5)
         if not listening.is_set():
             continue
         if asleep.is_set():
-            if time.time() - asleep_since[0] > CLOSE_AFTER_S:
+            if CLOSE_AFTER_S and time.time() - asleep_since[0] > CLOSE_AFTER_S:
                 log(event="mic_closed", why="asleep %d min" % (CLOSE_AFTER_S // 60))
                 asleep.clear()
                 set_listening(False)
-        elif not busy.is_set() and confirm[0] is None and time.time() - last_activity[0] > SLEEP_IDLE_S:
-            fall_asleep("quiet")
+        elif not busy.is_set() and confirm[0] is None:
+            # Begun just before the time was up, a request was dropped half said (21 Dec). A noisy room can put it off
+            # for a minute, no more.
+            over = time.time() - last_activity[0] - SLEEP_IDLE_S
+            if over > 60 or (over > 0 and not mid_sentence()):
+                fall_asleep("quiet")
+
+# ---- a microphone that is open for hours (21 Dec) meets what the first minutes seldom did: the Mac was put to sleep, a
+# Bluetooth microphone went away and came back, its helper ended. Wilco was then deaf while the pill still said "say Wilco,
+# wake up". So every few seconds: did it fail, end, or did the Mac sleep? Then it is opened again; when that fails, a
+# little later each time, at most a minute apart.
+def reopen_ears(why):
+    with ears_lock:
+        if a.feed or ears is None:                           # a recording, or turned off: nothing to keep open
+            return
+        log(event="mic_reopened", why=why)
+        stop_ears()
+        talking.clear()                                      # it ended in the middle of a word: nobody is talking now
+        start_ears()
+        if speech_on.is_set():
+            ears_say("mute")
+
+def watch_ears():
+    wall, mono, wait, due = time.time(), time.monotonic(), 5, 0.0
+    while True:
+        time.sleep(5)
+        now, up = time.time(), time.monotonic()
+        slept = (now - wall) - (up - mono) > 20              # the clock went on while the Mac stood still
+        wall, mono = now, up
+        with ears_lock:
+            if a.feed or ears is None:
+                continue
+            why = "the Mac slept" if slept else "it failed" if ears_failed.is_set() else "it ended" if ears.poll() is not None else ""
+            if not why:
+                wait = 5
+            elif slept or up >= due:
+                reopen_ears(why)
+                due, wait = up + wait, min(wait * 2, 60)
 
 # ---- a long wait (19 Dec). Now and then the AI service takes a minute or more to answer (measured: 71, 87 and 175 s,
 # with 114 to 263 tokens written, so the time went to waiting on the service, not to work). The pill keeps saying
@@ -1120,7 +1211,7 @@ def keep_going(fn):
                 time.sleep(0.2)
     return run
 
-for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_slow):
+for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_ears, watch_slow):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
 if a.feed or os.environ.get("VD_LISTEN_NOW") == "1":
@@ -1148,7 +1239,11 @@ try:
     for line in sys.stdin:
         line = line.strip()
         if not line:
-            if asleep.is_set():
+            if ears_failed.is_set():             # "Listen again" in the menu: try now, never switch off what is off already
+                if asleep.is_set():
+                    wake("enter")
+                reopen_ears("asked")
+            elif asleep.is_set():
                 wake("enter")
             else:
                 set_listening(not listening.is_set())

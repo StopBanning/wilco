@@ -141,7 +141,8 @@ var anyApp: Bool {
 /// Settings that become the helpers' VD_ variables. Only what was changed from the default is passed on.
 let settingEnv: [(key: String, env: String)] = [
     ("name", "VD_NAME"), ("theme", "VD_THEME"), ("textScale", "VD_TEXT_SCALE"), ("mark", "VD_MARK"), ("rate", "VD_RATE"),
-    ("patience", "VD_PATIENCE"), ("pause", "VD_PAUSE"), ("sleepMin", "VD_SLEEP_MIN"), ("minLevel", "VD_MIN_LEVEL"),
+    ("patience", "VD_PATIENCE"), ("pause", "VD_PAUSE"), ("sleepMin", "VD_SLEEP_MIN"), ("closeMin", "VD_CLOSE_MIN"),
+    ("minLevel", "VD_MIN_LEVEL"),
     ("yes", "VD_YES"), ("confirmS", "VD_CONFIRM_S"),
 ]
 let settingFlags: [(key: String, env: String)] = [("glow", "VD_GLOW"), ("sounds", "VD_SOUNDS")]   // on unless turned off
@@ -348,6 +349,7 @@ struct SettingsView: View {
     @AppStorage("patience") var patience = "2"
     @AppStorage("pause") var pause = "800"
     @AppStorage("sleepMin") var sleepMin = "5"
+    @AppStorage("closeMin") var closeMin = "0"
     @AppStorage("minLevel") var minLevel = "0.004"
     @AppStorage("yes") var yes = ""
     @AppStorage("confirmS") var confirmS = "25"
@@ -401,6 +403,10 @@ struct SettingsView: View {
                 Picker("Fall asleep after", selection: $sleepMin) {
                     ForEach(["2", "5", "10", "30"], id: \.self) { Text("\($0) minutes with no request").tag($0) }
                 }
+                Picker("Microphone while asleep", selection: $closeMin) {
+                    Text("Stays on, to hear its name").tag("0")
+                    Text("Turns off after 20 minutes").tag("20")
+                }
             }
             Section("Look and sound") {
                 Picker("The pill", selection: $theme) { Text("Glass").tag("glass"); Text("White").tag("white"); Text("Black").tag("black") }
@@ -416,7 +422,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520, height: 640)
         .onChange(of: [anyApp ? "1" : "0", model, voice, rate, name, theme, textScale, mark, glow ? "1" : "0", sounds ? "1" : "0",
-                       patience, pause, sleepMin, minLevel, yes, confirmS]) { _, _ in changed() }
+                       patience, pause, sleepMin, closeMin, minLevel, yes, confirmS]) { _, _ in changed() }
     }
 }
 

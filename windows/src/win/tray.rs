@@ -49,6 +49,7 @@ const CHOICES: &[(&str, &str, &str, &[(&str, &str)])] = &[
     ("pause", "VD_PAUSE", "A pause this long ends what I said", &[("800", "0.8 s"), ("600", "0.6 s"), ("1200", "1.2 s"), ("1600", "1.6 s")]),
     ("minLevel", "VD_MIN_LEVEL", "Microphone", &[("0.004", "Normal"), ("0.003", "I speak softly"), ("0.006", "A TV or radio is often on")]),
     ("sleepMin", "VD_SLEEP_MIN", "Fall asleep after", &[("5", "5 minutes with no request"), ("2", "2 minutes"), ("10", "10 minutes"), ("30", "30 minutes")]),
+    ("closeMin", "VD_CLOSE_MIN", "Microphone while asleep", &[("0", "Stays on, to hear its name"), ("20", "Turns off after 20 minutes")]),
     ("theme", "VD_THEME", "The pill", &[("black", "Dark"), ("white", "White")]),
     ("textScale", "VD_TEXT_SCALE", "Text size", &[("1", "Normal"), ("1.4", "Larger"), ("1.8", "Largest")]),
 ];
