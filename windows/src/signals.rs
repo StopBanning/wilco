@@ -45,6 +45,9 @@ pub struct Signals {
     pub confirm_on: bool,
     pub wait: Duration,
     pub yes_named: bool,
+    /// Whether the program that asked (Claude Code) has ended. Wilco then starts another one and asks the person to say
+    /// it again, so what is left of the old request is never done, also after the new one removed the stop file.
+    pub asker_gone: Option<fn() -> bool>,
 }
 
 pub fn run_dir() -> PathBuf {
@@ -65,6 +68,7 @@ impl Signals {
             confirm_on: !overlay_id.is_empty() && confirm_env != Some("0"),
             wait: Duration::from_secs_f64(wait_s.max(0.0)),
             yes_named,
+            asker_gone: None,
         }
     }
 
@@ -77,7 +81,7 @@ impl Signals {
     }
 
     pub fn stopped(&self) -> bool {
-        self.stop.as_ref().map(|p| p.exists()).unwrap_or(false)
+        self.asker_gone.is_some_and(|gone| gone()) || self.stop.as_ref().map(|p| p.exists()).unwrap_or(false)
     }
 
     pub fn clear_stop(&self) {
@@ -256,6 +260,18 @@ mod tests {
         assert_eq!(s.ask("Press \u{201C}Pay\u{201D}?", None), Answer::Stopped);
         s.clear_stop();
         assert!(!s.stopped());
+    }
+
+    #[test]
+    fn nothing_more_is_done_for_an_asker_that_has_ended() {
+        let d = temp("gone");
+        let mut s = Signals::new("t3", &d, None, 5.0, false);
+        assert!(!s.stopped());
+        s.asker_gone = Some(|| true);
+        assert_eq!(s.ask("Press \u{201C}Pay\u{201D}?", None), Answer::Stopped);
+        s.press_stop("claude ended");
+        s.clear_stop(); // the person said it again, and the new request removes the stop file
+        assert!(s.stopped());
     }
 
     #[test]

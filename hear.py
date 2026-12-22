@@ -472,7 +472,7 @@ def read_answers(proc):
 # without a word, and only the menu could start it again: a lock-out for anyone who can't use their hands. Now another
 # one is started, at once, or a little later each time while they keep ending, and the person is told when something of
 # theirs was cut off. What was being done is never done again by itself: some of its steps may already have been taken.
-STOP_WAIT = float(os.environ.get("VD_STOP_WAIT", "10"))      # it answers a "stop" in 0.01 s, offline and in mid-action too: silent this long, it hangs
+STOP_WAIT = float(os.environ.get("VD_STOP_WAIT", "20"))      # it answers a "stop" in 0.01 s, offline and in mid-action too: silent this long, it hangs
 SHORT_LIFE = float(os.environ.get("VD_SHORT_LIFE", "60"))    # seconds: one that ended sooner may well end again
 RETRY = float(os.environ.get("VD_RETRY", "5"))               # then the next ones start after 5, 15, 45, and every 60 s
 KEEPS_STOPPING = "Claude keeps stopping"

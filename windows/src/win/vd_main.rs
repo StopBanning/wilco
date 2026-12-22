@@ -61,7 +61,10 @@ fn session(args: &[String], log: Option<String>) -> Session<Uia> {
     };
     let shared = shared_args(args, &mut b);
     let any = args.iter().any(|a| a == "--any");
-    Session::new(b, shared, any, Signals::from_env(None), log)
+    let mut sig = Signals::from_env(None);
+    apps::asker_gone(); // takes hold of the program that asked, while it runs
+    sig.asker_gone = Some(apps::asker_gone);
+    Session::new(b, shared, any, sig, log)
 }
 
 pub fn main() -> i32 {
