@@ -14,7 +14,7 @@ on Windows. Expect a first round of fixes on the first PC test. The Mac version 
 | the pill (`vd overlay`) | a small window at the top of the screen, in front, that never takes the keyboard: state, steps, answer, **Stop**, and **Yes / No** when it asks. They are real buttons, so Narrator and Tab reach them | `win/overlay.rs` |
 | `say` | `vd say [-v Voice] [-r words-per-minute] [--list] -- text` (SAPI, Windows' own voices) | `win/vd_main.rs` |
 | `larynx serve` | `stt.ps1`: the same JSON lines, using Windows' own recognizer (System.Speech). Larynx for Windows has no `serve` yet (its W10). Set `VD_LARYNX` to a Larynx that has it, and hear.py uses that instead | `stt.ps1` |
-| menu-bar app | `Wilco.exe` in the notification area (by the clock): the same menu, settings as submenus of choices, Open at login, Check setup, the log | `win/tray.rs` |
+| menu-bar app | `Wilco.exe` in the notification area (by the clock): the same menu, settings as submenus of choices, Open at login, Start listening when Wilco opens, Check setup, the log | `win/tray.rs` |
 | `talk.sh`, `listen.sh` | `talk.ps1`, `listen.ps1` | |
 | `hear.py` | the same file. What differs on Windows is in `plat.py`; on a Mac it gives the old commands and paths | `plat.py` |
 
