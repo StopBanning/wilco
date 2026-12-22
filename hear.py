@@ -286,6 +286,55 @@ def ears_say(cmd):
 
 talking = threading.Event()         # ears has heard speech start and the piece is still open
 
+def keep_going(fn):
+    """One bad moment (an odd line, a timeout) used to end a listening thread for good, silently, while the pill
+    still said Listening. Now it is logged and the thread carries on."""
+    def run(*args):
+        while True:
+            try:
+                fn(*args)
+                return
+            except Exception as e:
+                log(event="error", where=fn.__name__, why=repr(e)[:300])
+                out("  (" + fn.__name__ + ": " + repr(e)[:120] + "; carrying on)")
+                time.sleep(0.2)
+    return run
+
+# How long its voice may take over some words before it counts as stuck: more than twice what they need at a slow pace,
+# and VD_SAY_LIMIT seconds to start. Writing without spaces, such as Japanese, is counted by its length.
+SAY_LIMIT = float(os.environ.get("VD_SAY_LIMIT", "15"))
+
+def say_limit(text):
+    try:
+        pace = float(os.environ.get("VD_RATE") or 130)
+    except ValueError:
+        pace = 130
+    return SAY_LIMIT + max(len(text.split()), len(text) / 4) * 120 / max(pace, 30)
+
+def run_voice(cmd, limit):
+    p = speaking[0] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p.wait(limit)
+    except subprocess.TimeoutExpired:
+        log(event="voice_stuck", after=round(limit))
+        p.kill()
+
+def say_one(text):
+    if isinstance(text, tuple):                                      # a sound
+        run_voice(sound_cmd(text[1]), 5)
+        time.sleep(0.2)
+        return
+    vo = voiceover_on()
+    t0 = time.time()
+    log(event="speak_start", text=text, how="voiceover" if vo else "say")
+    if vo:
+        pill(json=json.dumps({"announce": text}))
+        time.sleep(min(20, 0.6 + len(text.split()) / 2.6))           # VoiceOver gives no "done": a fair guess at its pace
+    else:
+        run_voice(plat.say_cmd(HERE, text), say_limit(text))
+    time.sleep(0.3)                                                  # the room's echo dies away
+    log(event="speak_end", ms=round((time.time() - t0) * 1000))
+
 def speaker():
     while True:
         text = speak_q.get()
@@ -296,32 +345,17 @@ def speaker():
             time.sleep(0.05)
         speech_on.set()
         ears_say("mute")
-        if isinstance(text, tuple):                                  # a sound
-            speaking[0] = subprocess.Popen(sound_cmd(text[1]), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            speaking[0].wait(); time.sleep(0.2)
+        try:
+            say_one(text)
+        finally:
+            # 22 Dec: always, whatever went wrong while it spoke. A voice that hung or could not start left the
+            # microphone muted for good, with "Listening" still on the pill: nothing said could bring it back.
             if speak_q.empty():
                 speech_on.clear()
                 if listening.is_set():
                     ears_say("unmute")
-            continue
-        vo = voiceover_on()
-        t0 = time.time()
-        log(event="speak_start", text=text, how="voiceover" if vo else "say")
-        if vo:
-            pill(json=json.dumps({"announce": text}))
-            time.sleep(min(20, 0.6 + len(text.split()) / 2.6))      # VoiceOver gives no "done": a fair guess at its pace
-        else:
-            cmd = plat.say_cmd(HERE, text)
-            speaking[0] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            speaking[0].wait()
-        time.sleep(0.3)                                             # the room's echo dies away
-        log(event="speak_end", ms=round((time.time() - t0) * 1000))
-        if speak_q.empty():
-            speech_on.clear()
-            if listening.is_set():
-                ears_say("unmute")
 
-threading.Thread(target=speaker, daemon=True).start()
+threading.Thread(target=keep_going(speaker), daemon=True).start()
 
 # ---- asking first (17 Dec): the screen tool waits for the person's yes before anything that can spend, send or
 # delete. It writes the question to the confirm file; what the microphone hears next answers it. Only a whole short
@@ -1491,20 +1525,6 @@ ready = larynx_ready()
 if not ready or ready.get("event") != "ready":
     out("Larynx could not start: " + json.dumps(ready))
     finish()
-def keep_going(fn):
-    """One bad moment (an odd line, a timeout) used to end a listening thread for good, silently, while the pill
-    still said Listening. Now it is logged and the thread carries on."""
-    def run(*args):
-        while True:
-            try:
-                fn(*args)
-                return
-            except Exception as e:
-                log(event="error", where=fn.__name__, why=repr(e)[:300])
-                out("  (" + fn.__name__ + ": " + repr(e)[:120] + "; carrying on)")
-                time.sleep(0.2)
-    return run
-
 for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_ears, watch_slow):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
