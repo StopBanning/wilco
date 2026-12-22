@@ -15,6 +15,9 @@ Test mode: --feed file.wav plays a recording in real time instead of the microph
 """
 import argparse, json, os, re, subprocess, sys, tempfile, threading, time, queue, wave
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Python would leave a __pycache__ next to these files, which is inside Wilco.app: one run and the app's signature no
+# longer matched what is in it (every version up to 0.1.7).
+sys.dont_write_bytecode = True
 import instant
 import plat
 import wake as wakeword

@@ -11,7 +11,7 @@ swiftc -O -target x86_64-apple-macos14.0 menubar.swift -o Wilco.x86_64
 lipo -create Wilco.arm64 Wilco.x86_64 -output Wilco.new && rm -f Wilco.arm64 Wilco.x86_64
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/wilco"
 mv Wilco.new "$APP/Contents/MacOS/Wilco"
-cp vd ears hear.py wake.py instant.py talk.sh listen.sh prompt.txt LICENSE "$APP/Contents/Resources/wilco/"
+cp vd ears hear.py wake.py instant.py plat.py talk.sh listen.sh prompt.txt LICENSE "$APP/Contents/Resources/wilco/"
 # The icon, from brand/icon.svg
 ICON="$(mktemp -d)/Wilco.iconset"; mkdir -p "$ICON"
 for s in 16 32 128 256 512; do
@@ -57,4 +57,13 @@ else
 fi
 codesign --verify --strict "$APP"
 ( cd "$OUT" && rm -f Wilco.zip && ditto -c -k --keepParent Wilco.app Wilco.zip )
+# The zip on its own, away from this folder, as it will be on someone's Mac: hear.py finds every file it needs, and
+# running it leaves the app as it was signed. 21 Dec 2026: plat.py was missing from the list above, so the next release
+# would not have started for anyone, and no test noticed, because tests run from this folder, which has the file.
+TRY="$(mktemp -d)"; ditto -x -k "$OUT/Wilco.zip" "$TRY"
+( cd "$TRY" && VD_HOME="$TRY/home" python3 -I Wilco.app/Contents/Resources/wilco/hear.py --help >/dev/null ) \
+  || { echo "the app does not start on its own: is a file missing from the list above?" >&2; rm -rf "$TRY"; exit 1; }
+codesign --verify --strict "$TRY/Wilco.app" \
+  || { echo "running the app changes what is in it, which breaks its signature" >&2; rm -rf "$TRY"; exit 1; }
+rm -rf "$TRY"
 echo "made: $APP and $OUT/Wilco.zip ($(du -sh "$OUT/Wilco.zip" | cut -f1))"
