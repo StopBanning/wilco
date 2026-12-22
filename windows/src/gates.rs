@@ -395,6 +395,8 @@ pub struct Focused {
     pub in_web_page: bool,
     /// The page says the box takes many lines (aria multiline, a textarea): Return there may send what was written.
     pub multi_line: bool,
+    /// Something a person writes in at length, outside any web page: a letter in Word, a note in Notepad.
+    pub document: bool,
     /// Which element this is, to tell when the keyboard has moved (UI Automation's runtime id). Empty: not known.
     pub id: String,
     /// A form control on a web page where Return submits the form though it is not a text box: a spin button (the

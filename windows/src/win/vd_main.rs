@@ -138,6 +138,7 @@ pub fn main() -> i32 {
                 Some(f) => {
                     println!("{}", json!({"label": f.label, "text_box": f.text_box, "search_kind": f.search_kind, "password": f.password,
                                           "in_web_page": f.in_web_page, "multi_line": f.multi_line, "form_field": f.form_field, "kind": f.kind, "id": f.id,
+                                          "document": f.document,
                                           "return_question": crate::gates::key_question("return", &f)}));
                     0
                 }

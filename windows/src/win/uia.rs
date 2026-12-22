@@ -17,11 +17,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_R8};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetMenu, GetMenuItemCount, GetMenuItemInfoW, PostMessageW, SendMessageTimeoutW, HMENU, MENUITEMINFOW,
-    MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SMTO_ABORTIFHUNG,
-    WM_CANCELMODE, WM_COMMAND, WM_INITMENUPOPUP,
+    FindWindowExW, GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemInfoW, GetWindowLongW, PostMessageW,
+    SendMessageTimeoutW, ES_MULTILINE, GWL_STYLE, HMENU, MENUITEMINFOW, MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SMTO_ABORTIFHUNG, WM_CANCELMODE, WM_COMMAND,
+    WM_INITMENUPOPUP,
 };
 
 /// A value read from a VARIANT, after the VARIANT is cleared.
@@ -104,6 +106,10 @@ const PROPS: &[UIA_PROPERTY_ID] = &[
     UIA_ProcessIdPropertyId,
 ];
 
+/// UI Automation's names for what draws web pages: Chromium (Edge, Chrome, Electron apps), Firefox and the old Internet
+/// Explorer.
+const WEB: &[&str] = &["Chrome", "Gecko", "InternetExplorer"];
+
 /// Window controls that are the frame's, not the app's (vd.swift skips the close, minimise and zoom buttons).
 const CAPTION_IDS: &[&str] = &["Minimize", "Maximize", "Restore", "Close", "SystemMenuBar", "TitleBar", "Minimize-Restore"];
 
@@ -163,6 +169,30 @@ impl Uia {
             cur = parent;
         }
         false
+    }
+
+    /// Something a person writes in at length: a Document, what lies inside one (Word's pages may be boxes inside its
+    /// document), or an Edit of many lines. A web page is a Document too, told by what draws it.
+    fn writing(el: &IUIAutomationElement, ct: UIA_CONTROLTYPE_ID, in_document: bool) -> bool {
+        (ct == UIA_DocumentControlTypeId || in_document || (ct == UIA_EditControlTypeId && Self::many_lines(el)))
+            && !WEB.contains(&bstr(unsafe { el.CurrentFrameworkId() }).as_str())
+    }
+
+    /// Whether an Edit holds many lines. Many apps' letters are Edits, not Documents: a Windows Forms letter is one
+    /// (seen on a real desktop, 21 Dec 2026). A box that is a window of its own says so in its style. Others (WPF, Qt)
+    /// are told by their height: three lines of ordinary text or more.
+    fn many_lines(el: &IUIAutomationElement) -> bool {
+        unsafe {
+            let own = el.CurrentNativeWindowHandle().unwrap_or_default();
+            if !own.is_invalid() && GetWindowLongW(own, GWL_STYLE) & ES_MULTILINE != 0 {
+                return true;
+            }
+            let dpi = match GetDpiForWindow(GetForegroundWindow()) {
+                0 => 96, // no window in front
+                d => d,
+            };
+            el.CurrentBoundingRectangle().is_ok_and(|r| (r.bottom - r.top) as f64 >= 60.0 * dpi as f64 / 96.0)
+        }
     }
 
     fn keep(&mut self, el: IUIAutomationElement) -> u64 {
@@ -737,8 +767,32 @@ impl Backend for Uia {
             form_field,
             kind,
             multi_line: aria_props.split(';').any(|p| p.trim() == "multiline=true"),
+            document: Self::writing(&el, ct, in_web_page),
             id: runtime_id(&el),
         })
+    }
+
+    fn has_keyboard(&mut self, item: &Item) -> bool {
+        let Some(el) = self.el(item) else { return false };
+        unsafe {
+            let Ok(f) = self.auto.GetFocusedElementBuildCache(&self.one) else { return false };
+            let id = runtime_id(&f);
+            if !id.is_empty() && id == runtime_id(&el) {
+                return true;
+            }
+            // A part of the box: a combo box puts the keyboard in an editor of its own, which lies inside it.
+            let (Some(part), Ok(b)) = (Self::screen_rect(&f), el.CurrentBoundingRectangle()) else { return false };
+            let whole = Rect { x: b.left as f64, y: b.top as f64, w: (b.right - b.left) as f64, h: (b.bottom - b.top) as f64 };
+            whole.w > 1.0 && whole.inset(-4.0).holds(&part)
+        }
+    }
+
+    fn is_document(&mut self, item: &Item) -> bool {
+        let Some(el) = self.el(item) else { return false };
+        let Ok(el) = (unsafe { el.BuildUpdatedCache(&self.one) }) else { return false };
+        let Var::Int(pid) = cached(&el, UIA_ProcessIdPropertyId) else { return false };
+        let ct = unsafe { el.CachedControlType().unwrap_or_default() };
+        Self::writing(&el, ct, self.inside_web_page(&el, pid as u32))
     }
 
     fn front(&mut self, pid: u32) -> bool {

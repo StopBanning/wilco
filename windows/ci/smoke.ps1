@@ -99,6 +99,30 @@ if ($np) {
     Vd do --pid $app --no-look --steps '[{"key":"escape"}]' | Out-Null
 }
 
+# ---- 1b. A letter with small boxes above it that leave the keyboard in the letter (letter.cs). What is typed for a box
+# must never land in the letter: on the Mac, "make it bigger" replaced a person's whole letter.
+$letterExe = Join-Path $env:RUNNER_TEMP 'letter.exe'
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:$letterExe" (Join-Path $PSScriptRoot 'letter.cs') | ForEach-Object { Say $_ }
+Start-Process $letterExe
+$lt = WaitFor { WindowOf 'letter' 'Wilco letter*' }
+Check ($null -ne $lt) 'the test letter opened'
+if ($lt) {
+    Start-Sleep -Seconds 1
+    $app = "$($lt.Id)=Letter"
+    function LetterTitle { $t = (Get-Process -Id $lt.Id).MainWindowTitle; Say "the letter's title now: $t"; $t }
+    Vd look --pid $app | Out-Null
+    Say ('the keyboard is in: ' + (Vd focused --pid $app).Out.Trim())
+    $r = Vd do --pid $app --log $Log --no-look --steps '[{"type":"Page","text":"7"}]'
+    Shot '02b-letter-page'
+    Check ($r.Code -ne 0 -and $r.Out -match 'did not take the keyboard') 'a box that never takes the keyboard: vd says so'
+    Check ((LetterTitle) -match 'whole, size 12, page 1$') 'a box that never takes the keyboard: nothing was typed, and the letter is whole'
+    $r = Vd do --pid $app --log $Log --no-look --steps '[{"type":"Font size","text":"24"}]'
+    Shot '02c-letter-size'
+    Check ($r.Code -eq 0) 'a box that takes the keyboard when clicked: vd typed into it'
+    Check ((LetterTitle) -match 'whole, size 24, page 1$') 'a box that takes the keyboard when clicked: 24 is in the box, and the letter is whole'
+    Stop-Process -Id $lt.Id
+}
+
 # ---- 2. Edge: a local order form. Return in its boxes must be refused (it would submit the form), and the page must
 # show it was not submitted. Edge starts with a fresh profile and no first-run pages.
 $edgeExe = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
