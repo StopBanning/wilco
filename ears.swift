@@ -310,6 +310,10 @@ func startMicrophone() -> Error? {
     let input = engine.inputNode
     input.removeTap(onBus: 0)
     let format = input.outputFormat(forBus: 0)
+    // No microphone at all (a Mac mini whose AirPods are in their case) has a format of zero, and a tap on it crashes.
+    guard format.sampleRate > 0, format.channelCount > 0 else {
+        return NSError(domain: "ears", code: 1, userInfo: [NSLocalizedDescriptionKey: "no microphone is connected"])
+    }
     input.installTap(onBus: 0, bufferSize: 1600, format: format) { buf, _ in audioQueue.async { feeder.take(buf) } }
     do { try engine.start() } catch { return error }
     return nil
