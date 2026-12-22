@@ -691,45 +691,61 @@ impl<B: Backend> Session<B> {
         }
     }
 
-    /// The keyboard is in a document (a letter, a note) and not in this box, which is no document itself (vd.swift's
-    /// documentHasKeyboard). False when it cannot be read, as when the app is not in front. Never so in a browser:
-    /// its pages and its own bars take the keyboard when asked.
-    fn document_has_keyboard(&mut self, item: &Item) -> bool {
+    /// What has the keyboard now, before a box is asked to take it. Not read in a browser: its pages and its own bars
+    /// take the keyboard when asked.
+    fn had_keyboard(&mut self) -> Option<Focused> {
         let pid = self.pid();
-        !BROWSERS.contains(&self.exe_stem(pid).as_str())
-            && self.b.focused(pid).is_some_and(|f| f.document)
-            && !self.b.is_document(item)
-            && !self.b.has_keyboard(item)
+        if BROWSERS.contains(&self.exe_stem(pid).as_str()) { None } else { self.b.focused(pid) }
+    }
+
+    /// The other text that has the keyboard instead of this box: a letter or a note (vd.swift's documentHasKeyboard)
+    /// or, when keys are to be typed, any text box that had it all along. If it went to another box because this one
+    /// was asked (a search box may open a larger one), that is where the text belongs. None when it is in the box or
+    /// cannot be read, as when the app is not in front.
+    fn keyboard_elsewhere(&mut self, item: &Item, was: Option<&Focused>, keys: bool) -> Option<&'static str> {
+        let f = self.had_keyboard()?;
+        let letter = f.document && !self.b.is_document(item);
+        let stayed = !f.id.is_empty() && was.is_some_and(|w| w.id == f.id);
+        let same_name = !f.document && !f.label.is_empty() && f.label == item.label;
+        let other = keys && stayed && (f.document || f.text_box) && !same_name;
+        if !(letter || other) || self.b.has_keyboard(item) {
+            return None;
+        }
+        Some(if f.document { "the document" } else { "another box" })
     }
 
     /// Puts the keyboard in a box and makes sure of it (vd.swift's giveKeyboard, 21 Dec 2026). On the Mac, TextEdit's
     /// font size box took text but not the keyboard, which stayed in the letter: the Return that came next replaced
     /// the whole selected letter with an empty line. What SetFocus answers is not proof, so the focus is read again.
-    /// A box that did not take it is clicked, as a person would. False: the document still has the keyboard, so
-    /// nothing may be typed.
-    fn give_keyboard(&mut self, item: &Item) -> bool {
+    /// A box that did not take it is clicked, as a person would. The error is where the keyboard still is: nothing
+    /// may be typed.
+    fn give_keyboard(&mut self, item: &Item, was: Option<&Focused>, keys: bool) -> Result<(), &'static str> {
         self.b.focus(item);
-        if !self.document_has_keyboard(item) {
-            return true;
+        if self.keyboard_elsewhere(item, was, keys).is_none() {
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(60)); // some apps move the focus a moment later
-        if !self.document_has_keyboard(item) {
-            return true;
-        }
+        let Some(mut place) = self.keyboard_elsewhere(item, was, keys) else { return Ok(()) };
         // On its text, not on the arrow or the little buttons at its end.
         let (f, r, pid) = (self.win.frame, item.rect, self.pid());
         let (x, y) = (f.x + (r.x + (r.w / 3.0).min(12.0)) / self.scale, f.y + r.mid().1 / self.scale);
         if !self.b.front(pid) || self.b.point_owner(x, y) != Some(pid) {
-            return false;
+            return Err(place);
         }
         self.b.mouse_click(x, y);
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(30));
-            if !self.document_has_keyboard(item) {
-                return true;
+            match self.keyboard_elsewhere(item, was, keys) {
+                Some(p) => place = p,
+                None => return Ok(()),
             }
         }
-        false
+        Err(place)
+    }
+
+    fn kept_out(&mut self, item: &Item, place: &str) -> (String, bool) {
+        self.log("type", json!({"element": item.n, "label": item.label, "ok": false, "refused": format!("the keyboard stayed in {place}")}));
+        (format!("\"{}\" did not take the keyboard, which is still in {place}, so nothing was typed. Use a menu command instead", item.label), false)
     }
 
     pub fn type_into(&mut self, v: &Value, text: &str) -> (String, bool) {
@@ -751,9 +767,9 @@ impl<B: Backend> Session<B> {
         if item.role != "field" {
             return (format!("\"{}\" is a {}, not a text field", item.label, item.role), false);
         }
-        if !self.give_keyboard(&item) {
-            self.log("type", json!({"element": n, "label": item.label, "ok": false, "refused": "the document kept the keyboard"}));
-            return (format!("\"{}\" did not take the keyboard, which is still in the document, so nothing was typed. Use a menu command instead", item.label), false);
+        let was = self.had_keyboard();
+        if let Err(place) = self.give_keyboard(&item, was.as_ref(), false) {
+            return self.kept_out(&item, place);
         }
         let mut ok = self.b.set_value(&item, text);
         let mut how = "set";
@@ -778,10 +794,9 @@ impl<B: Backend> Session<B> {
                 self.log("type", json!({"element": n, "label": item.label, "ok": false, "how": "keys", "refused": "not in front"}));
                 return (format!("the field \"{}\" did not take the text, and typing it key by key needs {} in front, which it is not. Nothing was typed", item.label, self.app_name()), false);
             }
-            // ctrl+A and the text would replace a whole document that still has the keyboard.
-            if !self.give_keyboard(&item) {
-                self.log("type", json!({"element": n, "label": item.label, "ok": false, "how": "keys", "refused": "the document kept the keyboard"}));
-                return (format!("the field \"{}\" did not take the text or the keyboard, which is still in the document. Nothing was typed", item.label), false);
+            // ctrl+A and the text would replace whatever other text still has the keyboard.
+            if let Err(place) = self.give_keyboard(&item, was.as_ref(), true) {
+                return self.kept_out(&item, place);
             }
             match self.b.focused(pid) {
                 Some(f) if !f.password => {}
@@ -796,6 +811,10 @@ impl<B: Backend> Session<B> {
             }
             self.b.send_key(Key { vk: b'A' as u16, ctrl: true, shift: false, alt: false });
             std::thread::sleep(Duration::from_millis(60));
+            // Once more, now that everything is selected: some boxes hand the keyboard back a moment later.
+            if let Some(place) = self.keyboard_elsewhere(&item, was.as_ref(), true) {
+                return self.kept_out(&item, place);
+            }
             self.b.type_text(text);
             how = "keys";
             let mut now = String::new();
@@ -919,12 +938,12 @@ impl<B: Backend> Session<B> {
             }
             if !self.raw_click {
                 if hit.role == "field" {
-                    let ok = self.give_keyboard(&hit);
-                    self.log("click", json!({"x": x, "y": y, "label": hit.label, "how": "focus", "ok": ok}));
-                    return if ok {
-                        (format!("put the cursor in \"{}\"", hit.label), true)
-                    } else {
-                        (format!("\"{}\" did not take the keyboard, which is still in the document", hit.label), false)
+                    let was = self.had_keyboard();
+                    let got = self.give_keyboard(&hit, was.as_ref(), true);
+                    self.log("click", json!({"x": x, "y": y, "label": hit.label, "how": "focus", "ok": got.is_ok()}));
+                    return match got {
+                        Ok(()) => (format!("put the cursor in \"{}\"", hit.label), true),
+                        Err(place) => (format!("\"{}\" did not take the keyboard, which is still in {place}", hit.label), false),
                     };
                 }
                 if self.b.press(&hit).is_ok() {
@@ -1442,7 +1461,7 @@ pub mod fake {
         pub rect: Rect,
         pub secure: bool,
         pub takes_value: bool,
-        /// Whether it takes the keyboard when asked, only when clicked, or never.
+        /// How it answers when it is asked to take the keyboard.
         pub takes_focus: Takes,
         /// Something a person writes in at length (a letter).
         pub document: bool,
@@ -1451,8 +1470,13 @@ pub mod fake {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum Takes {
         Asked,
+        /// Only when it is clicked.
         Clicked,
         Never,
+        /// It opens this other box, which gets the keyboard.
+        Opens(usize),
+        /// It takes it, and gives it back to this one at the next key.
+        GivesBack(usize),
     }
 
     #[derive(Default)]
@@ -1535,8 +1559,10 @@ pub mod fake {
         }
         fn focus(&mut self, item: &Item) -> bool {
             // Like Windows, it says yes whether or not the keyboard moved.
-            if self.els[item.el as usize].takes_focus == Takes::Asked {
-                self.give(item.el as usize);
+            match self.els[item.el as usize].takes_focus {
+                Takes::Asked | Takes::GivesBack(_) => self.give(item.el as usize),
+                Takes::Opens(other) => self.give(other),
+                Takes::Clicked | Takes::Never => {}
             }
             true
         }
@@ -1569,6 +1595,10 @@ pub mod fake {
         fn send_key(&mut self, key: Key) {
             self.pending_focus = self.focus_after_key.take();
             self.done.push(format!("key {:?}", key.vk));
+            let at = self.focus.as_ref().and_then(|f| f.id.strip_prefix("el")?.parse::<usize>().ok());
+            if let Some(Takes::GivesBack(other)) = at.and_then(|i| self.els.get(i)).map(|e| e.takes_focus) {
+                self.give(other);
+            }
         }
         fn type_text(&mut self, text: &str) {
             self.done.push(format!("typed {text}"));
@@ -1744,6 +1774,75 @@ mod tests {
         let (r, ok) = s.run(&[json!({"click": [140, 115]}), json!({"text": "24"})]);
         assert!(!ok && r.contains("did not take the keyboard, which is still in the document") && r.contains("NOT done"), "{r}");
         assert_eq!(values(&s), ("Dear Sam", "12"));
+    }
+
+    /// Two boxes of one line, and the keyboard in the first.
+    fn name_and_city(tag: &str, takes_focus: Takes, takes_value: bool) -> Session<Fake> {
+        let mut s = session(tag, "");
+        s.b.els = vec![el("field", "Name", 100.0, 100.0), el("field", "City", 100.0, 200.0)];
+        s.b.els[0].value = Some("Ann".into());
+        s.b.els[1].value = Some("Rome".into());
+        s.b.els[1].takes_focus = takes_focus;
+        s.b.els[1].takes_value = takes_value;
+        s.b.give(0);
+        s.look().unwrap();
+        s
+    }
+
+    #[test]
+    fn keys_never_go_to_another_box_that_kept_the_keyboard() {
+        let city = json!({"type": "City", "text": "Paris"});
+        let mut s = name_and_city("city-clicked", Takes::Clicked, false);
+        let (r, ok) = s.run(&[city.clone()]);
+        assert!(ok, "{r}");
+        assert_eq!(values(&s), ("Ann", "Paris"));
+        let mut s = name_and_city("city-never", Takes::Never, false);
+        let (r, ok) = s.run(&[city.clone()]);
+        assert!(!ok && r.contains("\"City\" did not take the keyboard, which is still in another box, so nothing was typed"), "{r}");
+        assert_eq!(values(&s), ("Ann", "Rome"));
+        // A box that takes the text itself needs no keyboard, so nothing is clicked for it.
+        let mut s = name_and_city("city-set", Takes::Never, true);
+        let (r, ok) = s.run(&[city]);
+        assert!(ok, "{r}");
+        assert_eq!((values(&s), s.b.done.as_slice()), (("Ann", "Paris"), ["set City = Paris".to_string()].as_slice()));
+        // A click that did not move the cursor is not called one.
+        let mut s = name_and_city("city-click", Takes::Never, false);
+        let (r, ok) = s.run(&[json!({"click": [140, 215]}), json!({"text": "Paris"})]);
+        assert!(!ok && r.contains("did not take the keyboard, which is still in another box") && r.contains("NOT done"), "{r}");
+        assert_eq!(values(&s), ("Ann", "Rome"));
+    }
+
+    #[test]
+    fn a_box_that_gives_the_keyboard_back_a_moment_later_gets_nothing_typed() {
+        let mut s = letter("gives-back", Takes::GivesBack(0), false);
+        let (r, ok) = s.run(&[json!({"type": "Font size", "text": "24"})]);
+        assert!(!ok && r.contains("nothing was typed"), "{r}");
+        assert_eq!(values(&s), ("Dear Sam", "12"));
+        let mut s = name_and_city("gives-back-box", Takes::GivesBack(0), false);
+        let (r, ok) = s.run(&[json!({"type": "City", "text": "Paris"})]);
+        assert!(!ok && r.contains("nothing was typed"), "{r}");
+        assert_eq!(values(&s), ("Ann", "Rome"));
+    }
+
+    #[test]
+    fn a_box_whose_editor_has_its_name_is_typed_into() {
+        // A combo box may keep its editor in a window of its own, with the same name, and only the editor takes keys.
+        let mut s = name_and_city("editor", Takes::Never, false);
+        s.b.focus = Some(Focused { label: "City".into(), text_box: true, id: "its editor".into(), ..Default::default() });
+        s.run(&[json!({"type": "City", "text": "Paris"})]);
+        assert!(s.b.done.contains(&"typed Paris".to_string()), "{:?}", s.b.done);
+        assert!(!s.b.done.iter().any(|d| d.starts_with("mouse")), "{:?}", s.b.done);
+    }
+
+    #[test]
+    fn a_box_that_opens_a_larger_one_still_gets_its_text() {
+        // As a search box may: asked for the keyboard, it opens a panel with a box of its own.
+        let mut s = name_and_city("opens", Takes::Opens(2), false);
+        s.b.els.push(el("field", "Search everywhere", 100.0, 300.0));
+        s.run(&[json!({"type": "City", "text": "Paris"})]);
+        assert_eq!(values(&s), ("Ann", "Rome"));
+        assert_eq!(s.b.els[2].value.as_deref(), Some("Paris"));
+        assert!(!s.b.done.iter().any(|d| d.starts_with("mouse")), "{:?}", s.b.done);
     }
 
     #[test]
