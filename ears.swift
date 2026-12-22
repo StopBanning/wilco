@@ -38,8 +38,33 @@ let outDir = opt("--out") ?? NSTemporaryDirectory()
 try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
 let overlayName = (ProcessInfo.processInfo.environment["VD_OVERLAY"] ?? "").isEmpty ? "" : "vd.overlay." + ProcessInfo.processInfo.environment["VD_OVERLAY"]!
+/// How loud 10 ms of sound are, without a constant that the microphone adds.
+///
+/// A webcam's turned out to add one (22 Dec, a Logitech C270: 0.0078 on every sample, in a room whose own sound was
+/// 0.0016). That is no sound at all, but it counted as one that never stops, so a voice 12 dB softer than usual was
+/// never heard: 0 of 120 requests, where the same room without the constant gave 117. The constant is the average of
+/// about the last second. Only the measuring leaves it out; the recording stays as it is. (Taking away everything
+/// below 20 Hz did as much, but made every click longer; below 80 Hz cost deep, soft voices 9 of 120.)
+/// The same in windows/src/cutter.rs: change both.
+struct Loudness {
+    private(set) var constant = 0.0
+    private var n = 0.0
+    mutating func of(_ f: ArraySlice<Float>) -> Float {
+        var sum = 0.0
+        for v in f {
+            n = min(n + 1, rate)
+            constant += (Double(v) - constant) / n
+            let x = Double(v) - constant
+            sum += x * x
+        }
+        return Float((sum / Double(max(f.count, 1))).squareRoot())
+    }
+}
+
 /// The pause rule. Fed 10 ms frames of 16 kHz mono samples, in order.
 final class Cutter {
+    private(set) var loudness = Loudness()
+    func newMicrophone() { loudness = Loudness() }      // another one adds another constant, or none
     var floor: Float = 0.003            // the room's quiet level, moved slowly
     var inSpeech = false
     var loudRun = 0, quietRun = 0, speechFrames = 0
@@ -56,15 +81,10 @@ final class Cutter {
         self.onPiece = onPiece; self.onEarly = onEarly
     }
 
-    func level(_ f: ArraySlice<Float>) -> Float {
-        var s: Float = 0
-        for x in f { s += x * x }
-        return (s / Float(max(1, f.count))).squareRoot()
-    }
     var levelFrames = 0
     func feed(_ f: ArraySlice<Float>) {
         if muted { return }
-        let rms = level(f)
+        let rms = loudness.of(f)
         // The pill's waveform (17 Dec): about 30 levels a second, only when a pill is listening for them.
         levelFrames += 1
         if !overlayName.isEmpty, levelFrames % 3 == 0 {
@@ -276,7 +296,7 @@ if let feed = opt("--feed") {
     }
     // The end of a recording is silence that never ends: close what is open.
     audioQueue.sync {
-        let quiet = [Float](repeating: 0, count: frame)
+        let quiet = [Float](repeating: Float(cutter.loudness.constant), count: frame)
         for _ in 0..<(pauseMs / 10 + 1) { cutter.feed(quiet[...]) }
     }
     say(["event": "end"])
@@ -323,7 +343,7 @@ say(["event": "ready", "source": "microphone", "pauseMs": pauseMs, "device": AVC
 // 18 Dec: AirPods connecting, or another microphone becoming the default, stops the audio engine, and nothing said
 // so: Wilco went deaf while the pill still said Listening. Start again on the new microphone, or say it failed.
 NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in
-    audioQueue.sync { cutter.close(); feeder.converter = nil; feeder.carry = [] }
+    audioQueue.sync { cutter.close(); cutter.newMicrophone(); feeder.converter = nil; feeder.carry = [] }
     engine.stop()
     var lastError: Error?
     for attempt in 0..<5 {

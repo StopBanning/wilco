@@ -37,6 +37,7 @@ pub enum Event {
 
 pub struct Cutter {
     pub rules: Rules,
+    loudness: Loudness,
     floor: f32,
     in_speech: bool,
     quiet_run: usize,
@@ -53,17 +54,36 @@ pub struct Cutter {
     pub levels: Vec<f32>,
 }
 
-fn level(f: &[f32]) -> f32 {
-    let mut s: f32 = 0.0;
-    for x in f {
-        s += x * x;
+/// How loud 10 ms of sound are, without a constant that the microphone adds.
+///
+/// A webcam's turned out to add one (22 Dec, a Logitech C270: 0.0078 on every sample, in a room whose own sound was
+/// 0.0016). That is no sound at all, but it counted as one that never stops, so a voice 12 dB softer than usual was
+/// never heard: 0 of 120 requests, where the same room without the constant gave 117. The constant is the average of
+/// about the last second. Only the measuring leaves it out; the recording stays as it is. (Taking away everything
+/// below 20 Hz did as much, but made every click longer; below 80 Hz cost deep, soft voices 9 of 120.)
+/// The same in ears.swift: change both.
+#[derive(Default)]
+struct Loudness {
+    constant: f64,
+    n: f64,
+}
+
+impl Loudness {
+    fn of(&mut self, f: &[f32]) -> f32 {
+        let mut sum = 0.0;
+        for v in f {
+            self.n = (self.n + 1.0).min(RATE as f64);
+            self.constant += (*v as f64 - self.constant) / self.n;
+            let x = *v as f64 - self.constant;
+            sum += x * x;
+        }
+        (sum / f.len().max(1) as f64).sqrt() as f32
     }
-    (s / (f.len().max(1) as f32)).sqrt()
 }
 
 impl Cutter {
     pub fn new(rules: Rules) -> Cutter {
-        Cutter { rules, floor: 0.003, in_speech: false, quiet_run: 0, speech_frames: 0, recent: vec![],
+        Cutter { rules, loudness: Loudness::default(), floor: 0.003, in_speech: false, quiet_run: 0, speech_frames: 0, recent: vec![],
                  ring: vec![], piece: vec![], muted: false, early_at: None, speech_at_early: 0, level_frames: 0,
                  events: vec![], levels: vec![] }
     }
@@ -78,7 +98,7 @@ impl Cutter {
             return;
         }
         let r = self.rules.clone();
-        let rms = level(f);
+        let rms = self.loudness.of(f);
         self.level_frames += 1;
         if self.level_frames % 3 == 0 {
             self.levels.push(rms);
@@ -174,9 +194,14 @@ impl Cutter {
         self.events.push(if m { Event::Muted } else { Event::Listening });
     }
 
+    /// Another microphone adds another constant, or none.
+    pub fn new_microphone(&mut self) {
+        self.loudness = Loudness::default();
+    }
+
     /// The end of a recording is silence that never ends: close what is open.
     pub fn finish_feed(&mut self) {
-        let quiet = [0f32; FRAME];
+        let quiet = [self.loudness.constant as f32; FRAME];
         for _ in 0..(self.rules.pause_ms / 10 + 1) {
             self.feed(&quiet);
         }
@@ -278,6 +303,66 @@ mod tests {
         c.set_muted(false);
         assert_eq!(c.drain(), vec![Event::Muted, Event::Listening]);
         assert!(c.levels.is_empty());
+    }
+
+    /// Steady noise, a little different in every frame, the same every time.
+    fn hum(ms: usize, amp: f32) -> Vec<f32> {
+        let mut seed = 1u32;
+        (0..RATE * ms / 1000).map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            amp * 1.732 * ((seed >> 8) as f32 / 8_388_608.0 - 1.0)
+        }).collect()
+    }
+
+    fn over(noise: Vec<f32>, voices: &[(usize, usize, f32)]) -> Vec<f32> {
+        let mut a = noise;
+        for &(from, ms, amp) in voices {
+            for (i, v) in tone(ms, amp).into_iter().enumerate() {
+                a[from * RATE / 1000 + i] += v;
+            }
+        }
+        a
+    }
+
+    fn pieces(ev: &[Event]) -> Vec<f32> {
+        ev.iter().filter_map(|e| if let Event::Piece { samples, .. } = e { Some(samples.len() as f32 / RATE as f32) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_microphone_that_adds_a_constant_hears_a_soft_voice() {
+        // As a webcam gave it: 0.0078 on every sample. The voice's level is 0.0106, under 2.8 times that.
+        let mut a = over(hum(6_000, 0.0016), &[(3_000, 1_000, 0.015)]);
+        let plain = pieces(&run(Rules::default(), &a));
+        a.iter_mut().for_each(|x| *x += 0.0078);
+        let p = pieces(&run(Rules::default(), &a));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p, plain, "the constant changes nothing");
+        assert!(matches!(run(Rules::default(), &a).last(), Some(Event::Piece { .. })), "the end of the recording is no sound");
+    }
+
+    #[test]
+    fn another_microphone_is_not_a_sound() {
+        let mut c = Cutter::new(Rules::default());
+        let mut f = Framer::default();
+        f.take(&hum(3_000, 0.0016).iter().map(|x| x + 0.0078).collect::<Vec<_>>(), &mut c);
+        c.close();
+        c.new_microphone();
+        f.take(&hum(3_000, 0.0016), &mut c);
+        assert!(c.drain().is_empty());
+    }
+
+    #[test]
+    fn a_constant_is_not_loud_but_a_deep_voice_is() {
+        let level = |hz: f32, constant: f32| {
+            let mut l = Loudness::default();
+            let x: Vec<f32> = (0..RATE * 3).map(|i| constant + 0.1 * (i as f32 * hz * 2.0 * std::f32::consts::PI / RATE as f32).sin()).collect();
+            x.chunks(FRAME).map(|f| l.of(f)).skip(100).fold((1.0f32, 0.0f32), |m, v| (m.0.min(v), m.1.max(v)))
+        };
+        let (low, high) = level(200.0, 0.3);
+        assert!(low > 0.0700 && high < 0.0712, "{low} {high}: 0.1 loud at its peaks is 0.0707, whatever is added");
+        let mut l = Loudness::default();
+        let still: Vec<f32> = vec![0.0078; RATE];
+        assert!(still.chunks(FRAME).all(|f| l.of(f) < 1e-6), "not at the start either");
     }
 
     #[test]
