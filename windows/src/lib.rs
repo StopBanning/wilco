@@ -2,6 +2,7 @@
 //! confirm-file protocol, the MCP server and the screen session) are plain Rust with tests that run anywhere;
 //! `win` holds the Windows code (WASAPI, UI Automation, the pill, the tray).
 
+pub mod again;
 pub mod cutter;
 pub mod ears;
 pub mod gates;

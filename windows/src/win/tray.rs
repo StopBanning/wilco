@@ -11,6 +11,7 @@
 //! Settings live in %APPDATA%\Wilco\settings.json with the Mac's keys; logs in %APPDATA%\Wilco\wilco.log.
 
 use super::apps::{self, wide};
+use crate::again::Again;
 use crate::notify;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -20,6 +21,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -35,6 +37,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_ENDED: u32 = WM_APP + 2;
 const TIMER_RESTART: usize = 1;
 const TIMER_KILL: usize = 2;
+const TIMER_AGAIN: usize = 3;
 const FIRST_CMD: usize = 1000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -87,7 +90,13 @@ struct Tray {
     child_stdin: Option<ChildStdin>,
     job: Option<HANDLE>,
     running: bool,
+    started: Option<Instant>,
+    /// It was asked to end: Stop, or a changed setting.
+    asked: bool,
     restart_when_done: bool,
+    again: Again,
+    /// It ended by itself and starts again when the timer rings, as it was.
+    waiting: Option<&'static str>,
     acts: Vec<Act>,
     taskbar_created: u32,
     overlay_id: String,
@@ -297,7 +306,7 @@ fn set_status(s: &str) {
         let mut t = t.borrow_mut();
         t.status = s.to_string();
         let low = s.to_lowercase();
-        let on = t.running && !low.starts_with("asleep") && s != "Not listening" && s != "Off";
+        let on = t.running && !low.starts_with("asleep") && !low.starts_with("not listening") && s != "Off";
         let d = tip_data(t.hwnd, if on { t.icon_on } else { t.icon_off }, &format!("Wilco: {s}"));
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
@@ -354,16 +363,19 @@ fn sub(menu: HMENU, title: &str, s: HMENU) {
 
 fn build_menu() -> HMENU {
     let m = load();
-    let (status, running) = TRAY.with(|t| (t.borrow().status.clone(), t.borrow().running));
+    let (status, running, waiting) = TRAY.with(|t| (t.borrow().status.clone(), t.borrow().running, t.borrow().waiting.is_some()));
     let mut acts = vec![];
     unsafe {
         let menu = CreatePopupMenu().unwrap_or_default();
         label(menu, &format!("Wilco: {status}"));
         sep(menu);
-        if !running {
+        if waiting {
+            item(menu, &mut acts, "Start now", Act::Start, false, true, false);
+            item(menu, &mut acts, "Don't start again", Act::Stop, false, true, false);
+        } else if !running {
             item(menu, &mut acts, "Start listening", Act::Start, false, true, false);
         } else {
-            let asleep = status.to_lowercase().starts_with("asleep") || status == "Not listening";
+            let asleep = status.to_lowercase().starts_with("asleep") || status.starts_with("Not listening");
             item(menu, &mut acts, if asleep { "Listen again" } else { "Pause listening" }, Act::Toggle, false, true, false);
             item(menu, &mut acts, "Stop Wilco", Act::Stop, false, true, false);
         }
@@ -699,17 +711,30 @@ fn welcome() {
 
 // ---------------------------------------------------------------- listening
 
+/// A person's choice: what is missing, or went wrong, is said in a window.
 fn start() {
     if TRAY.with(|t| t.borrow().running) {
         return;
     }
     let m = load();
-    let any = any_app(&m);
-    let chosen = chosen_apps(&m);
-    if !missing().is_empty() || (!any && chosen.is_empty()) {
+    if !missing().is_empty() || (!any_app(&m) && chosen_apps(&m).is_empty()) {
         welcome();
         return;
     }
+    no_longer_waiting();
+    TRAY.with(|t| t.borrow_mut().again.by_hand());
+    if let Err(e) = listen(None) {
+        set_status("Off");
+        message("Wilco could not start", &e.to_string(), MB_OK | MB_ICONWARNING);
+    }
+}
+
+/// Runs its own program (talk.ps1, then hear.py) with the settings as they are now. `back`: it ended by itself, and was
+/// like this. No window from here: when it starts again by itself, nobody may be able to close one.
+fn listen(back: Option<&'static str>) -> std::io::Result<()> {
+    let m = load();
+    let any = any_app(&m);
+    let chosen = chosen_apps(&m);
     let h = home();
     let id = TRAY.with(|t| t.borrow().overlay_id.clone());
     let mut cmd = Command::new("powershell.exe");
@@ -726,7 +751,8 @@ fn start() {
             cmd.env("PATH", p);
         }
     }
-    cmd.env("VD_LISTEN", "1").env("VD_LISTEN_NOW", "1").env("VD_HOME", &h).env("VD_ID", &id).env("VD_MODEL", model(&m));
+    cmd.env("VD_LISTEN", "1").env("VD_LISTEN_NOW", if back == Some("paused") { "0" } else { "1" });
+    cmd.env("VD_HOME", &h).env("VD_ID", &id).env("VD_MODEL", model(&m)).env("VD_CAME_BACK", back.unwrap_or_default());
     let voice = get_str(&m, "voice");
     if voice == "-" {
         cmd.env("VD_SPEAK", "0");
@@ -755,18 +781,13 @@ fn start() {
     }
     cmd.env_remove("CLAUDECODE");
     let log = h.join("wilco.log");
-    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log) else { return };
+    let mut f = OpenOptions::new().create(true).append(true).open(&log)?;
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = writeln!(f, "\n--- {when} start: {} ({})", if any { "any app".to_string() } else { chosen.join(", ") }, model(&m));
-    let (Ok(out), Ok(err)) = (f.try_clone(), f.try_clone()) else { return };
+    let why = back.map(|b| format!(" again, it ended by itself ({b})")).unwrap_or_default();
+    let _ = writeln!(f, "\n--- {when} start{why}: {} ({})", if any { "any app".to_string() } else { chosen.join(", ") }, model(&m));
+    let (out, err) = (f.try_clone()?, f.try_clone()?);
     cmd.stdin(Stdio::piped()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).creation_flags(CREATE_NO_WINDOW);
-    let mut child: Child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            message("Wilco could not start", &e.to_string(), MB_OK | MB_ICONWARNING);
-            return;
-        }
-    };
+    let mut child: Child = cmd.spawn()?;
     let job = unsafe {
         let job = CreateJobObjectW(None, PCWSTR::null()).ok();
         if let Some(j) = job {
@@ -781,9 +802,9 @@ fn start() {
     let hwnd = TRAY.with(|t| t.borrow().hwnd);
     let hw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1); // 0: "goodbye", or its input was closed
         unsafe {
-            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_ENDED, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_ENDED, WPARAM(code as u32 as usize), LPARAM(0));
         }
     });
     TRAY.with(|t| {
@@ -791,8 +812,56 @@ fn start() {
         t.child_stdin = stdin;
         t.job = job;
         t.running = true;
+        t.started = Some(Instant::now());
+        t.asked = false;
+        t.restart_when_done = false;
     });
     set_status("Starting\u{2026}");
+    Ok(())
+}
+
+/// Its program ended without being asked to.
+fn come_back(ran: Duration, status: &str) {
+    let (hwnd, next) = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let next = t.again.next(ran, status);
+        t.waiting = Some(next.back);
+        (t.hwnd, next)
+    });
+    if next.say_so {
+        say_aloud("Wilco keeps stopping. I'll keep trying, and tell you when it's back.");
+    }
+    set_status("Starting again\u{2026}");
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_AGAIN, next.wait.as_millis() as u32, None);
+    }
+}
+
+fn no_longer_waiting() -> bool {
+    let (hwnd, was) = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        (t.hwnd, t.waiting.take().is_some())
+    });
+    if was {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_AGAIN);
+        }
+    }
+    was
+}
+
+/// In the person's own voice, while its own program does not run.
+fn say_aloud(text: &str) {
+    let voice = get_str(&load(), "voice");
+    if voice == "-" {
+        return;
+    }
+    let mut cmd = Command::new(helpers().join("vd.exe"));
+    cmd.arg("say");
+    if !voice.is_empty() {
+        cmd.args(["-v", voice.as_str()]);
+    }
+    let _ = cmd.args(["--", text]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn();
 }
 
 /// Enter, as in the terminal: listening on or off, or wake it from sleep.
@@ -806,8 +875,18 @@ fn toggle() {
 }
 
 fn stop() {
+    TRAY.with(|t| t.borrow_mut().restart_when_done = false);
+    if no_longer_waiting() {
+        set_status("Off");
+    } else {
+        end();
+    }
+}
+
+fn end() {
     let hwnd = TRAY.with(|t| {
         let mut t = t.borrow_mut();
+        t.asked = true;
         t.child_stdin = None; // hear.py ends cleanly when its input ends
         t.hwnd
     });
@@ -831,21 +910,21 @@ fn restart_if_running() {
     let running = TRAY.with(|t| t.borrow().running);
     if running {
         TRAY.with(|t| t.borrow_mut().restart_when_done = true);
-        stop();
+        end();
     }
 }
 
 fn quit() {
     TRAY.with(|t| t.borrow_mut().child_stdin = None);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while TRAY.with(|t| t.borrow().running) && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while TRAY.with(|t| t.borrow().running) && Instant::now() < deadline {
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, WM_ENDED, WM_ENDED, PM_REMOVE).as_bool() {
                 TRAY.with(|t| t.borrow_mut().running = false);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
     }
     kill_job();
     TRAY.with(|t| {
@@ -891,15 +970,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ENDED => {
             let _ = KillTimer(Some(hwnd), TIMER_KILL);
             kill_job();
-            let again = TRAY.with(|t| {
+            let (new, asked, ran, status) = TRAY.with(|t| {
                 let mut t = t.borrow_mut();
                 t.running = false;
                 t.child_stdin = None;
-                std::mem::take(&mut t.restart_when_done)
+                let ran = t.started.take().map(|s| s.elapsed()).unwrap_or_default();
+                (std::mem::take(&mut t.restart_when_done), std::mem::take(&mut t.asked), ran, t.status.clone())
             });
             set_status("Off");
-            if again {
-                start();
+            if new {
+                start(); // with the settings as they are now
+            } else if !asked && wp.0 != 0 {
+                come_back(ran, &status);
             }
             LRESULT(0)
         }
@@ -909,6 +991,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 restart_if_running();
             } else if wp.0 == TIMER_KILL {
                 kill_job(); // it did not end by itself in 3 s
+            } else if wp.0 == TIMER_AGAIN {
+                let back = TRAY.with(|t| t.borrow_mut().waiting.take());
+                if back.is_some() && listen(back).is_err() {
+                    come_back(Duration::ZERO, "Starting"); // not even that: later once more
+                }
             }
             LRESULT(0)
         }
