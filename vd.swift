@@ -2253,9 +2253,10 @@ case "show":
         let m = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as? [String: Any]) ?? [:]
         switch m["hook_event_name"] as? String ?? "" {
         case "UserPromptSubmit":
-            // The request in its own words, without the note about instant commands that rides in front of it.
+            // The request in its own words, without the notes in brackets that ride in front of it (instant commands
+            // already done, a new start of Claude's program).
             var said = m["prompt"] as? String ?? "Working"
-            if said.hasPrefix("(Already done"), let r = said.range(of: ".)\n") { said = String(said[r.upperBound...]) }
+            while said.hasPrefix("("), let r = said.range(of: ".)\n") { said = String(said[r.upperBound...]) }
             if !stopFile.isEmpty { try? FileManager.default.removeItem(atPath: stopFile) }
             d = ["state": "busy", "status": clip(said, 44), "answer": "", "reset": true]
         case "Stop":

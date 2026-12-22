@@ -96,13 +96,55 @@ def pill_worker():
 threading.Thread(target=pill_worker, daemon=True).start()
 
 # ---- the agent: one open Claude Code session
-claude = None if a.dry else subprocess.Popen(
-    [plat.claude(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-chrome",
-     "--mcp-config", a.mcp_config, "--strict-mcp-config", "--tools", "",
-     "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
-     "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-    env={k: v for k, v in os.environ.items() if k != "CLAUDECODE"})
+# Its two settings files are temporary, macOS clears those after 3 days, and without them no new program starts.
+KEPT = {} if a.dry else {f: open(f, "rb").read() for f in (a.mcp_config, a.settings)}
+
+def start_claude():
+    for f, text in KEPT.items():
+        if not os.path.exists(f):
+            os.makedirs(os.path.dirname(f) or ".", exist_ok=True)
+            with open(f, "wb") as o:
+                o.write(text)
+    return subprocess.Popen(
+        [plat.claude(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-chrome",
+         "--mcp-config", a.mcp_config, "--strict-mcp-config", "--tools", "",
+         "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
+         "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+        env={k: v for k, v in os.environ.items() if k != "CLAUDECODE"})
+
+claude = None if a.dry else start_claude()
+claude_at = [time.time()]        # when it was started
+claude_lock = threading.RLock()  # a request goes to the program that runs now, or waits for the next one
+open_asks = []                   # what the program that runs now was told and has not answered yet, in the person's words
+unsent = []                      # (request, the person's words): it had just ended, so nobody has read these
+cut_off = [None]                 # for a new program, with its first request: what the old one was doing ("": nothing)
+down = threading.Event()         # no program runs, and the next start is some seconds away
+ending = threading.Event()       # Wilco itself is closing: nothing is started again
+
+def tell_claude(**d):
+    """One line to the agent. False when its program is gone; read_claude sees that too, and starts another."""
+    try:
+        with claude_lock:
+            claude.stdin.write(json.dumps(d) + "\n")
+            claude.stdin.flush()
+        return True
+    except (OSError, ValueError):            # the pipe is broken or closed
+        return False
+
+def send_ask(text, words):
+    with claude_lock:
+        if down.is_set():
+            return False
+        busy.set()
+        pending[0] += 1
+        if tell_claude(type="user", message={"role": "user", "content": new_start_note() + text}):
+            open_asks.append(words)
+            cut_off[0] = None
+        else:
+            unsent.append((text, words))
+        return True
+
 busy = threading.Event()
 done_here = []                   # instant commands since the agent last heard from us: told to it with the next message
 sent_at = {}
@@ -124,13 +166,17 @@ def clear_stop():
         except OSError:
             pass
 
+def halt(why):
+    """The screen tool looks for this file before every step: nothing more is pressed."""
+    stop_seen[0] = True
+    if STOP_FILE and not os.path.exists(STOP_FILE):
+        open(STOP_FILE, "w").write(why)
+
 def stop_now(why):
     """Nothing more is pressed (the screen tool checks the stop file before every step) and the agent's turn is
     interrupted, the way Claude Code's own Esc does it."""
-    stop_seen[0] = True
+    halt(why)
     hush()
-    if STOP_FILE and not os.path.exists(STOP_FILE):
-        open(STOP_FILE, "w").write(why)
     while not words.empty():
         try:
             words.get_nowait()
@@ -138,9 +184,8 @@ def stop_now(why):
             break
     was_busy = busy.is_set()
     if claude is not None and was_busy:
-        claude.stdin.write(json.dumps({"type": "control_request", "request_id": "stop-%d" % int(time.time() * 1000),
-                                       "request": {"subtype": "interrupt"}}) + "\n")
-        claude.stdin.flush()
+        later(STOP_WAIT, end_hung, claude, time.time())
+        tell_claude(type="control_request", request_id="stop-%d" % int(time.time() * 1000), request={"subtype": "interrupt"})
     confirm[0] = None                       # stopping answers the question; closing it must not hush "Stopped."
     log(event="stop", why=why, was_busy=was_busy)
     out("  Stopped.")
@@ -359,6 +404,7 @@ def ask(text, source):
     # cut short without a word (21 Dec), so after that question anything counts. An answer that isn't a reading is
     # short anyway. A request made while one is being worked on joins it: a reading stays a reading.
     reading[0] = READ_ME.search(text) is not None or more_to_read[0] or (reading[0] and busy.is_set())
+    words = text
     if done_here and source != "instant-fallback":
         text = "(Already done for the person just now, without you: " + "; ".join(done_here) + ".)\n" + text
         done_here.clear()
@@ -368,15 +414,20 @@ def ask(text, source):
     if claude is None:
         out("> would send: " + text)
         return
-    busy.set()
-    pending[0] += 1
-    claude.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
-    claude.stdin.flush()
+    if not send_ask(text, words):
+        told_down[0] = True
+        pill(state="warn", status=KEEPS_STOPPING)
+        speak("Claude isn't running right now. I'll tell you when it's back.")
 
 def read_claude():
-    if claude is None:
-        return
-    for line in claude.stdout:
+    while claude is not None:
+        read_answers(claude)
+        if ending.wait(0.5):                 # Ctrl-C, for one, ends Wilco and Claude's program together
+            return
+        claude_ended()
+
+def read_answers(proc):
+    for line in proc.stdout:
         last_out[0] = time.time()
         try:
             m = json.loads(line)
@@ -389,6 +440,7 @@ def read_claude():
             # ends with ONE result. So a result means the agent is idle, however many messages went in.
             pending[0] = 0
             busy.clear()
+            open_asks.clear()
             said = (m.get("result") or "").strip()
             log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
@@ -415,8 +467,122 @@ def read_claude():
                 pill(state="ready", status="Stopped")
             elif listening.is_set():
                 pill(state="ready", status="Listening")
-    out("(the agent stopped)")
-    os._exit(0)
+
+# ---- when Claude's program ends by itself (21 Dec): it crashed, or the Mac ran out of memory. Wilco used to end with it,
+# without a word, and only the menu could start it again: a lock-out for anyone who can't use their hands. Now another
+# one is started, at once, or a little later each time while they keep ending, and the person is told when something of
+# theirs was cut off. What was being done is never done again by itself: some of its steps may already have been taken.
+STOP_WAIT = float(os.environ.get("VD_STOP_WAIT", "10"))      # it answers a "stop" in 0.01 s, offline and in mid-action too: silent this long, it hangs
+SHORT_LIFE = float(os.environ.get("VD_SHORT_LIFE", "60"))    # seconds: one that ended sooner may well end again
+RETRY = float(os.environ.get("VD_RETRY", "5"))               # then the next ones start after 5, 15, 45, and every 60 s
+KEEPS_STOPPING = "Claude keeps stopping"
+short_lives = [0]                # how many in a row ended that soon
+told_down = [False]              # the person knows it isn't running, so they are told when it is again
+
+def later(seconds, fn, *args):
+    t = threading.Timer(seconds, fn, args)
+    t.daemon = True
+    t.start()
+
+def end_hung(proc, since):
+    """"Stop" was said and not a line came back: its program hangs. End it, and another one starts."""
+    if proc is claude and last_out[0] < since and not ending.is_set():
+        log(event="claude_hung")
+        proc.kill()
+
+def claude_ended():
+    global claude
+    lived, told_to_stop = time.time() - claude_at[0], stop_seen[0]
+    try:
+        code = claude.wait(2)
+    except subprocess.TimeoutExpired:            # it closed its output and goes on: two at once would get in each other's way
+        claude.kill()
+        code = "killed"
+    try:
+        claude.stdin.close()
+    except OSError:                              # it never read the last line
+        pass
+    with claude_lock:
+        cut = " ".join(open_asks + [words for text, words in unsent]) if open_asks else ""
+        cut_off[0] = cut or cut_off[0] or ""
+        open_asks.clear(); pending[0] = 0; busy.clear()
+        if cut:
+            unsent.clear()
+    reading[0] = more_to_read[0] = False; agent_asked[0] = 0.0
+    short_lives[0] = short_lives[0] + 1 if lived < SHORT_LIFE else 0
+    log(event="claude_ended", lived_s=round(lived, 1), code=code, short_lives=short_lives[0], cut=bool(cut))
+    out("(Claude's program ended by itself: starting it again)")
+    close_question()
+    if cut:
+        halt("claude ended")                     # its screen tool may still be in the middle of something
+        if not told_to_stop and short_lives[0] < 2:
+            speak("Claude stopped in the middle of that, so I'm starting it again. Please say it once more.")
+    fresh = None
+    while fresh is None:
+        if short_lives[0] >= 2:
+            down.set()
+            pill(state="warn", status=KEEPS_STOPPING)
+            if not told_down[0] and not asleep.is_set():
+                told_down[0] = True
+                speak("Claude keeps stopping. I'll keep trying, and tell you when it's back.")
+            ending.wait(min(RETRY * 3 ** min(short_lives[0] - 2, 3), 60))
+        if ending.is_set():
+            return
+        try:
+            fresh = start_claude()
+        except OSError as e:                     # it is being updated at this moment, or gone
+            log(event="error", where="start_claude", why=repr(e)[:300])
+            short_lives[0] += 1
+    with claude_lock:
+        claude, claude_at[0] = fresh, time.time()
+        last_out[0] = last_step[0] = time.time()
+        # Said when it had just ended, with nothing cut off: nobody has read it, so it goes out now.
+        waiting = [] if down.is_set() else unsent[:]
+        unsent.clear(); pending[0] = 0; busy.clear(); down.clear()
+        for text, words in waiting:
+            send_ask(text, words)
+    log(event="claude_started", waiting=len(waiting))
+    if short_lives[0] >= 2:
+        later(10, claude_stays, fresh)
+    elif not waiting:
+        pill_idle()
+
+def claude_stays(proc):
+    """It has run for 10 s: the ones before it ended sooner."""
+    if proc is not claude or proc.poll() is not None or ending.is_set():
+        return
+    if told_down[0] and not asleep.is_set():
+        speak("Claude is running again.")
+    told_down[0] = False
+    if not busy.is_set():
+        pill_idle()
+
+def pill_idle():
+    if asleep.is_set():
+        pill(state="ready", status=ASLEEP)
+    elif not ears_failed.is_set():
+        pill(state="ready", status="Listening" if listening.is_set() else "Not listening")
+
+def new_start_note():
+    """A new program knows nothing of the talk so far. It is told so, once, in front of its first request."""
+    if cut_off[0] is None:
+        return ""
+    was = cut_off[0][-300:]
+    return ("(You were started again just now and don't remember what was said before." + (" The person's last request, \u201c"
+            + was + "\u201d, was cut off. Some of it may already be done, so look first, and only do it if they ask for it again."
+            if was else "") + ")\n")
+
+def close_question():
+    """The screen tool that asked it belonged to the program that ended: a yes said now must not answer it."""
+    if confirm[0] is None:
+        return
+    confirm[0] = None
+    for f in (CONFIRM_FILE, ANSWER_FILE):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    pill(json=json.dumps({"confirm": ""}))
 
 # ---- the ears and the words
 # Speech to text: Larynx when it is installed (VD_SPEECH=larynx), else the Mac's own recognizer inside ears
@@ -1181,6 +1347,8 @@ def watch_slow():
             speak("The AI is slow to answer right now. I'm still waiting for it.")
 
 def finish():
+    ending.set()
+    clear_stop()
     stop_ears()
     for p in (larynx, claude):
         try:

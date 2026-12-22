@@ -167,12 +167,11 @@ fn show(args: &[String]) -> i32 {
         let m: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
         match m["hook_event_name"].as_str().unwrap_or("") {
             "UserPromptSubmit" => {
-                // The request in its own words, without the note about instant commands that rides in front of it.
+                // The request in its own words, without the notes in brackets that ride in front of it (instant commands
+                // already done, a new start of Claude's program).
                 let mut said = m["prompt"].as_str().unwrap_or("Working").to_string();
-                if said.starts_with("(Already done") {
-                    if let Some(i) = said.find(".)\n") {
-                        said = said[i + 3..].to_string();
-                    }
+                while let Some(i) = said.find(".)\n").filter(|_| said.starts_with('(')) {
+                    said = said[i + 3..].to_string();
                 }
                 sig.clear_stop();
                 d.insert("state".into(), json!("busy"));
