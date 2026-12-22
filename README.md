@@ -98,6 +98,14 @@ higher).
    Can't use a mouse or trackpad yet? These few switches are the only clicks. Someone can press them for you, or
    Apple's Voice Control can ("Click Open System Settings").
 
+   **On macOS 27.3 or later**, the step for Accessibility looks different from what setup says. macOS calls the page
+   **System & App Protection Override**. Press **+**, pick Wilco, then choose **Override System Protections** (Apple's
+   page calls it Bypass System Protections), not **Choose Apps**: with Choose Apps, Wilco can't work in any other
+   app, and macOS may block its typing even in the ones you pick, while its setup still says everything is fine. Press
+   **OK** on each warning, choose **Allow System & App Protection Override**, and enter your password. These steps come
+   from [Apple's page](https://support.apple.com/en-us/149699) and other developers; we haven't tried them on 27.3
+   ourselves yet. If you gave Wilco this permission before you updated macOS, it stays.
+
 <p align="center"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/images/setup-dark.png">
 <img src="docs/images/setup-light.png" alt="The Set up Wilco window: Apple's command line tools, Claude Code, sign in to Claude, Microphone, Accessibility and Screen Recording, each turning green when done" width="560">
