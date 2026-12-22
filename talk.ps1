@@ -66,7 +66,7 @@ Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue
 
 if ($env:VD_LISTEN -eq '1') {
     # Hands-free (hear.py): what you say is sent when you pause. Speech may not all be meant for it, so it is told so.
-    $Prompt += ' You hear the person through a microphone that is always on, cut into messages where they pause. Some of what arrives may not be meant for you (they are talking to someone else, or the TV is on), and a long sentence may arrive in two parts. Act only on clear requests for you. If a message is not a request for you, or is plainly the first half of one, reply with just - and do nothing.'
+    $Prompt += ' You hear the person through a microphone that is always on, cut into messages where they pause. Some of what arrives may not be meant for you (they are talking to someone else, or the TV is on), and a long sentence may arrive in two parts. Act only on clear requests for you. If a message is not a request for you, reply with just - and do nothing. If it is plainly the first half of one, or only tells you something there is nothing to do with yet, reply with just ... and do nothing; use it when the rest comes. An answer to a form that is open is a request too (a name, a number, a choice): if you do not know whether one is open, look.'
     $PromptFile = Join-Path $Tmp 'prompt.txt'
     Write-Utf8 $PromptFile $Prompt
     $Extra = @()
