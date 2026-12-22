@@ -174,7 +174,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_YES=named` | Say the action to approve it ("yes, delete") instead of a plain "yes". |
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
 | `VD_SLEEP_MIN` | Minutes with no request before it falls asleep (default 5). |
-| `VD_SLEEP_IGNORED` | Things in a row not meant for it before it falls asleep (default 3). |
+| `VD_SLEEP_IGNORED` | Things not meant for it before it falls asleep (default 3, counted since your last request). Things you tell it for a request that's coming don't count, up to 8. |
 | `VD_CLOSE_MIN` | Minutes asleep before the microphone closes (default 20). |
 | `VD_WAKE` | Your own wake phrase, as a regular expression. |
 | `VD_PAUSE` | Milliseconds of quiet that end what you said (default 800). |

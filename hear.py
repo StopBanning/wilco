@@ -390,9 +390,15 @@ def read_claude():
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
             if said in ("-", "…", "...", ""):
                 if not stop_seen[0]:
-                    ignored_run[0] += 1
+                    # "-": not for it. "...": maybe the start of a request ("Rent is 1,450." ... "What's the total?"), so it
+                    # listens on. Those don't count as not for it, but many of them with no request do put it to sleep.
+                    silent_run[0] += 1
+                    if said in ("-", ""):
+                        ignored_run[0] += 1
                     if ignored_run[0] >= SLEEP_IGNORED:
-                        fall_asleep("%d in a row not for it" % ignored_run[0])
+                        fall_asleep("%d not for it" % ignored_run[0])
+                    elif silent_run[0] >= SLEEP_SILENT:
+                        fall_asleep("%d with nothing to do" % silent_run[0])
             else:
                 busy_now()
             if said and said not in ("-", "…", "..."):
@@ -974,6 +980,7 @@ def set_listening(on):
 # speech is still turned into words here on the Mac, only to listen for the wake phrase ("Hey Wilco", or "wake up");
 # nothing else is sent or kept. Enter wakes it too. Asleep long enough, the microphone closes (Enter opens it).
 SLEEP_IGNORED = int(os.environ.get("VD_SLEEP_IGNORED", "3"))
+SLEEP_SILENT = max(8, SLEEP_IGNORED)     # not for it, or told to it for later ("..."), with no request in between
 SLEEP_IDLE_S = float(os.environ.get("VD_SLEEP_MIN", "5")) * 60
 CLOSE_AFTER_S = float(os.environ.get("VD_CLOSE_MIN", "20")) * 60
 # Its name, and so the wake phrase: VD_NAME (default Wilco), heard by sound (wake.py), so "Hey Wilko" counts too.
@@ -1019,28 +1026,30 @@ def woke(text):
         return text[m.end():].lstrip(" ,.!?").strip() if m else None
     return wakeword.match(text or "", NAME, also=HEARD_AS)
 asleep = threading.Event()
-ignored_run = [0]
+# Since the last request it did something for:
+ignored_run = [0]        # how many answers were "-"
+silent_run = [0]         # how many were "-" or "..."
 last_activity = [time.time()]
 asleep_since = [0.0]
 
 def fall_asleep(why):
     if asleep.is_set() or not listening.is_set():
         return
-    asleep.set(); asleep_since[0] = time.time(); ignored_run[0] = 0
+    asleep.set(); asleep_since[0] = time.time(); ignored_run[0] = silent_run[0] = 0
     log(event="asleep", why=why)
     earcon("asleep")
     out('(asleep: nothing is sent until you say "%s, wake up" or "Hey %s" and your request, or press Enter)' % (NAME, NAME))
     pill(state="ready", status="Asleep \u00b7 say \u201c%s, wake up\u201d" % NAME)   # heard 20/20 in our tests
 
 def wake(why):
-    asleep.clear(); ignored_run[0] = 0; last_activity[0] = time.time()
+    asleep.clear(); ignored_run[0] = silent_run[0] = 0; last_activity[0] = time.time()
     log(event="awake", why=why)
     earcon("awake")
     out("(awake)")
     pill(state="ready", status="Listening")
 
 def busy_now():
-    last_activity[0] = time.time(); ignored_run[0] = 0
+    last_activity[0] = time.time(); ignored_run[0] = silent_run[0] = 0
 
 def watch_sleep():
     while True:
