@@ -261,9 +261,20 @@ let riskyKeys: [String: String] = [
     "cmd+d": "can choose Don't Save", "ctrl+option+cmd+delete": "deletes",
 ]
 
-/// The page in System Settings where a person allows Wilco to control the Mac: "Accessibility", or since macOS 27.0 the
-/// same switch under a new name.
+/// Since macOS 27.3 a person can allow Wilco only some apps, and AXIsProcessTrusted() says yes to that too. The words of the
+/// question "every app, or this one?" are looked up by name while Wilco runs (Apple: "Use the constant, not its value"), so
+/// it still builds with tools that don't know them. nil before 27.3, where there is no such limit. (menubar.swift has the same.)
+let appQuestion: (key: String, every: CFString)? = {
+    func word(_ name: String) -> CFString? {
+        dlsym(UnsafeMutableRawPointer(bitPattern: -2), name)?.assumingMemoryBound(to: CFString?.self).pointee   // -2: RTLD_DEFAULT
+    }
+    guard let key = word("kAXTrustedCheckOptionTargetBundleIdentifier"),
+          let every = word("kAXTrustedCheckTargetAllApplications") else { return nil }
+    return (key as String, every)
+}()
+/// The page in System Settings where Wilco is allowed to control the Mac.
 let controlPage: String = {
+    if appQuestion != nil { return "System & App Protection Override" }
     if #available(macOS 27, *) { return "Device Control and Data Access" }
     return "Accessibility"
 }()
@@ -303,6 +314,45 @@ final class Session {
         if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
         guard let line = try? JSONSerialization.data(withJSONObject: d), let fh = FileHandle(forWritingAtPath: path) else { return }
         fh.seekToEndOfFile(); fh.write(line); fh.write("\n".data(using: .utf8)!); fh.closeFile()
+    }
+    /// Is Wilco held to only some apps (macOS 27.3 and later)? Asked every time: the person can change it at any moment.
+    func onlySomeApps() -> Bool {
+        guard let q = appQuestion else { return false }
+        return !AXIsProcessTrustedWithOptions([q.key: q.every] as CFDictionary)
+    }
+    /// Is the app in use one the person didn't allow? The app itself is asked first, because its answer is the one that
+    /// counts, and for an app set to "Ask First" that is what makes macOS ask them. An app that is only slow to answer is
+    /// not off limits.
+    func offLimits() -> Bool {
+        guard pid > 0, let q = appQuestion, onlySomeApps() else { return false }
+        let app = AXUIElementCreateApplication(pid); var role: CFTypeRef?
+        AXUIElementSetMessagingTimeout(app, 1)       // this one question only: an app that hangs may not hold up every step
+        switch AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role) {
+        case .success: return false
+        case .apiDisabled: return true
+        default:
+            guard let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return false }
+            return !AXIsProcessTrustedWithOptions([q.key: id] as CFDictionary)
+        }
+    }
+    /// Without this it read as "no window open", and keys that macOS dropped were reported as typed.
+    var offLimitsReply: String {
+        let why = AXIsProcessTrusted() ? "the person allowed it only some apps" : "its permission (\(controlPage)) is off"
+        return "macOS doesn't let Wilco work in \(appName): \(why). Tell them so in a few words, and that Setup, in Wilco's menu, shows how to change it. If macOS is asking them about \(appName) right now, they can answer that and ask again."
+    }
+    /// Held to only some apps, macOS drops the keys and clicks Wilco sends without an error, even in an app the person
+    /// chose (seen by VoiceInk's users on 27.3, its issue 1089; not by us yet). It says so when asked, and only then is it
+    /// asked, because it keeps its first answer for as long as this program runs.
+    func keysBlocked() -> Bool { onlySomeApps() && !CGPreflightPostEventAccess() }
+    /// Every key and click goes through here. A step that needed one and could not send it has failed, and the steps after
+    /// it must not run: with "new document" dropped, the text that comes next would replace the one that is open.
+    var dropped = false
+    func maySend() -> Bool {
+        if keysBlocked() { dropped = true }
+        return !dropped
+    }
+    var keysBlockedReply: String {
+        "Not done: macOS blocks the keys and clicks Wilco sends while the person allows it only some apps, even in \(appName). A press on a button, a menu command and type into a box can still work. If those won't do, tell them so in a few words, and that Setup, in Wilco's menu, shows how to allow every app."
     }
     static func running(_ name: String) -> NSRunningApplication? {
         let n = name.lowercased()
@@ -358,7 +408,7 @@ final class Session {
         }
     }
     /// Switch to another app the person shared, opening it if it is not running. Never an app outside the list.
-    func useApp(_ name: String) -> String? {
+    func useApp(_ name: String, forward: Bool = true) -> String? {
         if anyApp, !shared.contains(where: { $0.name.lowercased() == name.lowercased() }) {
             let found = Session.running(name)
             let real = found?.localizedName ?? name
@@ -397,6 +447,11 @@ final class Session {
         current = i
         items = []
         live = []
+        if offLimits() {     // it can still be opened and come forward, only not be read or pressed
+            if forward, !shared[i].byPid { bringUp(shared[i].name) }
+            log("use_app", ["asked": name, "refused": "off limits"])
+            return offLimitsReply
+        }
         // Switching to an app brings it to the front, the way it would for the person (20 Dec: "open Spotify" read the
         // window but left it behind the others, and Colin had to click it himself, which is the thing Wilco is for).
         let front = keyboardHere() || reopenInFront(shared[i].name)
@@ -406,16 +461,20 @@ final class Session {
     /// For an app whose window did not come forward (no window open, or it sits on another Space): ask macOS to open
     /// it in front, which brings up a window the way clicking its Dock icon does.
     func reopenInFront(_ name: String) -> Bool {
+        bringUp(name)
+        return keyboardHere()
+    }
+    func bringUp(_ name: String) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-a", name]
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         try? p.run(); p.waitUntilExit()
-        return keyboardHere()
     }
     /// (text, jpeg). The picture is that one window; nothing else on the screen is captured.
     func look() -> (String, Data?)? {
         if shared.isEmpty { return ("No app chosen yet: give look or do an app's name (any app on this Mac).", nil) }
         if shared[current].pid == nil { shared[current].pid = Session.running(appName)?.processIdentifier }
         guard pid > 0 else { return nil }
+        if offLimits() { log("look", ["refused": "off limits"]); return (offLimitsReply, nil) }
         wake(pid)
         guard let t = targetWindow(pid: pid) else { return nil }
         scale = pictureScale(t.frame.size)
@@ -567,6 +626,7 @@ final class Session {
         return (ok ? "pressed \"\(item.label)\"" : "the app did not accept a press on \"\(item.label)\"", ok)
     }
     func typeKeys(_ text: String) {
+        guard maySend() else { return }
         for ch in text {
             var u = Array(String(ch).utf16)
             for down in [true, false] {
@@ -792,6 +852,7 @@ final class Session {
                 return (why, false)
             }
         }
+        guard maySend() else { return (keysBlockedReply, false) }
         keyboardHere()
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
@@ -854,6 +915,7 @@ final class Session {
                 }
             }
         }
+        guard maySend() else { return (keysBlockedReply, false) }
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
             CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?.postToPid(pid)
             usleep(20_000)
@@ -1010,9 +1072,12 @@ final class Session {
             // not to the Mac's default one, which may be a browser (or a window) the person never chose.
             if !shared.isEmpty, !browsers.contains(appName.lowercased()),
                let b = shared.first(where: { browsers.contains($0.name.lowercased()) }) {
-                if let why = useApp(b.name) { return (why, false) }
+                if let why = useApp(b.name), !offLimits() { return (why, false) }
             }
-            if !shared.isEmpty, browsers.contains(appName.lowercased()), pid > 0 {
+            let inBrowser = !shared.isEmpty && browsers.contains(appName.lowercased()) && pid > 0
+            // Without keys, never this way: cmd+t would be dropped, and the address would land in whatever box has the
+            // keyboard now, over what the person wrote there.
+            if inBrowser, !offLimits(), !keysBlocked() {
                 // In the browser window in use, by its own keys: `open -a` would hand it to whichever copy of the
                 // browser macOS picks, which may be another window or profile than the one shared.
                 _ = key("cmd+t"); usleep(350_000)
@@ -1022,7 +1087,7 @@ final class Session {
                 log("open", ["what": w, "how": "address bar", "ok": ok]); live = []
                 return ok ? ("opened \(w) in a new tab", true) : ("could not type the address", false)
             }
-            args = [w]
+            args = inBrowser ? ["-a", appName, w] : [w]
         } else if w.hasPrefix("/") || w.hasPrefix("~") {
             w = ((w as NSString).expandingTildeInPath as NSString).resolvingSymlinksInPath
             var isDir: ObjCBool = false
@@ -1046,7 +1111,7 @@ final class Session {
         } else {
             if neverApp(w) { return ("Refused: Wilco never opens \(w) (terminals and password managers are the person's alone).", false) }
             if !anyApp && !shared.contains(where: { $0.name.lowercased() == w.lowercased() }) { return ("Refused: \(w) is not one of the apps the person chose.", false) }
-            if let why = useApp(w) { return (why, false) }
+            if let why = useApp(w) { return offLimits() ? ("opened \(appName). " + why, true) : (why, false) }
             return ("opened \(appName)", true)
         }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = args
@@ -1105,11 +1170,15 @@ final class Session {
             var p: pid_t = 0
             return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
         }
-        if frontPid() == pid { return true }
         let app = AXUIElementCreateApplication(pid)
+        func inFront() -> Bool {
+            if let p = frontPid() { return p == pid }
+            return appQuestion != nil && attr(app, kAXFrontmostAttribute) as? Bool == true   // only some apps allowed: that question may be refused
+        }
+        if inFront() { return true }
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if let t = targetWindow(pid: pid) { AXUIElementPerformAction(t.ax, kAXRaiseAction as CFString) }
-        for _ in 0..<12 { usleep(50_000); if frontPid() == pid { usleep(120_000); return true } }
+        for _ in 0..<12 { usleep(50_000); if inFront() { usleep(120_000); return true } }
         log("keyboard", ["front": false])
         return false
     }
@@ -1131,6 +1200,7 @@ final class Session {
         return false
     }
     func mouse(_ at: CGPoint, right: Bool, clicks: Int) {
+        guard maySend() else { return }
         let src = CGEventSource(stateID: .hidSystemState)
         let (dn, up): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -1251,7 +1321,14 @@ final class Session {
             var r: (String, Bool)
             var pause: UInt32 = stepPause
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
-            if st["press"] != nil { r = press(st["press"]) }
+            if st["open"] == nil, st["volume"] == nil, st["wait"] == nil, offLimits() {
+                log("do", ["refused": "off limits"]); r = (offLimitsReply, false)
+            }
+            // Before anybody is asked for a yes: these can't be done without a key or a click.
+            else if ["key", "right_click", "double_click", "drag"].contains(where: { st[$0] != nil }) || (st["text"] != nil && st["type"] == nil && st["press"] == nil), keysBlocked() {
+                log("do", ["refused": "keys blocked"]); r = (keysBlockedReply, false)
+            }
+            else if st["press"] != nil { r = press(st["press"]) }
             else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? "") }
             else if let t = st["text"] as? String {
                 let waited = awaitFocus ? waitForFocusMove() : nil
@@ -1273,6 +1350,7 @@ final class Session {
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
             else if let w = num(st["wait"]) { usleep(UInt32(min(max(w, 0), 3000)) * 1000); r = ("waited", true); pause = 0 }
             else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
+            if dropped { dropped = false; log("do", ["refused": "keys blocked"]); r = (keysBlockedReply, false) }
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
             if st["wait"] == nil { awaitFocus = armed }
@@ -1355,6 +1433,7 @@ func runMCP(_ s: Session) {
             var content: [[String: Any]] = []
             var isError = false
             func addLook(_ prefix: String) {
+                if s.offLimits() { content.append(["type": "text", "text": s.offLimitsReply]); isError = true; return }
                 if let (text, jpeg) = s.look() {
                     if let j = jpeg { content.append(["type": "image", "data": j.base64EncodedString(), "mimeType": "image/jpeg"]) }
                     content.append(["type": "text", "text": prefix + text])
@@ -1386,7 +1465,9 @@ func runMCP(_ s: Session) {
                     if let why = s.useApp(app) { content.append(["type": "text", "text": why + " Nothing was done."]); isError = true; break }
                 }
                 let (report, good) = s.run(steps)
-                if CommandLine.arguments.contains("--do-text-only"), let (text, _) = s.look() {
+                if s.offLimits() {      // the window can't be read either; the report says why, unless all it did needed no window
+                    content.append(["type": "text", "text": report])
+                } else if CommandLine.arguments.contains("--do-text-only"), let (text, _) = s.look() {
                     content.append(["type": "text", "text": report + "\n\nThe window now (call look for a picture):\n" + text])
                 } else { addLook(report + "\n\nThe window now:\n") }
                 if !good { isError = true }
@@ -2303,7 +2384,7 @@ case "do":
     let (report, good) = s.run(steps)
     print(report)
     // --no-look: a key or a page change needs no read-back (Chrome's full list costs about a second).
-    if !CommandLine.arguments.contains("--no-look"), let (text, _) = s.look() { print(text) }
+    if !CommandLine.arguments.contains("--no-look"), !s.offLimits(), let (text, _) = s.look() { print(text) }
     exit(good ? 0 : 1)
 case "own-click":
     // The person's own click, said out loud ("click I am human"), for the checks that ask whether a person is there.
@@ -2316,8 +2397,15 @@ case "own-click":
     var names = s.shared.map(\.name)
     if let f = NSWorkspace.shared.frontmostApplication?.localizedName, anyApp, !names.contains(f) { names.insert(f, at: 0) }
     let want = said.lowercased()
+    if s.keysBlocked() {          // said out loud as it is
+        print("macOS doesn't let Wilco click for you while it may use only some apps. Setup, in Wilco's menu, says how to change that.")
+        exit(4)
+    }
+    var closed: String?           // an app macOS keeps Wilco out of: the box may well be in there
     for name in names {
-        if name.lowercased() != s.appName.lowercased() || s.pid <= 0, s.useApp(name) != nil { continue }
+        let other = name.lowercased() != s.appName.lowercased() || s.pid <= 0
+        if other, s.useApp(name, forward: false) != nil { if s.offLimits() { closed = closed ?? s.appName }; continue }
+        if !other, s.offLimits() { closed = closed ?? s.appName; continue }
         s.reread()
         let usable = s.live.filter { !$0.secure }
         // The box itself, by its own words; else the words beside it, and the checkbox or button nearest to them.
@@ -2335,6 +2423,10 @@ case "own-click":
         s.log("own_click", ["said": said, "label": it.label, "role": it.role, "app": s.appName])
         print("clicked \"\(it.label)\" in \(s.appName)")
         exit(0)
+    }
+    if let c = closed {
+        print("macOS doesn't let Wilco work in \(c). Setup, in Wilco's menu, says how to change that.")
+        exit(4)
     }
     print("No box asking whether you are a person was found.")
     exit(1)
