@@ -80,7 +80,7 @@ def screen_reader_on():
     """VoiceOver on a Mac. On Windows, False for now: Narrator does not yet say Wilco's answers itself (the pill's
     announcements are a TODO), so `vd say` speaks them."""
     if not WINDOWS:
-        return subprocess.run(["pgrep", "-xq", "VoiceOver"]).returncode == 0
+        return subprocess.run(["pgrep", "-xq", "VoiceOver"], timeout=5).returncode == 0
     return False
 
 
