@@ -261,6 +261,13 @@ let riskyKeys: [String: String] = [
     "cmd+d": "can choose Don't Save", "ctrl+option+cmd+delete": "deletes",
 ]
 
+/// The page in System Settings where a person allows Wilco to control the Mac: "Accessibility", or since macOS 27.0 the
+/// same switch under a new name.
+let controlPage: String = {
+    if #available(macOS 27, *) { return "Device Control and Data Access" }
+    return "Accessibility"
+}()
+
 struct Shared { var name: String; var pid: pid_t?; var byPid = false }
 /// --any (18 Dec, Colin: "most people let their agents use all apps"): any app on this Mac, opened by name, except the
 /// ones where one misheard word costs too much: terminals (a typed command runs at once) and password managers.
@@ -2289,7 +2296,7 @@ case "look":
 case "do":
     // Instant commands (17 Dec): the listener runs a known simple request itself, with the same fence as the tool.
     //   vd do --app A [--pid P=Name] [--log f] [--to Name] --steps '[{"key":"cmd+t"}]'
-    guard AXIsProcessTrusted() else { print("no Accessibility permission"); exit(3) }
+    guard AXIsProcessTrusted() else { print("no \(controlPage) permission"); exit(3) }
     let s = Session(shared: sharedArgs(), logPath: opt("--log"))
     guard let raw = opt("--steps"), let d = raw.data(using: .utf8), let steps = (try? JSONSerialization.jsonObject(with: d)) as? [[String: Any]], !steps.isEmpty else { print("no steps"); exit(2) }
     if let to = opt("--to"), to.lowercased() != s.appName.lowercased(), let why = s.useApp(to) { print(why + " Nothing was done."); exit(1) }
@@ -2303,7 +2310,7 @@ case "own-click":
     // The agent never ticks those itself, and this is not one of its tools: only Wilco's listening runs it, straight
     // from the person's own words. It moves the real pointer and clicks, as Apple's Voice Control does.
     //   vd own-click --app A [--pid P=Name] [--any] --label "I am human" [--log f]
-    guard AXIsProcessTrusted() else { print("no Accessibility permission"); exit(3) }
+    guard AXIsProcessTrusted() else { print("no \(controlPage) permission"); exit(3) }
     guard let said = opt("--label"), humanCheck(said) else { print("Only for a box that asks whether you are a person."); exit(2) }
     let s = Session(shared: sharedArgs(), logPath: opt("--log"))
     var names = s.shared.map(\.name)
@@ -2332,7 +2339,7 @@ case "own-click":
     print("No box asking whether you are a person was found.")
     exit(1)
 case "mcp":
-    guard AXIsProcessTrusted() else { FileHandle.standardError.write("no Accessibility permission\n".data(using: .utf8)!); exit(3) }
+    guard AXIsProcessTrusted() else { FileHandle.standardError.write("no \(controlPage) permission\n".data(using: .utf8)!); exit(3) }
     runMCP(Session(shared: sharedArgs(), logPath: opt("--log")))
 case "fixture":
     let app = NSApplication.shared

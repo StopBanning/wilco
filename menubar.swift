@@ -74,6 +74,12 @@ func macOSAskingNow() -> Bool {
 func openPaneUnlessAsking(_ pane: String, done: @escaping () -> Bool) {
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if !done() && !macOSAskingNow() { openPrivacyPane(pane) } }
 }
+/// The page in System Settings where a person allows Wilco to control the Mac: "Accessibility", or since macOS 27.0 the
+/// same switch under a new name.
+let controlPage: String = {
+    if #available(macOS 27, *) { return "Device Control and Data Access" }
+    return "Accessibility"
+}()
 func askAccessibility() {
     _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     openPaneUnlessAsking("Privacy_Accessibility") { AXIsProcessTrusted() }
@@ -168,7 +174,7 @@ final class Setup: ObservableObject {
     static let spoken: [String: String] = [
         "move": "First, Wilco needs to be in your Applications folder. Choose Move it.",
         "mic": "Wilco needs your microphone. In the box that appears, choose Allow.",
-        "ax": "Next, Accessibility. In the box that appears, choose Open System Settings. Then turn on the switch next to Wilco.",
+        "ax": "Next, \(controlPage). In the box that appears, choose Open System Settings. Then turn on the switch next to Wilco.",
         "screen": "Last one: Screen Recording. In the box that appears, choose Open System Settings, and turn on the switch next to Wilco. Then choose Quit and Reopen. Setup carries on by itself.",
         "signin": "Now sign in to Claude. Your browser opens. Sign in there, then come back.",
         "larynx": "Wilco needs Larynx to hear you on this Mac. Its download page is opening.",
@@ -220,7 +226,7 @@ final class Setup: ObservableObject {
             s.append(Step(id: "larynx", title: "Larynx", why: "Free; turns your speech into words on this Mac (macOS 26 has this built in).", button: "Get Larynx", done: larynxPath() != nil))
         }
         s.append(Step(id: "mic", title: "Microphone", why: "So Wilco can hear you. What you say is turned into words on this Mac.", button: "Allow", done: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized))
-        s.append(Step(id: "ax", title: "Accessibility", why: "So Wilco can press buttons and type for you. In the box that appears, choose Open System Settings, then turn on the switch next to Wilco.", button: "Allow", done: AXIsProcessTrusted()))
+        s.append(Step(id: "ax", title: controlPage, why: "So Wilco can press buttons and type for you. In the box that appears, choose Open System Settings, then turn on the switch next to Wilco.", button: "Allow", done: AXIsProcessTrusted()))
         s.append(Step(id: "screen", title: "Screen Recording", why: "So Wilco can see the window it is working in, and nothing else. In the box that appears, choose Open System Settings and turn on the switch next to Wilco. Then choose Quit & Reopen: setup carries on by itself.", button: "Allow", done: CGPreflightScreenCaptureAccess()))
         steps = s
         advance()
@@ -760,7 +766,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             })
         }
         if !AXIsProcessTrusted() {
-            out.append(Need(what: "Accessibility", fix: "so Wilco can press buttons and type in the apps you choose") { askAccessibility() })
+            out.append(Need(what: controlPage, fix: "so Wilco can press buttons and type in the apps you choose") { askAccessibility() })
         }
         if !CGPreflightScreenCaptureAccess() {
             out.append(Need(what: "Screen Recording", fix: "so Wilco can see the windows of the apps you choose (and nothing else)") { askScreenRecording() })
