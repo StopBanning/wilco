@@ -5,7 +5,7 @@
 // {"event":"segment","path":...,"seconds":...,"silenceMs":...}, {"event":"muted"}, {"event":"listening"}, {"event":"end"}.
 // stdin takes "mute", "unmute" and "quit". While muted nothing is kept, not even the sound level.
 // Each segment is a 16 kHz mono WAV in --out; whoever reads it deletes it. Nothing else is written anywhere.
-// The pause rule is plain sound level against a moving floor.
+// The pause rule is plain sound level against what the room sounds like without speech.
 import AVFoundation
 import Foundation
 import Speech
@@ -38,6 +38,41 @@ let outDir = opt("--out") ?? NSTemporaryDirectory()
 try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
 let overlayName = (ProcessInfo.processInfo.environment["VD_OVERLAY"] ?? "").isEmpty ? "" : "vd.overlay." + ProcessInfo.processInfo.environment["VD_OVERLAY"]!
+/// What the room sounds like when nobody speaks, and so how loud speech has to be.
+///
+/// In a quiet room speech is 2.8 times the floor, and at least minLevel; the floor follows the quiet frames.
+/// That alone fails next to a machine (22 Dec: an air compressor, a fan, a vacuum cleaner 9 dB below the voice): its
+/// hum is over the line from the start, so no frame is ever quiet, the floor never follows, and a piece ran to its
+/// 30 s limit. So: when two seconds go by without one quiet moment, the room is noisy, and speech is what stands out
+/// from the quietest moment of those two seconds and from how the noise itself goes up and down.
+/// The same rule, with its tests, is in windows/src/cutter.rs: change both.
+struct Room {
+    var floor: Float = 0.003            // the level of the quiet frames, moved slowly
+    var spread: Float = 0               // how far those frames stray from it
+    var noisy = false
+    private var tenth: [Float] = []     // the last 100 ms, as power
+    private var lows: [(at: Int, level: Float)] = []   // 100 ms levels that can still be the quietest of the last two seconds
+    private var at = 0
+    /// The level this frame has to be over to count as speech.
+    mutating func need(_ rms: Float) -> Float {
+        at += 1
+        tenth.append(rms * rms)
+        if tenth.count > 10 { tenth.removeFirst() }
+        let now = (tenth.reduce(0, +) / Float(tenth.count)).squareRoot()
+        while let last = lows.last, last.level >= now { lows.removeLast() }
+        lows.append((at, now))
+        if lows[0].at + 200 <= at { lows.removeFirst() }
+        let low = lows[0].level
+        noisy = at > 50 && low > (noisy ? minLevel * 0.6 : minLevel)
+        return noisy ? max(low * 1.5, floor + spread * 3, minLevel) : max(floor * 2.8, minLevel)
+    }
+    /// A frame nobody spoke in.
+    mutating func learn(_ rms: Float) {
+        floor = max(0.0008, min(floor * 0.995 + rms * 0.005, 0.05))
+        spread = spread * 0.995 + abs(rms - floor) * 0.005
+    }
+}
+
 /// How loud 10 ms of sound are, without a constant that the microphone adds.
 ///
 /// A webcam's turned out to add one (22 Dec, a Logitech C270: 0.0078 on every sample, in a room whose own sound was
@@ -65,10 +100,14 @@ struct Loudness {
 final class Cutter {
     private(set) var loudness = Loudness()
     func newMicrophone() { loudness = Loudness() }      // another one adds another constant, or none
-    var floor: Float = 0.003            // the room's quiet level, moved slowly
+    var room = Room()
     var inSpeech = false
-    var loudRun = 0, quietRun = 0, speechFrames = 0
-    var recent: [Bool] = []             // loud or not, for the last startWindowMs
+    var quietRun = 0, speechFrames = 0
+    var recent: [(loud: Bool, level: Float)] = []   // for the last startWindowMs
+    var lately: [Bool] = []             // loud or not, for the last 80 ms
+    var heard: [Float] = []             // the levels of the open piece, frame by frame
+    var judged: Float = 0               // the level they were judged by
+    var clear = 0                       // how many of its frames were clearly loud: twice what speech needs
     var ring: [Float] = []              // the last preRollMs of sound, while nothing is being kept
     var piece: [Float] = []
     var count = 0
@@ -95,22 +134,33 @@ final class Cutter {
         // light room noise: a soft "Yes." peaked at 0.0069 and "Stop." at 0.0056, so the old minimum missed them.
         // VD_MIN_LEVEL raises the minimum again (0.006 was the old one) in a room with a TV or radio on: the lower
         // minimum also hears a voice in the background about 30 dB down (measured 18 Dec).
-        let loud = rms > max(floor * 2.8, minLevel)
-        if !loud { floor = floor * 0.995 + rms * 0.005; floor = max(0.0008, min(floor, 0.05)) }
+        let need = room.need(rms), loud = rms > need
+        if !loud { room.learn(rms) }
+        lately.append(loud)
+        if lately.count > 8 { lately.removeFirst() }
+        if inSpeech, room.noisy, need > judged * 1.2 { judgeAgain(need) }
         if !inSpeech {
             ring.append(contentsOf: f)
             if ring.count > Int(rate) * preRollMs / 1000 { ring.removeFirst(ring.count - Int(rate) * preRollMs / 1000) }
-            recent.append(loud)
+            recent.append((loud, rms))
             if recent.count > startWindowMs / 10 { recent.removeFirst() }
-            loudRun = recent.filter { $0 }.count                 // loud frames in the window: a short dip no longer resets it
+            let loudRun = recent.filter { $0.loud }.count        // loud frames in the window: a short dip no longer resets it
             if loud && loudRun * 10 >= startMs {
-                inSpeech = true; piece = ring; ring = []; quietRun = 0; speechFrames = loudRun; recent = []
+                inSpeech = true; piece = ring; ring = []; quietRun = 0; speechFrames = loudRun
+                heard = recent.map { $0.level }; judged = need; recent = []
+                clear = heard.filter { $0 > need * 2 }.count
                 say(["event": "speech"])
             }
             return
         }
-        piece.append(contentsOf: f)
-        if loud { quietRun = 0; speechFrames += 1 } else { quietRun += 1 }
+        piece.append(contentsOf: f); heard.append(rms)
+        if loud { speechFrames += 1 }
+        if rms > need * 2 { clear += 1 }
+        // One or two loud frames are a key, a click, a valve, not a voice that goes on: they no longer hold a piece open
+        // (22 Dec: somebody typing nearby kept every request open). Except when nothing in the piece was clearly loud
+        // yet: a very soft voice only peeks over the line now and then (8 of 120 were cut in two without this).
+        let peeking = !room.noisy && clear < 8
+        if loud && (peeking || lately.filter({ $0 }).count >= 3) { quietRun = 0 } else { quietRun += 1 }
         if earlyMs > 0, earlyMs < pauseMs, earlyAt == nil, quietRun * 10 == earlyMs, speechFrames * 10 >= minSpeechMs {
             let keepTail = Int(rate) * 300 / 1000
             let trailing = quietRun * frame
@@ -119,9 +169,24 @@ final class Cutter {
         }
         if quietRun * 10 >= pauseMs || piece.count >= Int(rate) * maxPieceMs / 1000 { close() }
     }
+    /// The room turns out to be louder than it was taken for: what was kept so far is judged again by what counts as
+    /// speech in it. A machine that was switched on is dropped; somebody who spoke over it is kept, and may have
+    /// finished already.
+    func judgeAgain(_ need: Float) {
+        judged = need
+        speechFrames = heard.reduce(0) { $0 + ($1 > need ? 1 : 0) }
+        quietRun = heard.reversed().prefix { $0 <= need }.count
+        if speechFrames * 10 >= minSpeechMs { return }
+        say(["event": "short", "loudMs": speechFrames * 10])
+        ring = Array(piece.suffix(Int(rate) * preRollMs / 1000))
+        reset()
+    }
+    func reset() {
+        inSpeech = false; recent = []; piece = []; heard = []
+        speechFrames = 0; quietRun = 0; earlyAt = nil; speechAtEarly = 0
+    }
     func close() {
         guard inSpeech else { return }
-        inSpeech = false; loudRun = 0; recent = []
         // Keep a little of the quiet at the end; the speech model likes a clean stop.
         let keepTail = Int(rate) * 300 / 1000
         let trailing = quietRun * frame
@@ -132,10 +197,10 @@ final class Cutter {
             rest = at < piece.count ? Array(piece[at...]) : []
         }
         if speechFrames * 10 >= minSpeechMs { onPiece(piece, quietRun * 10, rest, restSpeech) } else { say(["event": "short", "loudMs": speechFrames * 10]) }
-        piece = []; speechFrames = 0; quietRun = 0; earlyAt = nil; speechAtEarly = 0
+        reset()
     }
     func setMuted(_ m: Bool) {
-        if m { close(); ring = []; loudRun = 0; recent = [] }
+        if m { close(); ring = []; recent = [] }
         muted = m
         say(["event": m ? "muted" : "listening"])
     }
