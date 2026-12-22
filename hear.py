@@ -13,7 +13,8 @@ installed app, read-only: no history, no dictionary changes) turns each into tex
 
 Test mode: --feed file.wav plays a recording in real time instead of the microphone, and --log f.jsonl records timings.
 """
-import argparse, json, os, re, subprocess, sys, tempfile, threading, time, queue, wave
+import argparse, json, os, re, socket, subprocess, sys, tempfile, threading, time, queue, wave
+from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Python would leave a __pycache__ next to these files, which is inside Wilco.app: one run and the app's signature no
 # longer matched what is in it (every version up to 0.1.7).
@@ -73,6 +74,8 @@ def log(**d):
 pill_q = queue.Queue()
 
 ears_failed = threading.Event()  # the microphone would not start; it is tried again every so often (watch_ears)
+away = threading.Event()         # Claude can't be reached, and the person was promised to hear when it can again
+CANT_REACH = "Can't reach Claude"
 
 def pill(**d):
     """18 Dec: was a vd launch the caller waited for (about 40 ms each, several per request, one just before the
@@ -80,6 +83,8 @@ def pill(**d):
     if a.overlay_id:
         if ears_failed.is_set() and str(d.get("status", "")).startswith(("Listening", "Asleep")):
             d.update(state="warn", status="Not listening")       # never "say Wilco, wake up" while it can't hear
+        elif away.is_set() and d.get("status") == "Listening":
+            d.update(state="warn", status=CANT_REACH)
         args = [plat.exe(HERE, "vd"), "show", "--id", a.overlay_id]
         for k, v in d.items():
             args += ["--" + k, v]
@@ -119,6 +124,7 @@ claude_lock = threading.RLock()  # a request goes to the program that runs now, 
 open_asks = []                   # what the program that runs now was told and has not answered yet, in the person's words
 unsent = []                      # (request, the person's words): it had just ended, so nobody has read these
 cut_off = [None]                 # for a new program, with its first request: what the old one was doing ("": nothing)
+dropped = [""]                   # for the next request: what was dropped because Claude could not be reached
 down = threading.Event()         # no program runs, and the next start is some seconds away
 ending = threading.Event()       # Wilco itself is closing: nothing is started again
 
@@ -136,11 +142,13 @@ def send_ask(text, words):
     with claude_lock:
         if down.is_set():
             return False
+        if not busy.is_set():
+            stepped[0] = False
         busy.set()
         pending[0] += 1
-        if tell_claude(type="user", message={"role": "user", "content": new_start_note() + text}):
+        if tell_claude(type="user", message={"role": "user", "content": new_start_note() + dropped_note() + text}):
             open_asks.append(words)
-            cut_off[0] = None
+            cut_off[0], dropped[0] = None, ""
         else:
             unsent.append((text, words))
         return True
@@ -172,6 +180,11 @@ def halt(why):
     if STOP_FILE and not os.path.exists(STOP_FILE):
         open(STOP_FILE, "w").write(why)
 
+def interrupt():
+    """The way Claude Code's own Esc does it. A program that says nothing at all after this hangs."""
+    later(STOP_WAIT, end_hung, claude, time.time())
+    tell_claude(type="control_request", request_id="stop-%d" % int(time.time() * 1000), request={"subtype": "interrupt"})
+
 def stop_now(why):
     """Nothing more is pressed (the screen tool checks the stop file before every step) and the agent's turn is
     interrupted, the way Claude Code's own Esc does it."""
@@ -184,8 +197,7 @@ def stop_now(why):
             break
     was_busy = busy.is_set()
     if claude is not None and was_busy:
-        later(STOP_WAIT, end_hung, claude, time.time())
-        tell_claude(type="control_request", request_id="stop-%d" % int(time.time() * 1000), request={"subtype": "interrupt"})
+        interrupt()
     confirm[0] = None                       # stopping answers the question; closing it must not hush "Stopped."
     log(event="stop", why=why, was_busy=was_busy)
     out("  Stopped.")
@@ -418,6 +430,9 @@ def ask(text, source):
         told_down[0] = True
         pill(state="warn", status=KEEPS_STOPPING)
         speak("Claude isn't running right now. I'll tell you when it's back.")
+    elif away.is_set() and seen_at[0] <= away_at[0]:
+        told_at[0] = time.time()
+        speak("I still can't reach Claude. I'll keep trying.")
 
 def read_claude():
     while claude is not None:
@@ -435,15 +450,27 @@ def read_answers(proc):
             continue
         if m.get("type") in ("assistant", "user"):
             last_step[0] = time.time()
+        if m.get("type") == "user":              # a tool has answered: something was looked at, or done
+            stepped[0] = True
+        if m.get("subtype") == "api_retry":      # no status: it got no answer at all; a status: the service has a problem
+            once = m.get("attempt") == 1 and line_known[0]       # a hiccup, unless the look finds nobody there either
+            retry_at[0] = 0.0 if m.get("error_status") or once else time.time()
         if m.get("type") == "result":
             # Measured (Claude Code 2.1.351): a message sent while a task runs is folded into that task, which then
             # ends with ONE result. So a result means the agent is idle, however many messages went in.
+            asked = " ".join(open_asks)
             pending[0] = 0
             busy.clear()
             open_asks.clear()
             said = (m.get("result") or "").strip()
             log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
+            if m.get("is_error") and not stop_seen[0]:
+                said = plain_error(m, said, asked)
+            elif not m.get("is_error"):
+                answered_once[0] = True
+                if away.is_set():
+                    claude_is_back(answered=True)
             if said in ("-", "…", "...", ""):
                 if not stop_seen[0]:
                     # "-": not for it. "...": maybe the start of a request ("Rent is 1,450." ... "What's the total?"), so it
@@ -463,7 +490,9 @@ def read_answers(proc):
                 more_to_read[0] = reading[0] and said.rstrip().endswith("?")
                 if not stop_seen[0]:
                     speak(said, whole=reading[0])
-            if stop_seen[0]:
+            if away.is_set():
+                pill_idle()
+            elif stop_seen[0]:
                 pill(state="ready", status="Stopped")
             elif listening.is_set():
                 pill(state="ready", status="Listening")
@@ -563,6 +592,13 @@ def pill_idle():
     elif not ears_failed.is_set():
         pill(state="ready", status="Listening" if listening.is_set() else "Not listening")
 
+def pill_busy():
+    pill(state="busy", status=(open_asks[-1] if open_asks else "Working")[:60])
+
+def pill_after_noise():
+    """The pill said "Hearing you" and it was a cough or a door: it goes back to what it said before."""
+    pill_busy() if busy.is_set() else pill_idle()
+
 def new_start_note():
     """A new program knows nothing of the talk so far. It is told so, once, in front of its first request."""
     if cut_off[0] is None:
@@ -583,6 +619,137 @@ def close_question():
         except OSError:
             pass
     pill(json=json.dumps({"confirm": ""}))
+
+# ---- when Claude can't be reached (21 Dec). Five times in three days its address stopped answering for some minutes, while
+# the rest of the internet worked. Measured with Claude Code 2.1.351: when nothing comes back at all, it reports that after
+# 78 s for the first time, and tries on for many minutes; when it is refused, for three. The person heard "Still working on
+# it", and a request could be carried out minutes later, when they had long moved on. So Wilco looks for itself: it opens a
+# connection to the same address and closes it again, sending nothing. It says so, and a request that can't get through is
+# dropped, out loud, never done late.
+UNREACHED = float(os.environ.get("VD_UNREACHED", "8"))   # seconds without a word before it looks
+GIVE_UP = float(os.environ.get("VD_GIVE_UP", "45"))      # seconds after it said so, whether the line came back or not
+LOOK_AGAIN = float(os.environ.get("VD_LOOK_AGAIN", "5"))
+BACK_NEWS = float(os.environ.get("VD_BACK_NEWS", "900")) # asleep, and gone for longer than this: it comes back without a word
+kept = [None]                    # the address that answered: names can't be looked up while the internet is down
+line_known = [False]             # a look got through once
+seen_at = [0.0]                  # when a look last got through
+answered_once = [False]          # Claude answered once
+noes = [0]                       # tries in a row that found nobody there
+last_no = [0.0]
+look_began = [0.0]               # 0: no look is going on
+dead_at = [0.0]                  # when nobody was there twice in a row, last
+retry_at = [0.0]                 # when Claude Code itself last said that a connection failed
+told_at = [0.0]                  # when the person was told, for the request at hand
+stepped = [False]                # something was already done for the request at hand
+away_at = [0.0]
+
+def claude_address():
+    """Where Claude Code connects to. None when that can't be told: through a proxy, or in another company's cloud."""
+    env = os.environ.get
+    if any(env(k) or env(k.lower()) for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")) or \
+       any(env("CLAUDE_CODE_USE_" + k) for k in ("BEDROCK", "VERTEX", "FOUNDRY")):
+        return None
+    try:
+        u = urlsplit(env("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
+        return (u.hostname, u.port or (80 if u.scheme == "http" else 443)) if u.hostname else None
+    except ValueError:
+        return None
+
+def look_for_claude():
+    look_began[0] = time.time()
+    for to in (kept[0], claude_address()):
+        if to is None:
+            continue
+        try:
+            with socket.create_connection(to, 4) as c:
+                kept[0] = c.getpeername()[:2]
+            line_known[0], noes[0], seen_at[0] = True, 0, time.time()
+            break
+        except (OSError, ValueError):
+            if time.time() - last_no[0] > 0.9:   # two refusals in the same blink are one
+                last_no[0] = time.time()
+                noes[0] += 1
+    look_began[0] = 0.0
+
+def watch_line():
+    began, looked, waiting = time.time(), 0.0, False
+    while True:
+        now, was = time.time(), waiting
+        waiting = away.is_set() or waited() >= UNREACHED
+        if waiting:                              # gently: a second time at once after one "no", half a minute apart in a long outage
+            gap = 0 if not was else 1 if noes[0] == 1 else 30 if away.is_set() and now - away_at[0] > 300 else LOOK_AGAIN
+        else:                                    # after the start, until it got through once
+            noes[0], gap = 0, 30 if not line_known[0] and now - began < 300 else None
+        if gap is not None and now - looked >= gap:
+            look_for_claude()
+            looked = time.time()
+        time.sleep(1)
+
+def line_is_dead():
+    """Nobody there twice in a row. A look that takes long counts too: finding the name's address can take half a minute.
+    When Claude has answered but no look ever got through, a firewall stops this program only: then a "no" means nothing."""
+    looking = time.time() - look_began[0] if look_began[0] else 0
+    dead = (line_known[0] or not answered_once[0]) and (noes[0] >= 2 or looking > (6 if noes[0] else 10))
+    if dead:
+        dead_at[0] = time.time()
+    return dead
+
+def cant_reach():
+    """Claude Code's own word counts too: it may go another way than the look does (a proxy in its settings)."""
+    return line_is_dead() or retry_at[0] > max(last_step[0], sent_at.get(len(sent_at), 0))
+
+def give_up():
+    """Nothing is done late: what can't get through is dropped, and the person knows it."""
+    dead = line_is_dead()
+    back = line_known[0] and not dead and dead_at[0] >= told_at[0] - 5       # it was gone, and that request hangs on
+    log(event="gave_up", dead=dead, back=back, stepped=stepped[0])
+    dropped[0] = " ".join(open_asks)
+    reading[0] = more_to_read[0] = False
+    told_at[0] = 0.0
+    if dead:
+        away_at[0] = time.time()
+        away.set()
+    halt("can't reach Claude")
+    interrupt()
+    later(0.5, lambda: busy.is_set() or pill_idle())       # not "Stopped": that is for the person's own stop
+    did = "stopped in the middle of that." if stepped[0] else "dropped that."
+    if back:
+        speak("Claude is back, but I " + did + " Please say it again.")
+    else:                                        # never promised where Wilco can't see for itself that it is back
+        speak("I still can't reach Claude, so I " + did + (" I'll tell you when it's back." if dead else
+              " Please say it again in a minute."))
+
+def claude_is_back(answered=False):
+    away.clear()
+    log(event="claude_is_back", away_s=round(time.time() - away_at[0], 1), answered=answered)
+    if busy.is_set():                            # they asked for something meanwhile, and it goes through now
+        pill_busy()
+    elif not answered:
+        if asleep.is_set() and time.time() - away_at[0] < BACK_NEWS:
+            wake("Claude is back")               # it asks them to say it again, so it has to listen
+        pill_idle()
+        if not asleep.is_set():
+            speak("Claude is back. Please say that again.")
+
+def dropped_note():
+    if not dropped[0]:
+        return ""
+    return ("(You could not be reached just before this, and the person was told that \u201c" + dropped[0][-300:] + "\u201d was "
+            "dropped. Some of it may already be done, so look first, and only do it if they ask for it again.)\n")
+
+def plain_error(m, said, asked):
+    """An error in words that can be said aloud. What Claude Code says in words of its own (the plan's limit is reached,
+    nobody is signed in) stays as it is."""
+    if "abort" in str(m.get("terminal_reason")):      # stopped: whoever stopped it has said so
+        return ""
+    if said and "API Error" not in said:
+        return said
+    dropped[0] = asked
+    if m.get("api_error_status") in (401, 403):
+        return "Claude wants you to sign in again, so that isn't finished."
+    if m.get("api_error") == "connection_failed":
+        return "I couldn't reach Claude, so that isn't finished. Please say it again in a minute."
+    return "Claude had a problem just now, so that may not be finished. Please say it again in a minute."
 
 # ---- the ears and the words
 # Speech to text: Larynx when it is installed (VD_SPEECH=larynx), else the Mac's own recognizer inside ears
@@ -832,9 +999,12 @@ def take_piece(path, text):
             pass
         if text:
             words.put(text)
+        elif not asleep.is_set():
+            pill_after_noise()
         return
     with held_lock:
         if not text and not held:                 # a cough, a click: nothing to wait for
+            pill_after_noise()
             try:
                 os.remove(path)
             except OSError:
@@ -891,6 +1061,8 @@ def read_ears(proc):
         elif ev == "short":
             talking.clear()
             log(event="short", loud_ms=m.get("loudMs"))
+            if not held and not asleep.is_set():
+                pill_after_noise()
         elif ev == "speech":
             talking.set()
             heard_at[0] = time.time()
@@ -1327,16 +1499,38 @@ def watch_ears():
 # agent has sent nothing for VD_SLOW_NOTICE seconds (default 20; 0 is off), Wilco says so, once, and once more at 60 s.
 SLOW_NOTICE = float(os.environ.get("VD_SLOW_NOTICE", "20"))
 
+def waited():
+    """Seconds since the agent's last word on a request. 0 when it has none, or waits for the person."""
+    if not busy.is_set() or confirm[0] is not None or stop_seen[0] or not sent_at:
+        return 0.0
+    return time.time() - max(last_step[0], sent_at[len(sent_at)])
+
 def watch_slow():
     told_for, told = None, 0
     while True:
         time.sleep(1)
-        if SLOW_NOTICE <= 0 or not busy.is_set() or confirm[0] is not None or stop_seen[0] or not sent_at:
+        if away.is_set() and seen_at[0] > away_at[0]:
+            claude_is_back()
+        if told_at[0] and (not busy.is_set() or last_step[0] > told_at[0]):     # it got through after all
+            told_at[0] = 0.0
+            if busy.is_set() and not away.is_set():
+                pill_busy()
+        quiet = waited()
+        if told_at[0]:
+            if quiet and time.time() - told_at[0] >= GIVE_UP:
+                give_up()
+            continue
+        if quiet >= UNREACHED and cant_reach():
+            told_at[0] = time.time()
+            log(event="cant_reach", quiet_s=round(quiet, 1))
+            pill(state="warn", status=CANT_REACH)
+            speak("I can't reach Claude right now. I'll keep trying.")
+            continue
+        if not quiet or SLOW_NOTICE <= 0 or (line_known[0] and noes[0]):       # one "no": the second try comes at once
             continue
         n = len(sent_at)
         if n != told_for:
             told_for, told = n, 0
-        quiet = time.time() - max(last_step[0], sent_at[n])
         if told == 0 and quiet >= SLOW_NOTICE:
             told = 1
             log(event="slow_notice", quiet_s=round(quiet, 1))
@@ -1344,7 +1538,7 @@ def watch_slow():
         elif told == 1 and quiet >= max(60.0, SLOW_NOTICE * 2):
             told = 2
             log(event="slow_notice", quiet_s=round(quiet, 1))
-            speak("The AI is slow to answer right now. I'm still waiting for it.")
+            speak("The AI is slow to answer right now. I'm still waiting for it. Say stop if you don't want to wait.")
 
 def finish():
     ending.set()
@@ -1379,7 +1573,7 @@ def keep_going(fn):
                 time.sleep(0.2)
     return run
 
-for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_ears, watch_slow):
+for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_ears, watch_slow, watch_line):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
 if a.feed or os.environ.get("VD_LISTEN_NOW") == "1":

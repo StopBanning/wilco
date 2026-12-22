@@ -114,6 +114,9 @@ signed with the same key, so macOS knows it is still Wilco.
 - **Never:** terminals (where one misheard word could run a command), password managers, or password fields. It never
   opens a program or script.
 - **Stop any time:** say "stop" (or "cancel", "never mind"), or press the stop button on the pill.
+- **Nothing done late after an outage:** when Claude can't be reached, because the internet or Claude's service is down,
+  Wilco says so and keeps trying for about a minute. Then it drops the request and tells you, instead of doing it minutes
+  later, and it says when Claude is back.
 - **Only what it sees:** it refuses to press something that changed since it last looked, and a mouse click only lands
   on the app it is working in.
 
@@ -122,7 +125,8 @@ signed with the same key, so macOS knows it is still Wilco.
 - **Your voice stays on your Mac.** Each piece of sound is turned into text on the Mac (by Larynx, or macOS's own
   recognizer) and deleted at once.
 - **Only while awake.** What you say goes to Claude, through your own Claude Code, only while Wilco is awake. Asleep,
-  nothing is sent anywhere.
+  nothing is sent anywhere. When Claude doesn't answer, Wilco checks whether its address can be reached; that check sends
+  nothing.
 - **No account, no analytics.** There is no Wilco server. A timing log of each request stays on your Mac
   (`VD_NO_LOG=1` turns it off).
 
@@ -176,6 +180,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_GLOW=0` | No glow around the screen while it works. |
 | `VD_SOUNDS=0` | No sounds. |
 | `VD_SLOW_NOTICE` | Seconds of waiting on the AI before Wilco says "Still working on it" (default 20; again, more plainly, at 60). 0 turns it off. |
+| `VD_GIVE_UP` | Seconds it keeps trying after it said that it can't reach Claude, before it drops the request (default 45). |
 | `VD_SPEAK=0` | Nothing read aloud. `VD_VOICE` and `VD_RATE` pick the voice and speed. |
 | `VD_YES=named` | Say the action to approve it ("yes, delete") instead of a plain "yes". |
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
