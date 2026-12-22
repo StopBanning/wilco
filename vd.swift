@@ -1609,7 +1609,10 @@ func layoutPiece(_ root: NSView, _ frame: NSRect) {
 /// The stop file: the pill's stop button or a spoken "stop" makes it; every step checks for it first, so nothing more
 /// happens after "stop" even before the agent's turn ends. A new request removes it.
 let stopFile = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).appendingPathComponent("vd-stop-" + overlayId)
-func stopped() -> Bool { !stopFile.isEmpty && FileManager.default.fileExists(atPath: stopFile) }
+/// The program that asked (Claude Code). When it ends by itself, Wilco starts another one and asks the person to say it
+/// again. What is left of the old request is never done then, also after the new request removed the stop file.
+let askedBy = getppid()
+func stopped() -> Bool { getppid() != askedBy || (!stopFile.isEmpty && FileManager.default.fileExists(atPath: stopFile)) }
 /// Asking the person first (17 Dec): vd writes the question with a fresh nonce to the confirm file and waits. Only an
 /// answer file carrying that nonce counts (hear.py writes it from what the microphone heard; the overlay's Yes and No
 /// buttons write it too). The yes is for that one step; "no", "stop" or no answer in time means it is not done.
@@ -2254,9 +2257,10 @@ case "show":
         let m = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as? [String: Any]) ?? [:]
         switch m["hook_event_name"] as? String ?? "" {
         case "UserPromptSubmit":
-            // The request in its own words, without the note about instant commands that rides in front of it.
+            // The request in its own words, without the notes in brackets that ride in front of it (instant commands
+            // already done, a new start of Claude's program).
             var said = m["prompt"] as? String ?? "Working"
-            if said.hasPrefix("(Already done"), let r = said.range(of: ".)\n") { said = String(said[r.upperBound...]) }
+            while said.hasPrefix("("), let r = said.range(of: ".)\n") { said = String(said[r.upperBound...]) }
             if !stopFile.isEmpty { try? FileManager.default.removeItem(atPath: stopFile) }
             d = ["state": "busy", "status": clip(said, 44), "answer": "", "reset": true]
         case "Stop":

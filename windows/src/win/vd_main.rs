@@ -61,7 +61,10 @@ fn session(args: &[String], log: Option<String>) -> Session<Uia> {
     };
     let shared = shared_args(args, &mut b);
     let any = args.iter().any(|a| a == "--any");
-    Session::new(b, shared, any, Signals::from_env(None), log)
+    let mut sig = Signals::from_env(None);
+    apps::asker_gone(); // takes hold of the program that asked, while it runs
+    sig.asker_gone = Some(apps::asker_gone);
+    Session::new(b, shared, any, sig, log)
 }
 
 pub fn main() -> i32 {
@@ -167,12 +170,11 @@ fn show(args: &[String]) -> i32 {
         let m: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
         match m["hook_event_name"].as_str().unwrap_or("") {
             "UserPromptSubmit" => {
-                // The request in its own words, without the note about instant commands that rides in front of it.
+                // The request in its own words, without the notes in brackets that ride in front of it (instant commands
+                // already done, a new start of Claude's program).
                 let mut said = m["prompt"].as_str().unwrap_or("Working").to_string();
-                if said.starts_with("(Already done") {
-                    if let Some(i) = said.find(".)\n") {
-                        said = said[i + 3..].to_string();
-                    }
+                while let Some(i) = said.find(".)\n").filter(|_| said.starts_with('(')) {
+                    said = said[i + 3..].to_string();
                 }
                 sig.clear_stop();
                 d.insert("state".into(), json!("busy"));

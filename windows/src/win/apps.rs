@@ -4,12 +4,15 @@
 
 use crate::gates::Key;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -87,6 +90,34 @@ pub fn alive(pid: u32) -> bool {
             }
             Err(_) => false,
         }
+    }
+}
+
+/// Whether the program that started this one has ended (Claude Code, for `vd mcp`). Windows gives an orphan no new
+/// parent, and a number can be used again, so a handle to it is kept from the first call on: call this once at the start.
+pub fn asker_gone() -> bool {
+    static ASKER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    ended(*ASKER.get_or_init(|| parent_pid().map_or(0, hold)))
+}
+
+fn hold(pid: u32) -> usize {
+    unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.map_or(0, |h| h.0 as usize)
+}
+
+fn ended(handle: usize) -> bool {
+    handle != 0 && unsafe { WaitForSingleObject(HANDLE(handle as *mut core::ffi::c_void), 0) } == WAIT_OBJECT_0
+}
+
+fn parent_pid() -> Option<u32> {
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(all, &mut e).is_ok();
+        while more && e.th32ProcessID != std::process::id() {
+            more = Process32NextW(all, &mut e).is_ok();
+        }
+        let _ = CloseHandle(all);
+        more.then_some(e.th32ParentProcessID)
     }
 }
 
@@ -524,5 +555,26 @@ pub fn dpi_aware() {
     use windows::Win32::UI::HiDpi::*;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_notices_when_a_program_ends() {
+        let mut c = std::process::Command::new("cmd")
+            .args(["/C", "set /p x="])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let h = hold(c.id());
+        assert!(h != 0 && !ended(h));
+        drop(c.stdin.take()); // it waits for a line, so without its input it ends
+        c.wait().unwrap();
+        assert!(ended(h));
+        assert!(alive(parent_pid().expect("something started this test")));
+        assert!(!asker_gone());
     }
 }
