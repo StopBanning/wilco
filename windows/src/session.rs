@@ -32,6 +32,9 @@ impl Rect {
     pub fn intersects(&self, o: &Rect) -> bool {
         self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
     }
+    pub fn holds(&self, o: &Rect) -> bool {
+        o.x >= self.x && o.y >= self.y && o.x + o.w <= self.x + self.w && o.y + o.h <= self.y + self.h
+    }
     pub fn inset(&self, d: f64) -> Rect {
         Rect { x: self.x + d, y: self.y + d, w: self.w - 2.0 * d, h: self.h - 2.0 * d }
     }
@@ -112,6 +115,10 @@ pub trait Backend {
     fn value(&mut self, item: &Item) -> Option<String>;
     /// The focused element, if it belongs to this app.
     fn focused(&mut self, pid: u32) -> Option<Focused>;
+    /// Whether what has the keyboard is this element, or a part of it (a combo box's own editor).
+    fn has_keyboard(&mut self, item: &Item) -> bool;
+    /// Whether this element is a document itself, or part of one, as `Focused::document` has it.
+    fn is_document(&mut self, item: &Item) -> bool;
     /// Brings the app's window to the front if it is not, and says whether it is in front now.
     fn front(&mut self, pid: u32) -> bool;
     fn send_key(&mut self, key: Key);
@@ -684,6 +691,47 @@ impl<B: Backend> Session<B> {
         }
     }
 
+    /// The keyboard is in a document (a letter, a note) and not in this box, which is no document itself (vd.swift's
+    /// documentHasKeyboard). False when it cannot be read, as when the app is not in front. Never so in a browser:
+    /// its pages and its own bars take the keyboard when asked.
+    fn document_has_keyboard(&mut self, item: &Item) -> bool {
+        let pid = self.pid();
+        !BROWSERS.contains(&self.exe_stem(pid).as_str())
+            && self.b.focused(pid).is_some_and(|f| f.document)
+            && !self.b.is_document(item)
+            && !self.b.has_keyboard(item)
+    }
+
+    /// Puts the keyboard in a box and makes sure of it (vd.swift's giveKeyboard, 21 Dec 2026). On the Mac, TextEdit's
+    /// font size box took text but not the keyboard, which stayed in the letter: the Return that came next replaced
+    /// the whole selected letter with an empty line. What SetFocus answers is not proof, so the focus is read again.
+    /// A box that did not take it is clicked, as a person would. False: the document still has the keyboard, so
+    /// nothing may be typed.
+    fn give_keyboard(&mut self, item: &Item) -> bool {
+        self.b.focus(item);
+        if !self.document_has_keyboard(item) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(60)); // some apps move the focus a moment later
+        if !self.document_has_keyboard(item) {
+            return true;
+        }
+        // On its text, not on the arrow or the little buttons at its end.
+        let (f, r, pid) = (self.win.frame, item.rect, self.pid());
+        let (x, y) = (f.x + (r.x + (r.w / 3.0).min(12.0)) / self.scale, f.y + r.mid().1 / self.scale);
+        if !self.b.front(pid) || self.b.point_owner(x, y) != Some(pid) {
+            return false;
+        }
+        self.b.mouse_click(x, y);
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(30));
+            if !self.document_has_keyboard(item) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn type_into(&mut self, v: &Value, text: &str) -> (String, bool) {
         let item = match self.find(v) {
             Ok(i) => i,
@@ -703,7 +751,10 @@ impl<B: Backend> Session<B> {
         if item.role != "field" {
             return (format!("\"{}\" is a {}, not a text field", item.label, item.role), false);
         }
-        self.b.focus(&item);
+        if !self.give_keyboard(&item) {
+            self.log("type", json!({"element": n, "label": item.label, "ok": false, "refused": "the document kept the keyboard"}));
+            return (format!("\"{}\" did not take the keyboard, which is still in the document, so nothing was typed. Use a menu command instead", item.label), false);
+        }
         let mut ok = self.b.set_value(&item, text);
         let mut how = "set";
         let mut landed = false;
@@ -727,7 +778,11 @@ impl<B: Backend> Session<B> {
                 self.log("type", json!({"element": n, "label": item.label, "ok": false, "how": "keys", "refused": "not in front"}));
                 return (format!("the field \"{}\" did not take the text, and typing it key by key needs {} in front, which it is not. Nothing was typed", item.label, self.app_name()), false);
             }
-            self.b.focus(&item);
+            // ctrl+A and the text would replace a whole document that still has the keyboard.
+            if !self.give_keyboard(&item) {
+                self.log("type", json!({"element": n, "label": item.label, "ok": false, "how": "keys", "refused": "the document kept the keyboard"}));
+                return (format!("the field \"{}\" did not take the text or the keyboard, which is still in the document. Nothing was typed", item.label), false);
+            }
             match self.b.focused(pid) {
                 Some(f) if !f.password => {}
                 Some(_) => {
@@ -864,9 +919,13 @@ impl<B: Backend> Session<B> {
             }
             if !self.raw_click {
                 if hit.role == "field" {
-                    let ok = self.b.focus(&hit);
+                    let ok = self.give_keyboard(&hit);
                     self.log("click", json!({"x": x, "y": y, "label": hit.label, "how": "focus", "ok": ok}));
-                    return (format!("put the cursor in \"{}\"", hit.label), true);
+                    return if ok {
+                        (format!("put the cursor in \"{}\"", hit.label), true)
+                    } else {
+                        (format!("\"{}\" did not take the keyboard, which is still in the document", hit.label), false)
+                    };
                 }
                 if self.b.press(&hit).is_ok() {
                     self.log("click", json!({"x": x, "y": y, "label": hit.label, "how": "press", "ok": true}));
@@ -1383,6 +1442,17 @@ pub mod fake {
         pub rect: Rect,
         pub secure: bool,
         pub takes_value: bool,
+        /// Whether it takes the keyboard when asked, only when clicked, or never.
+        pub takes_focus: Takes,
+        /// Something a person writes in at length (a letter).
+        pub document: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Takes {
+        Asked,
+        Clicked,
+        Never,
     }
 
     #[derive(Default)]
@@ -1411,10 +1481,15 @@ pub mod fake {
 
     pub fn el(role: &'static str, label: &str, x: f64, y: f64) -> El {
         El { role, label: label.into(), value: if role == "field" { Some(String::new()) } else { None },
-             rect: Rect { x, y, w: 80.0, h: 30.0 }, secure: false, takes_value: true }
+             rect: Rect { x, y, w: 80.0, h: 30.0 }, secure: false, takes_value: true, takes_focus: Takes::Asked, document: false }
     }
 
     impl Fake {
+        /// The keyboard goes to this element.
+        pub fn give(&mut self, i: usize) {
+            let e = &self.els[i];
+            self.focus = Some(Focused { label: e.label.clone(), text_box: e.role == "field", password: e.secure, document: e.document, id: format!("el{i}"), ..Default::default() });
+        }
         fn item(&self, i: usize) -> Item {
             let e = &self.els[i];
             Item { n: i + 1, el: i as u64, role: if e.secure { "password field".into() } else { e.role.into() }, label: e.label.clone(), value: if e.secure { None } else { e.value.clone() }, rect: e.rect, secure: e.secure }
@@ -1459,7 +1534,10 @@ pub mod fake {
             Ok(())
         }
         fn focus(&mut self, item: &Item) -> bool {
-            self.focus = Some(Focused { label: item.label.clone(), text_box: item.role == "field", password: item.secure, id: format!("el{}", item.el), ..Default::default() });
+            // Like Windows, it says yes whether or not the keyboard moved.
+            if self.els[item.el as usize].takes_focus == Takes::Asked {
+                self.give(item.el as usize);
+            }
             true
         }
         fn set_value(&mut self, item: &Item, text: &str) -> bool {
@@ -1479,6 +1557,12 @@ pub mod fake {
             }
             if self.in_front { self.focus.clone() } else { None }
         }
+        fn has_keyboard(&mut self, item: &Item) -> bool {
+            self.focus.as_ref().is_some_and(|f| f.id == format!("el{}", item.el))
+        }
+        fn is_document(&mut self, item: &Item) -> bool {
+            self.els[item.el as usize].document
+        }
         fn front(&mut self, _pid: u32) -> bool {
             self.in_front
         }
@@ -1488,6 +1572,11 @@ pub mod fake {
         }
         fn type_text(&mut self, text: &str) {
             self.done.push(format!("typed {text}"));
+            // Everything was selected first (ctrl+A), so the text takes the place of what was there.
+            let at = self.focus.as_ref().and_then(|f| f.id.strip_prefix("el")?.parse::<usize>().ok());
+            if let Some(e) = at.and_then(|i| self.els.get_mut(i)) {
+                e.value = Some(text.into());
+            }
         }
         fn scroll(&mut self, _pid: u32, up: bool) -> Option<f64> {
             Some(if up { 0.0 } else { 25.0 })
@@ -1497,6 +1586,10 @@ pub mod fake {
         }
         fn mouse_click(&mut self, x: f64, y: f64) {
             self.done.push(format!("mouse {x} {y}"));
+            // The test window is at (100, 100), at full size.
+            if let Some(i) = self.els.iter().position(|e| e.rect.contains(x - 100.0, y - 100.0) && e.takes_focus != Takes::Never) {
+                self.give(i);
+            }
         }
         fn screen_center(&mut self, item: &Item) -> Option<[f64; 2]> {
             let (x, y) = item.rect.mid();
@@ -1589,6 +1682,89 @@ mod tests {
         s.step_pause = Duration::ZERO;
         s.fixed_settle = Duration::from_millis(1);
         s
+    }
+
+    /// A letter with a font size box above it, and the keyboard in the letter.
+    fn letter(tag: &str, takes_focus: Takes, takes_value: bool) -> Session<Fake> {
+        let mut s = session(tag, "");
+        s.b.els = vec![el("field", "Letter", 100.0, 300.0), el("field", "Font size", 100.0, 100.0)];
+        s.b.els[0].value = Some("Dear Sam".into());
+        s.b.els[0].document = true;
+        s.b.els[1].value = Some("12".into());
+        s.b.els[1].takes_focus = takes_focus;
+        s.b.els[1].takes_value = takes_value;
+        s.b.give(0);
+        s.look().unwrap();
+        s
+    }
+    fn values(s: &Session<Fake>) -> (&str, &str) {
+        (s.b.els[0].value.as_deref().unwrap(), s.b.els[1].value.as_deref().unwrap())
+    }
+
+    #[test]
+    fn a_box_that_leaves_the_keyboard_in_the_letter_is_clicked_first() {
+        // The Mac's TextEdit, 21 Dec 2026: "make it bigger" replaced the whole letter with an empty line.
+        for (tag, takes_value) in [("clicked-set", true), ("clicked-keys", false)] {
+            let mut s = letter(tag, Takes::Clicked, takes_value);
+            let (r, ok) = s.run(&[json!({"type": "Font size", "text": "24"})]);
+            assert!(ok && r.contains("typed 2 characters into \"Font size\""), "{r}");
+            assert_eq!(values(&s), ("Dear Sam", "24"));
+            assert_eq!(s.b.done[0], "mouse 212 215", "clicked on its text, near the left");
+            assert_eq!(s.b.focus.as_ref().unwrap().label, "Font size", "so a Return that follows goes to the box");
+        }
+    }
+
+    #[test]
+    fn a_box_that_never_takes_the_keyboard_gets_nothing_typed() {
+        for (tag, takes_value) in [("never-set", true), ("never-keys", false)] {
+            let mut s = letter(tag, Takes::Never, takes_value);
+            let (r, ok) = s.run(&[json!({"type": "Font size", "text": "24"}), json!({"key": "return"})]);
+            assert!(!ok && r.contains("\"Font size\" did not take the keyboard, which is still in the document, so nothing was typed") && r.contains("NOT done"), "{r}");
+            assert_eq!(values(&s), ("Dear Sam", "12"));
+            assert_eq!(s.b.done, ["mouse 212 215"], "one click, and no key at all");
+        }
+    }
+
+    #[test]
+    fn a_box_covered_by_another_window_is_not_clicked() {
+        let mut s = letter("covered", Takes::Clicked, true);
+        s.b.others = vec![(Rect { x: 200.0, y: 200.0, w: 50.0, h: 50.0 }, 9)];
+        let (r, ok) = s.run(&[json!({"type": "Font size", "text": "24"})]);
+        assert!(!ok && r.contains("nothing was typed"), "{r}");
+        assert!(s.b.done.is_empty(), "{:?}", s.b.done);
+    }
+
+    #[test]
+    fn a_click_on_a_box_says_when_the_letter_kept_the_keyboard() {
+        let mut s = letter("click-box", Takes::Clicked, true);
+        let (r, ok) = s.run(&[json!({"click": [140, 115]})]);
+        assert!(ok && r.contains("put the cursor in \"Font size\""), "{r}");
+        assert_eq!(s.b.focus.as_ref().unwrap().label, "Font size");
+        let mut s = letter("click-box-never", Takes::Never, true);
+        let (r, ok) = s.run(&[json!({"click": [140, 115]}), json!({"text": "24"})]);
+        assert!(!ok && r.contains("did not take the keyboard, which is still in the document") && r.contains("NOT done"), "{r}");
+        assert_eq!(values(&s), ("Dear Sam", "12"));
+    }
+
+    #[test]
+    fn typing_into_the_letter_itself_and_ordinary_boxes_is_as_before() {
+        let mut s = letter("itself", Takes::Asked, true);
+        let (r, ok) = s.run(&[json!({"type": "Font size", "text": "24"}), json!({"type": "Letter", "text": "Dear Ann"})]);
+        assert!(ok, "{r}");
+        assert_eq!(values(&s), ("Dear Ann", "24"));
+        assert!(!s.b.done.iter().any(|d| d.starts_with("mouse")), "{:?}", s.b.done);
+        // Not in front, what has the keyboard cannot be read: a value is still set, as it always was.
+        let mut s = letter("behind", Takes::Never, true);
+        s.b.in_front = false;
+        let (r, ok) = s.run(&[json!({"type": "Font size", "text": "24"})]);
+        assert!(ok, "{r}");
+        assert_eq!(values(&s), ("Dear Sam", "24"));
+        // In a browser the page and the bars take the keyboard when asked: no clicking there.
+        let mut s = letter("browser", Takes::Never, true);
+        s.b.apps[0].2 = "msedge.exe".into();
+        let (r, ok) = s.run(&[json!({"type": "Font size", "text": "24"})]);
+        assert!(ok, "{r}");
+        assert!(!s.b.done.iter().any(|d| d.starts_with("mouse")), "{:?}", s.b.done);
     }
 
     #[test]

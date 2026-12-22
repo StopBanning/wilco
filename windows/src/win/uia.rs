@@ -104,6 +104,10 @@ const PROPS: &[UIA_PROPERTY_ID] = &[
     UIA_ProcessIdPropertyId,
 ];
 
+/// UI Automation's names for what draws web pages: Chromium (Edge, Chrome, Electron apps), Firefox and the old Internet
+/// Explorer.
+const WEB: &[&str] = &["Chrome", "Gecko", "InternetExplorer"];
+
 /// Window controls that are the frame's, not the app's (vd.swift skips the close, minimise and zoom buttons).
 const CAPTION_IDS: &[&str] = &["Minimize", "Maximize", "Restore", "Close", "SystemMenuBar", "TitleBar", "Minimize-Restore"];
 
@@ -163,6 +167,12 @@ impl Uia {
             cur = parent;
         }
         false
+    }
+
+    /// Something a person writes in at length: a Document, or what lies inside one (Word's pages may be boxes inside
+    /// its document). A web page is a Document too, told by what draws it.
+    fn writing(el: &IUIAutomationElement, ct: UIA_CONTROLTYPE_ID, in_document: bool) -> bool {
+        (ct == UIA_DocumentControlTypeId || in_document) && !WEB.contains(&bstr(unsafe { el.CurrentFrameworkId() }).as_str())
     }
 
     fn keep(&mut self, el: IUIAutomationElement) -> u64 {
@@ -737,8 +747,32 @@ impl Backend for Uia {
             form_field,
             kind,
             multi_line: aria_props.split(';').any(|p| p.trim() == "multiline=true"),
+            document: Self::writing(&el, ct, in_web_page),
             id: runtime_id(&el),
         })
+    }
+
+    fn has_keyboard(&mut self, item: &Item) -> bool {
+        let Some(el) = self.el(item) else { return false };
+        unsafe {
+            let Ok(f) = self.auto.GetFocusedElementBuildCache(&self.one) else { return false };
+            let id = runtime_id(&f);
+            if !id.is_empty() && id == runtime_id(&el) {
+                return true;
+            }
+            // A part of the box: a combo box puts the keyboard in an editor of its own, which lies inside it.
+            let (Some(part), Ok(b)) = (Self::screen_rect(&f), el.CurrentBoundingRectangle()) else { return false };
+            let whole = Rect { x: b.left as f64, y: b.top as f64, w: (b.right - b.left) as f64, h: (b.bottom - b.top) as f64 };
+            whole.w > 1.0 && whole.inset(-4.0).holds(&part)
+        }
+    }
+
+    fn is_document(&mut self, item: &Item) -> bool {
+        let Some(el) = self.el(item) else { return false };
+        let Ok(el) = (unsafe { el.BuildUpdatedCache(&self.one) }) else { return false };
+        let Var::Int(pid) = cached(&el, UIA_ProcessIdPropertyId) else { return false };
+        let ct = unsafe { el.CachedControlType().unwrap_or_default() };
+        Self::writing(&el, ct, self.inside_web_page(&el, pid as u32))
     }
 
     fn front(&mut self, pid: u32) -> bool {
