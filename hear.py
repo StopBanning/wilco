@@ -727,6 +727,7 @@ def read_ears(proc):
             log(event="short", loud_ms=m.get("loudMs"))
         elif ev == "speech":
             talking.set()
+            heard_at[0] = time.time()
             log(event="speech")
             with held_lock:
                 if held:
@@ -755,6 +756,7 @@ def read_ears(proc):
                 words.put(text)
         elif ev == "segment":
             talking.clear()
+            heard_at[0] = time.time()
             started = m.get("at", time.time()) - m.get("seconds", 0)
             c = confirm[0]
             if c is not None and started < confirm_at[0]:
@@ -1098,6 +1100,12 @@ def wake(why):
 def busy_now():
     last_activity[0] = time.time(); ignored_run[0] = silent_run[0] = 0
 
+heard_at = [0.0]                 # when somebody last began or ended a piece of talking
+
+def mid_sentence():
+    """Somebody is talking, or what they said is still on its way to the agent."""
+    return talking.is_set() or bool(held) or time.time() - heard_at[0] < 3
+
 def watch_sleep():
     while True:
         time.sleep(5)
@@ -1108,8 +1116,12 @@ def watch_sleep():
                 log(event="mic_closed", why="asleep %d min" % (CLOSE_AFTER_S // 60))
                 asleep.clear()
                 set_listening(False)
-        elif not busy.is_set() and confirm[0] is None and time.time() - last_activity[0] > SLEEP_IDLE_S:
-            fall_asleep("quiet")
+        elif not busy.is_set() and confirm[0] is None:
+            # Begun just before the time was up, a request was dropped half said (21 Dec). A noisy room can put it off
+            # for a minute, no more.
+            over = time.time() - last_activity[0] - SLEEP_IDLE_S
+            if over > 60 or (over > 0 and not mid_sentence()):
+                fall_asleep("quiet")
 
 # ---- a microphone that is open for hours (21 Dec) meets what the first minutes seldom did: the Mac was put to sleep, a
 # Bluetooth microphone went away and came back, its helper ended. Wilco was then deaf while the pill still said "say Wilco,
