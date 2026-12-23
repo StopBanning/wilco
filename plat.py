@@ -21,8 +21,16 @@ def exe(here, name):
 
 def run_dir():
     """Where the screen tool's stop, confirm and answer files are: VD_RUNDIR when set (talk.ps1 sets it), else the
-    temp folder."""
-    return os.environ.get("VD_RUNDIR") or tempfile.gettempdir()
+    temp folder. On a Mac that's the one macOS gives, because the screen tool never goes by TMPDIR. 23 Dec: started from
+    a Terminal with a TMPDIR of its own, "stop" and a yes never reached the tool, and it typed on."""
+    return os.environ.get("VD_RUNDIR") or mac_temp_folder() or tempfile.gettempdir()
+
+
+def mac_temp_folder():
+    try:
+        return "" if WINDOWS else (os.confstr(65537) or "").rstrip("/")      # _CS_DARWIN_USER_TEMP_DIR
+    except (OSError, ValueError):
+        return ""
 
 
 def stt_cmd(here, larynx):

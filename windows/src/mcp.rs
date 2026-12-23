@@ -5,6 +5,7 @@ use crate::session::{Backend, Session};
 use crate::words::steps_in_words;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::time::SystemTime;
 
 pub fn step_schema() -> Value {
     json!({
@@ -101,6 +102,7 @@ pub fn call<B: Backend>(s: &mut Session<B>, tool: &str, a: &Value, text_only: bo
     if let Some(m) = mid {
         note["at"] = json!(m);
     }
+    s.began = SystemTime::now();
     if s.sig.stopped() {
         return (vec![json!({"type": "text", "text": "The person said stop. Do nothing more; reply with just: Stopped."})], true);
     }

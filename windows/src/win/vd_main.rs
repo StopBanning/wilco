@@ -6,8 +6,10 @@
 //!   vd mcp --app A [--app B] [--pid P=Name] [--any] [--log f.jsonl] [--do-text-only]
 //!   vd show --id X [--state s] [--status w] [--answer w] [--json j] [--quit] | --hook (a Claude Code hook on stdin)
 //!   vd overlay --id X [--parent PID]          the pill
+//!   vd stopkey [--key esc]                    the key that stops it: "on" and "off" come in, "pressed" goes out
 //!   vd focused --app A                        what has the app's keyboard, as the gates see it (JSON; for tests)
 //!   vd say [-v Voice] [-r words-per-minute] [--list] [--] text      speaks with Windows' own voices (SAPI)
+//!   vd python                                 the Python that hear.py runs on (for talk.ps1)
 
 use super::{apps, overlay, uia::Uia};
 use crate::session::{Session, Shared};
@@ -80,6 +82,7 @@ pub fn main() -> i32 {
             let parent = opt(&args, "--parent").and_then(|p| p.parse().ok());
             overlay::run(&id, parent)
         }
+        "stopkey" => super::stopkey::run(&opt(&args, "--key").unwrap_or_else(|| "esc".into())),
         "show" => show(&args),
         "apps" => {
             for w in apps::app_windows() {
@@ -152,6 +155,16 @@ pub fn main() -> i32 {
             }
         }
         "say" => say(&args),
+        "python" => match crate::python::find() {
+            Some(p) => {
+                println!("{}", p.path.display());
+                0
+            }
+            None => {
+                eprintln!("Wilco's listening runs on Python 3.9 or newer, and there is none on this PC that starts. Get it from https://www.python.org/downloads/windows/");
+                1
+            }
+        },
         _ => {
             println!("usage: vd apps | look --app A [--out f.jpg] | do --app A --steps '[...]' | mcp --app A [--app B] [--pid P=Name] [--any] [--log f.jsonl] | show --id X ... | overlay --id X | say [-v Voice] [-r WPM] text");
             2

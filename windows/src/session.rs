@@ -12,7 +12,7 @@ use crate::signals::{Answer, Signals};
 use crate::words::clip;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -122,7 +122,8 @@ pub trait Backend {
     /// Brings the app's window to the front if it is not, and says whether it is in front now.
     fn front(&mut self, pid: u32) -> bool;
     fn send_key(&mut self, key: Key);
-    fn type_text(&mut self, text: &str);
+    /// Types it letter by letter until `stop` says so; how many letters it typed.
+    fn type_text(&mut self, text: &str, stop: &dyn Fn() -> bool) -> usize;
     /// Scrolls the biggest scrolling area by its own scroll bar; the new position (0..100), or None with no bar.
     fn scroll(&mut self, pid: u32, up: bool) -> Option<f64>;
     /// The process whose window is at this screen point.
@@ -353,6 +354,8 @@ pub struct Session<B: Backend> {
     pub win: Win,
     pub any_app: bool,
     pub sig: Signals,
+    /// When what is being done now was asked for: a stop after that ends it, also in the middle of a step.
+    pub began: SystemTime,
     pub log_path: Option<String>,
     prepared: HashSet<u32>,
     pub step_pause: Duration,
@@ -368,12 +371,23 @@ impl<B: Backend> Session<B> {
     pub fn new(b: B, shared: Vec<Shared>, any_app: bool, sig: Signals, log_path: Option<String>) -> Session<B> {
         let ms = |k: &str, d: f64| std::env::var(k).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
         Session {
-            b, shared, current: 0, items: vec![], live: vec![], scale: 1.0, win: Win::default(), any_app, sig, log_path,
+            b, shared, current: 0, items: vec![], live: vec![], scale: 1.0, win: Win::default(), any_app, sig, began: SystemTime::now(), log_path,
             prepared: HashSet::new(),
             step_pause: Duration::from_millis(ms("VD_STEP_MS", 12.0) as u64),
             fixed_settle: Duration::from_millis(ms("VD_SETTLE_MS", 0.0) as u64),
             raw_click: std::env::var("VD_RAW_CLICK").is_ok(),
         }
+    }
+
+    /// Types where the keyboard is. None when all of it was typed; else what to tell the agent: the person said stop.
+    fn type_keys(&mut self, text: &str) -> Option<String> {
+        let (sig, began, all) = (self.sig.clone(), self.began, text.chars().count());
+        let n = self.b.type_text(text, &move || sig.stopped_since(began));
+        if n >= all {
+            return None;
+        }
+        self.log("type", json!({"chars": n, "of": all, "stopped": true}));
+        Some(format!("typed {n} of {all} characters, then the person said stop. Do nothing more; reply with just: Stopped."))
     }
 
     pub fn pid(&self) -> u32 {
@@ -824,7 +838,9 @@ impl<B: Backend> Session<B> {
             if let Some(place) = self.keyboard_elsewhere(&item, was.as_ref(), true) {
                 return self.kept_out(&item, place);
             }
-            self.b.type_text(text);
+            if let Some(cut) = self.type_keys(text) {
+                return (cut, false);
+            }
             how = "keys";
             let mut now = String::new();
             let mut says = true;
@@ -1211,7 +1227,9 @@ impl<B: Backend> Session<B> {
                 return (format!("Not done: what has the keyboard in {} cannot be read, so nothing was typed. Click or press the box first, or use type with its label.", self.app_name()), false);
             }
         }
-        self.b.type_text(text);
+        if let Some(cut) = self.type_keys(text) {
+            return (cut, false);
+        }
         let mut info = json!({"where": "focused", "chars": text.chars().count()});
         if let Some(w) = focus_wait_ms {
             info["focus_wait_ms"] = json!(w);
@@ -1268,7 +1286,9 @@ impl<B: Backend> Session<B> {
                 Some(f) if f.text_box && !f.password => {}
                 _ => return ("opened a new tab, but could not reach its address bar".into(), false),
             }
-            self.b.type_text(url);
+            if let Some(cut) = self.type_keys(url) {
+                return (cut, false);
+            }
             std::thread::sleep(Duration::from_millis(60));
             let (r, ok) = self.key("return");
             return if ok { (format!("opened {url} in a new tab"), true) } else { (r, false) };
@@ -1318,7 +1338,7 @@ impl<B: Backend> Session<B> {
         let mut focus_before: Option<String> = None;
         let mut await_focus = false;
         for (i, st) in steps.iter().take(60).enumerate() {
-            if self.sig.stopped() {
+            if self.sig.stopped_since(self.began) {
                 lines.push(format!("{}. Not done: the person said stop. Do nothing more; reply with just: Stopped.", i + 1));
                 good = false;
                 break;
@@ -1393,7 +1413,10 @@ impl<B: Backend> Session<B> {
                     _ => ("drag is [x1, y1, x2, y2] in picture pixels".into(), false),
                 }
             } else if let Some(w) = num(st.get("wait")) {
-                std::thread::sleep(Duration::from_millis(w.clamp(0.0, 3000.0) as u64));
+                let until = Instant::now() + Duration::from_millis(w.clamp(0.0, 3000.0) as u64);
+                while Instant::now() < until && !self.sig.stopped_since(self.began) {
+                    std::thread::sleep((until - Instant::now()).min(Duration::from_millis(50)));
+                }
                 pause = Duration::ZERO;
                 ("waited".into(), true)
             } else {
@@ -1510,6 +1533,9 @@ pub mod fake {
         /// focused() reads it shows there).
         pub focus_after_key: Option<(Focused, u32)>,
         pending_focus: Option<(Focused, u32)>,
+        /// The person says stop after this many letters of the next text; `on_stop` is what hear.py does then.
+        pub stop_after: Option<usize>,
+        pub on_stop: Option<Box<dyn FnOnce()>>,
     }
 
     pub fn el(role: &'static str, label: &str, x: f64, y: f64) -> El {
@@ -1609,13 +1635,20 @@ pub mod fake {
                 self.give(other);
             }
         }
-        fn type_text(&mut self, text: &str) {
+        fn type_text(&mut self, text: &str, stop: &dyn Fn() -> bool) -> usize {
+            if let Some(n) = self.stop_after.take() {
+                (self.on_stop.take().unwrap())(); // the person says stop after that many letters
+                assert!(stop());
+                self.done.push(format!("typed {}", text.chars().take(n).collect::<String>()));
+                return n;
+            }
             self.done.push(format!("typed {text}"));
             // Everything was selected first (ctrl+A), so the text takes the place of what was there.
             let at = self.focus.as_ref().and_then(|f| f.id.strip_prefix("el")?.parse::<usize>().ok());
             if let Some(e) = at.and_then(|i| self.els.get_mut(i)) {
                 e.value = Some(text.into());
             }
+            text.chars().count()
         }
         fn scroll(&mut self, _pid: u32, up: bool) -> Option<f64> {
             Some(if up { 0.0 } else { 25.0 })
@@ -1928,6 +1961,45 @@ mod tests {
         assert!(!ok && r.contains("the person said stop"), "{r}");
         assert!(s.b.done.is_empty());
         s.sig.clear_stop();
+    }
+
+    /// "Stop" as hear.py writes it, and right after it the next request, which takes the stop file away.
+    fn said_stop(sig: &Signals) {
+        std::fs::write(sig.mark.as_ref().unwrap(), "voice").unwrap();
+        sig.press_stop("voice");
+        sig.clear_stop();
+    }
+
+    #[test]
+    fn stop_ends_typing_in_the_middle_also_when_a_new_request_came() {
+        let mut s = session("stop-typing", "ov3");
+        s.b.focus = Some(Focused { id: "el6".into(), text_box: true, ..Focused::default() });
+        std::thread::sleep(Duration::from_millis(30));
+        let sig = s.sig.clone();
+        s.b.stop_after = Some(5);
+        s.b.on_stop = Some(Box::new(move || said_stop(&sig)));
+        let (r, ok) = s.run(&[json!({"text": "Dear Margaret"}), json!({"press": "Continue"})]);
+        assert!(!ok && r.contains("typed 5 of 13 characters, then the person said stop"), "{r}");
+        assert_eq!(s.b.done, vec!["typed Dear "]);
+    }
+
+    #[test]
+    fn stop_ends_a_wait_and_the_steps_after_it() {
+        let mut s = session("stop-wait", "ov4");
+        std::thread::sleep(Duration::from_millis(30));
+        let sig = s.sig.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            said_stop(&sig);
+        });
+        let t = Instant::now();
+        let (r, ok) = s.run(&[json!({"wait": 3000}), json!({"press": "Continue"})]);
+        h.join().unwrap();
+        assert!(!ok && r.contains("2. Not done: the person said stop"), "{r}");
+        assert!(t.elapsed() < Duration::from_millis(1500) && s.b.done.is_empty());
+        s.began = SystemTime::now() + Duration::from_millis(1); // the next request is not stopped by it
+        let (r, ok) = s.run(&[json!({"wait": 20}), json!({"press": "Continue"})]);
+        assert!(ok, "{r}");
     }
 
     #[test]

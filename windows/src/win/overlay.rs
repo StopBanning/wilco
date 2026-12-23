@@ -1,14 +1,15 @@
 //! The pill (`vd overlay --id X [--parent PID]`), for Windows: a small window at the top of the screen that stays in
 //! front without taking the keyboard. It shows the state (a coloured dot: green hearing, blue busy, orange needs you,
-//! grey asleep), what Wilco is doing, its last few steps and its answer, with a Stop button; when the screen tool
-//! asks first, the question and Yes / No buttons. The buttons are real Windows buttons, so Narrator and the keyboard
-//! reach them. It hears vd.swift's messages (WM_COPYDATA, see notify.rs).
+//! grey paused or asleep), what Wilco is doing, its last few steps and its answer, with a Stop button while there is
+//! something to stop; when the screen tool asks first, the question and Yes / No buttons. The buttons are real Windows
+//! buttons, so Narrator and the keyboard reach them. It hears vd.swift's messages (WM_COPYDATA, see notify.rs).
 //!
 //! TODO (Windows): the pointer that shows where Wilco presses, the glow around the screen's edge (VD_GLOW), the
 //! level meter and VD_MARK; Narrator announcements ("announce": hear.py speaks with `vd say` instead for now).
 
 use super::apps::{self, wide};
 use crate::notify;
+use crate::pill::{dot, shows_stop, Dot};
 use crate::signals::Signals;
 use crate::words::clip;
 use serde_json::Value;
@@ -50,14 +51,13 @@ thread_local! {
     static SIG: RefCell<Option<Signals>> = const { RefCell::new(None) };
 }
 
-fn colour(state: &str) -> COLORREF {
-    let (r, g, b) = match state {
-        "hearing" | "ready" => (77, 219, 120),
-        "busy" => (92, 176, 255),
-        "needs" | "warn" => (255, 168, 51),
-        _ => (158, 158, 158),
-    };
-    COLORREF(r | (g << 8) | (b << 16))
+fn colour(dot: Dot) -> COLORREF {
+    match dot {
+        Dot::Green => rgb(77, 219, 120),
+        Dot::Blue => rgb(92, 176, 255),
+        Dot::Orange => rgb(255, 168, 51),
+        Dot::Grey => rgb(158, 158, 158),
+    }
 }
 
 fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
@@ -168,9 +168,10 @@ fn lines() -> Vec<(String, bool, Option<COLORREF>)> {
 
 /// Size and place the window and its buttons for what it shows now.
 fn layout() {
-    let (hwnd, stop, yes, no, asking) = PILL.with(|p| {
+    let (hwnd, stop, yes, no, asking, stops) = PILL.with(|p| {
         let p = p.borrow();
-        (p.hwnd, p.stop, p.yes, p.no, !p.question.is_empty())
+        let asking = !p.question.is_empty();
+        (p.hwnd, p.stop, p.yes, p.no, asking, shows_stop(&p.state, &p.status, asking))
     });
     let s = scale(hwnd);
     let width = (420.0 * s) as i32;
@@ -191,17 +192,22 @@ fn layout() {
             let _ = DeleteObject(f.into());
         }
         ReleaseDC(Some(hwnd), dc);
-        h += (6.0 * s) as i32;
-        let bw = (80.0 * s) as i32;
-        let gap = (8.0 * s) as i32;
-        let _ = MoveWindow(stop, width - pad - bw, h, bw, button_h, true);
-        if asking {
-            let _ = MoveWindow(yes, pad, h, bw, button_h, true);
-            let _ = MoveWindow(no, pad + bw + gap, h, bw, button_h, true);
+        if stops {
+            // The row with the buttons, only when it has one.
+            h += (6.0 * s) as i32;
+            let bw = (80.0 * s) as i32;
+            let gap = (8.0 * s) as i32;
+            let _ = MoveWindow(stop, width - pad - bw, h, bw, button_h, true);
+            if asking {
+                let _ = MoveWindow(yes, pad, h, bw, button_h, true);
+                let _ = MoveWindow(no, pad + bw + gap, h, bw, button_h, true);
+            }
+            h += button_h;
         }
-        let _ = ShowWindow(yes, if asking { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        let _ = ShowWindow(no, if asking { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        h += button_h + pad;
+        for (button, there) in [(stop, stops), (yes, asking), (no, asking)] {
+            let _ = ShowWindow(button, if there { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        h += pad;
         // The top middle of the main screen's work area.
         let mut work = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -218,8 +224,10 @@ fn layout() {
 fn paint(hwnd: HWND) {
     let s = scale(hwnd);
     let light = PILL.with(|p| p.borrow().light);
-    let state = PILL.with(|p| p.borrow().state.clone());
-    let asking = PILL.with(|p| !p.borrow().question.is_empty());
+    let shows = PILL.with(|p| {
+        let p = p.borrow();
+        dot(&p.state, &p.status, !p.question.is_empty())
+    });
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -232,14 +240,14 @@ fn paint(hwnd: HWND) {
         let _ = DeleteObject(brush.into());
         let pad = (14.0 * s) as i32;
         // The state dot.
-        let dot = CreateSolidBrush(colour(if asking { "needs" } else { &state }));
-        let old_brush = SelectObject(dc, dot.into());
+        let paint_dot = CreateSolidBrush(colour(shows));
+        let old_brush = SelectObject(dc, paint_dot.into());
         let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
         let d = (12.0 * s) as i32;
         let _ = Ellipse(dc, pad, pad + (3.0 * s) as i32, pad + d, pad + (3.0 * s) as i32 + d);
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
-        let _ = DeleteObject(dot.into());
+        let _ = DeleteObject(paint_dot.into());
         SetBkMode(dc, TRANSPARENT);
         let left = pad + (22.0 * s) as i32;
         let mut y = pad;

@@ -1,6 +1,6 @@
 # Wilco for Windows on a real Windows desktop: GitHub's windows-latest runner builds windows/, runs its tests, and
-# runs the screen tool against Notepad and a local form in Edge (windows/ci/smoke.ps1). Nobody at Wilco has a PC, so
-# this is the only Windows that has run it.
+# runs the screen tool against Notepad and a local form in Edge (windows/ci/smoke.ps1), the tray app and the pill
+# (app.ps1), the stop key (stopkey.ps1), and the finished download from start to end (whole.ps1). Nobody at Wilco has a PC.
 name: Windows
 
 on:
@@ -70,6 +70,14 @@ jobs:
         shell: pwsh
         run: windows/ci/smoke.ps1
 
+      - name: Wilco.exe and the pill on the runner's desktop
+        shell: pwsh
+        run: windows/ci/app.ps1
+
+      - name: The stop key on the runner's desktop
+        shell: pwsh
+        run: windows/ci/stopkey.ps1
+
       # The download: everything a PC needs to run Wilco without Rust or Visual Studio. Only after every check above
       # passed (no always()), so a red build never becomes the download.
       - name: Package Wilco for Windows
@@ -117,6 +125,11 @@ jobs:
           $apps | Select-Object -First 5
           if ($code -ne 0) { Write-Output 'vd.exe apps failed from the package'; exit 1 }
           Write-Output 'the package runs on its own'
+
+      # On the copy: Python leaves a __pycache__ next to hear.py.
+      - name: The whole program, from Wilco.exe to a key pressed in Notepad
+        shell: pwsh
+        run: windows/ci/whole.ps1 (Join-Path $env:RUNNER_TEMP 'try-the-download')
 
       - name: Upload the download
         uses: actions/upload-artifact@v4

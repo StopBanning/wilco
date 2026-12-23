@@ -77,10 +77,20 @@ if ($env:VD_LISTEN -eq '1') {
     if ($env:VD_EARS) { $Extra += @('--ears', $env:VD_EARS) }
     if ($Pill -ne '0') { $Extra += @('--overlay-id', $Id) }
     $Pause = if ($env:VD_PAUSE) { $env:VD_PAUSE } else { '800' }
-    $Py = Get-Command py.exe -ErrorAction SilentlyContinue
-    if ($Py) { $PyArgs = @('-3') } else { $Py = Get-Command python.exe -ErrorAction Stop; $PyArgs = @() }
+    # Which Python: the one the tray app found, else vd.exe looks for one that really starts.
+    $Py = $env:VD_PYTHON
+    if (-not $Py) {
+        $Was = [Console]::OutputEncoding
+        try { [Console]::OutputEncoding = $Utf8 } catch { }     # for a path with an accent in it
+        $Py = & $Vd python
+        $Found = $LASTEXITCODE -eq 0
+        try { [Console]::OutputEncoding = $Was } catch { }
+        if (-not $Found) { exit 3 }
+    }
+    $PyArgs = @()
+    if ((Split-Path $Py -Leaf) -eq 'py.exe') { $PyArgs = @('-3') }
     # -I: nothing from the current folder or PYTHON* variables; -X utf8: pipes and files in UTF-8.
-    & $Py.Source @PyArgs -I -X utf8 (Join-Path $Here 'hear.py') --mcp-config $Cfg --settings $Set --model $Model `
+    & $Py @PyArgs -I -X utf8 (Join-Path $Here 'hear.py') --mcp-config $Cfg --settings $Set --model $Model `
         --prompt-file $PromptFile --pause $Pause @Extra
     exit $LASTEXITCODE
 }

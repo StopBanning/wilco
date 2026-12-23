@@ -7,9 +7,11 @@
 //   vd fixture --state f.json        a throwaway test window with two Save buttons; writes what was pressed
 //   vd overlay --id X                the pill at the top of the screen and the written answer (no speech)
 //   vd show --id X --status "..."    tell that pill what to show (see "show" below)
+//   vd stopkey --key esc             the key that stops it: "on" and "off" come in, "pressed" goes out
 // Part of Wilco (MIT licence). Some ideas from freefall (MIT); no code copied.
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -218,7 +220,7 @@ let letterCodes: [String: CGKeyCode] = [
     "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41,
     "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
     "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103,
-    "f12": 111, "forwarddelete": 117, "pgup": 116, "pgdn": 121, "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
+    "f12": 111, "f13": 105, "f14": 107, "f15": 113, "f16": 106, "f17": 64, "f18": 79, "f19": 80, "forwarddelete": 117, "pgup": 116, "pgdn": 121, "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
 ]
 /// "ctrl+cmd+f" -> (key code, modifier flags, the name written the one way: ctrl+option+shift+cmd+key).
 func parseKey(_ k: String) -> (CGKeyCode, CGEventFlags, String)? {
@@ -387,8 +389,8 @@ final class Session {
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
                 p.arguments = ["-g", "-a", shared[i].name]  // -g: opened behind, never takes the person's focus
                 try? p.run(); p.waitUntilExit()
-                for _ in 0..<40 where shared[i].pid == nil { usleep(200_000); shared[i].pid = Session.running(shared[i].name)?.processIdentifier }
-                usleep(800_000)
+                for _ in 0..<40 where shared[i].pid == nil && !stopped(since: began) { usleep(200_000); shared[i].pid = Session.running(shared[i].name)?.processIdentifier }
+                if !stopped(since: began) { usleep(800_000) }
             }
         }
         guard shared[i].pid != nil else { return "Could not open \"\(name)\"." }
@@ -564,8 +566,14 @@ final class Session {
         log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": ok])
         return (ok ? "pressed \"\(item.label)\"" : "the app did not accept a press on \"\(item.label)\"", ok)
     }
-    func typeKeys(_ text: String) {
-        for ch in text {
+    /// When what is being done now was asked for: a stop after that ends it, also in the middle of one (22 Dec: "stop" while it
+    /// typed a page let it type all of it, eight seconds; and a new request took the stop file away, so the old steps went on).
+    var began = Date()
+    /// How many letters it typed: fewer than there are when the person said stop meanwhile.
+    @discardableResult
+    func typeKeys(_ text: String) -> Int {
+        for (n, ch) in text.enumerated() {
+            if n % 8 == 0 && stopped(since: began) { return n }
             var u = Array(String(ch).utf16)
             for down in [true, false] {
                 let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
@@ -574,6 +582,11 @@ final class Session {
             }
             usleep(4_000)
         }
+        return text.count
+    }
+    func cutShort(_ n: Int, _ text: String) -> (String, Bool) {
+        log("type", ["chars": n, "of": text.count, "stopped": true])
+        return ("typed \(n) of \(text.count) characters, then the person said stop. Do nothing more; reply with just: Stopped.", false)
     }
     /// The keyboard is in a Mac app's document (a letter, an email being written) and not in this one-line box.
     /// Never so for a box in a web page or a browser's own bar: those take the keyboard when asked.
@@ -630,7 +643,9 @@ final class Session {
             landed = (attr(item.el, kAXValueAttribute) as? String) == text
         }
         if !ok || !landed {  // the field did not take it: select what is there and type it key by key
-            _ = key("cmd+a"); usleep(60_000); keyboardHere(); typeKeys(text); how = "keys"
+            _ = key("cmd+a"); usleep(60_000); keyboardHere(); how = "keys"
+            let n = typeKeys(text)
+            if n < text.count { return cutShort(n, text) }
             var now = ""
             for _ in 0..<8 { usleep(60_000); now = (attr(item.el, kAXValueAttribute) as? String) ?? ""; if now == text { break } }
             ok = now == text || now.hasSuffix(text) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
@@ -1067,6 +1082,14 @@ final class Session {
             guard let n = Int(l.filter(\.isNumber)) else { return ("volume takes up, down, mute, unmute or a number 0-100", false) }
             script = "set volume output volume \(min(max(n, 0), 100))"
         }
+        // Tests only: what would have been done goes into this file, and the Mac's volume stays as it is. 23 Dec 2026: "Turn it
+        // down." in a test turned down the video somebody beside the Mac was falling asleep to.
+        if let f = ProcessInfo.processInfo.environment["VD_VOLUME_WRITTEN_TO"], !f.isEmpty {
+            if !FileManager.default.fileExists(atPath: f) { FileManager.default.createFile(atPath: f, contents: nil) }
+            let h = FileHandle(forWritingAtPath: f); h?.seekToEndOfFile(); h?.write(Data((script + "\n").utf8)); try? h?.close()
+            log("volume", ["to": l, "ok": h != nil, "only_written": true])
+            return h != nil ? ("volume \(l)", true) : ("could not change the volume", false)
+        }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript"); p.arguments = ["-e", script]
         try? p.run(); p.waitUntilExit()
         log("volume", ["to": l, "ok": p.terminationStatus == 0])
@@ -1200,7 +1223,8 @@ final class Session {
             }
         }
         keyboardHere()
-        typeKeys(text)
+        let n = typeKeys(text)
+        if n < text.count { return cutShort(n, text) }
         var info: [String: Any] = ["where": "focused", "chars": text.count]
         if let w = focusWaitMs { info["focus_wait_ms"] = w }
         log("type", info)
@@ -1245,7 +1269,7 @@ final class Session {
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
         live = []          // time has passed since the agent last saw the window: read it afresh
         for (i, st) in steps.prefix(60).enumerated() {
-            if stopped() { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
+            if stopped(since: began) { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
@@ -1269,7 +1293,11 @@ final class Session {
             else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000) }
             else if let w = st["window"] as? String { r = window(w); pause = max(pause, 150_000) }
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
-            else if let w = num(st["wait"]) { usleep(UInt32(min(max(w, 0), 3000)) * 1000); r = ("waited", true); pause = 0 }
+            else if let w = num(st["wait"]) {
+                let until = Date() + min(max(w, 0), 3000) / 1000
+                while Date() < until && !stopped(since: began) { usleep(UInt32(max(1, min(50_000, until.timeIntervalSinceNow * 1_000_000)))) }
+                r = ("waited", true); pause = 0
+            }
             else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
@@ -1349,6 +1377,7 @@ func runMCP(_ s: Session) {
         case "ping": ok([:])
         case "tools/list": ok(["tools": toolList])
         case "tools/call":
+            s.began = Date()
             let a = params["arguments"] as? [String: Any] ?? [:]
             var content: [[String: Any]] = []
             var isError = false
@@ -1618,6 +1647,14 @@ let stopFile = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).app
 /// again. What is left of the old request is never done then, also after the new request removed the stop file.
 let askedBy = getppid()
 func stopped() -> Bool { getppid() != askedBy || (!stopFile.isEmpty && FileManager.default.fileExists(atPath: stopFile)) }
+/// When it was last stopped. A new request may come while a step of the old one still runs, and then the stop file is gone when
+/// that step ends: what was begun before the stop stays stopped.
+let stopMark = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).appendingPathComponent("vd-stopped-" + overlayId)
+func stopped(since began: Date) -> Bool {
+    if stopped() { return true }
+    guard !stopMark.isEmpty, let at = (try? FileManager.default.attributesOfItem(atPath: stopMark))?[.modificationDate] as? Date else { return false }
+    return at > began
+}
 /// Asking the person first (17 Dec): vd writes the question with a fresh nonce to the confirm file and waits. Only an
 /// answer file carrying that nonce counts (hear.py writes it from what the microphone heard; the overlay's Yes and No
 /// buttons write it too). The yes is for that one step; "no", "stop" or no answer in time means it is not done.
@@ -1641,9 +1678,9 @@ func askPerson(_ question: String, at: [Double]?) -> Answer {
     if let c = at { tellOverlay(["point": c, "press": false]) }
     tellOverlay(["confirm": question, "nonce": nonce, "hint": askHint(word)])
     defer { try? fm.removeItem(atPath: confirmFile); try? fm.removeItem(atPath: answerFile); tellOverlay(["confirm": ""]) }
-    let end = Date().addingTimeInterval(confirmWait)
+    let asked = Date(), end = asked.addingTimeInterval(confirmWait)
     while Date() < end {
-        if stopped() { return .stopped }
+        if stopped(since: asked) { return .stopped }
         if let s = try? String(contentsOfFile: answerFile, encoding: .utf8) {
             let p = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
             if p.count == 2, p[0] == nonce { return p[1] == "yes" ? .yes : p[1] == "moved" ? .movedOn : .no }
@@ -1753,11 +1790,12 @@ final class EdgeGlow: NSView {
     }
 }
 
-/// A small button panel that does take a click (the rest of the overlay never does).
+/// A small button panel that does take a click (the rest of the overlay never does). VoiceOver can find and press it too.
 final class StopButton: NSView {
     var onPress: (() -> Void)?
     override func mouseDown(with e: NSEvent) { onPress?() }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+    override func accessibilityPerformPress() -> Bool { onPress?(); return true }
 }
 
 /// A round button with a word on it, for the overlay's Yes and No. Pressable by a click or by VoiceOver.
@@ -1837,7 +1875,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
         ringL.path = CGPath(ellipseIn: CGRect(x: 7, y: 7, width: 14, height: 14), transform: nil)
         ringL.fillColor = NSColor(white: 0.04, alpha: 1).cgColor; ringL.strokeColor = NSColor.white.cgColor; ringL.lineWidth = 2.6
         sb.layer?.addSublayer(ringL)
-        sb.toolTip = "Stop"; sb.setAccessibilityLabel("Stop"); sb.setAccessibilityRole(.button)
+        sb.toolTip = "Stop"; sb.setAccessibilityElement(true); sb.setAccessibilityLabel("Stop"); sb.setAccessibilityRole(.button)
         sb.onPress = { [weak self] in self?.stopPressed() }
         stopPanel.contentView = sb
         // The pointer: a ring of glass that glides to the control being used.
@@ -2223,6 +2261,46 @@ final class Overlay: NSObject, NSApplicationDelegate {
     }
 }
 
+/// The key that stops Wilco (22 Dec). It is a shortcut of the kind macOS itself hands out: macOS tells this program when that one
+/// key goes down and tells it about no other key, and it takes no permission. It is Wilco's only from "on" to "off", which the
+/// listener says while there is something to stop; the rest of the time the key is the front app's. The keys Wilco presses go
+/// straight to an app, so they never set it off.
+final class StopKey {
+    static var one: StopKey!
+    let code: UInt32, mods: UInt32
+    var ref: EventHotKeyRef?, wanted = false, down = false
+    init(_ code: CGKeyCode, _ flags: CGEventFlags) {
+        self.code = UInt32(code)
+        mods = UInt32((flags.contains(.maskCommand) ? cmdKey : 0) | (flags.contains(.maskShift) ? shiftKey : 0)
+            | (flags.contains(.maskAlternate) ? optionKey : 0) | (flags.contains(.maskControl) ? controlKey : 0))
+    }
+    func listen() {
+        StopKey.one = self
+        let kinds = [kEventHotKeyPressed, kEventHotKeyReleased].map { EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0)) }
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            StopKey.one.moved(down: GetEventKind(event) == UInt32(kEventHotKeyPressed)); return noErr
+        }, kinds.count, kinds, nil, nil)
+    }
+    func set(_ on: Bool) {
+        wanted = on
+        if on && ref == nil {
+            let e = RegisterEventHotKey(code, mods, EventHotKeyID(signature: 0x57696C63, id: 1), GetApplicationEventTarget(), 0, &ref)
+            if e != noErr { ref = nil; print("macOS did not give it the key: \(e)") }
+        } else if !on && !down, let r = ref {
+            UnregisterEventHotKey(r); ref = nil
+        }
+    }
+    /// Given back only once it is up again: a key held down repeats, and the front app would get the rest of it (an Esc that
+    /// closes something). After three seconds it is given back all the same.
+    func moved(down now: Bool) {
+        down = now
+        if now {
+            print("pressed")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in if down && !wanted { down = false; set(false) } }
+        } else if !wanted { set(false) }
+    }
+}
+
 /// Markdown marks read badly as plain text on the screen.
 func plain(_ s: String) -> String {
     s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2253,6 +2331,20 @@ case "overlay":
     app.setActivationPolicy(.accessory)
     overlayDelegate = Overlay(parent: opt("--parent").flatMap { pid_t($0) })
     app.delegate = overlayDelegate
+    app.run()
+case "stopkey":
+    // vd stopkey [--key esc]: "on" and "off" on stdin, "pressed" on stdout. Ends when the listener does.
+    guard let (code, flags, _) = parseKey((opt("--key") ?? "esc").lowercased().replacingOccurrences(of: " ", with: "")) else {
+        FileHandle.standardError.write("no such key\n".data(using: .utf8)!); exit(2)
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)               // no window, no Dock icon, never in front
+    let stopKey = StopKey(code, flags)
+    stopKey.listen()
+    Thread.detachNewThread {
+        while let line = readLine() { DispatchQueue.main.async { stopKey.set(line == "on") } }
+        exit(0)
+    }
     app.run()
 case "show":
     // vd show --id X [--state busy|ready|warn] [--status "words"] [--answer "words"] [--quit]
