@@ -1,11 +1,13 @@
-"""For whole.ps1: the three things GitHub's Windows doesn't have. A microphone with somebody in front of it, a speech
-recognizer, and Claude Code with an account. hear.py starts them as it starts the real ones:
+"""For whole.ps1: a microphone with somebody in front of it, a speech recognizer that never mishears, and Claude Code
+with an account. hear.py starts them as it starts the real ones:
 
   stand-ins.py ears|larynx|claude <folder of this test> <the arguments the real one gets>
 
-What the "person" says is what whole.ps1 puts into say\\<n>.txt. A piece of sound holds its own words, so the
-"recognizer" only reads it. "Claude" works with the real vd.exe, the way its server file says. Each of them writes what
-it saw to notes.txt, for whole.ps1 to check.
+What the "person" says is what whole.ps1 puts into say\\: <n>.txt is a piece of "sound" that holds its own words, so the
+"recognizer" only reads it. <n>.wav is real speech: the real ears.exe cuts it, as it cuts what a microphone hears, and
+Windows' own recognizer turns it into words. "Claude" works with the real vd.exe, the way its server file says.
+Each of them writes what it saw to notes-<its name>.txt, for whole.ps1 to check: one file each, because two programs that
+add to one file at the same moment write over each other on Windows.
 """
 import json
 import os
@@ -20,7 +22,7 @@ one = threading.Lock()
 
 
 def note(text):
-    with one, open(os.path.join(TEST, "notes.txt"), "a", encoding="utf-8") as f:
+    with one, open(os.path.join(TEST, "notes-%s.txt" % ROLE), "a", encoding="utf-8") as f:
         f.write(text + "\n")
 
 
@@ -49,7 +51,16 @@ def ears():
     say = os.path.join(TEST, "say")
     while True:
         time.sleep(0.05)
-        for f in sorted(x for x in os.listdir(say) if x.endswith(".txt")):
+        for f in sorted(x for x in os.listdir(say) if x.endswith((".txt", ".wav"))):
+            if f.endswith(".wav"):
+                sound = os.path.join(TEST, f)
+                shutil.move(os.path.join(say, f), sound)
+                p = subprocess.Popen([os.environ["REAL_EARS"], "--feed", sound, "--pace", "--pause", arg("--pause"), "--early",
+                                      arg("--early"), "--out", out], stdout=subprocess.PIPE, encoding="utf-8")
+                for line in p.stdout:
+                    if json.loads(line)["event"] not in ("ready", "end"):
+                        put(**json.loads(line))
+                continue
             sound = os.path.join(out, "piece-%d.wav" % time.time_ns())
             shutil.move(os.path.join(say, f), sound)
             put(event="speech")

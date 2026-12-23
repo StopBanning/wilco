@@ -1,10 +1,12 @@
 # whole.ps1 <folder>: the download from start to finish on GitHub's Windows, the way a person uses it. Wilco.exe starts
 # talk.ps1; that starts the pill and hear.py; hear.py starts the microphone's program, the speech recognizer and Claude
-# Code; and vd.exe presses the keys in Notepad. All of it is real except three things GitHub doesn't have: a microphone
-# with somebody in front of it, the recognizer, and Claude (stand-ins.py).
-# Twice: with this PC's Python, and with one that is an app package, as the Microsoft Store's is. What such a program
-# makes straight in AppData, Windows keeps apart from all other programs. hear.py's "stop", "yes" and Claude's
-# instructions are files in %APPDATA%\Wilco\run, a folder that Wilco.exe and talk.ps1 make before Python starts.
+# Code; and vd.exe presses the keys in Notepad. The microphone and Claude are stand-ins (stand-ins.py): GitHub has no
+# person in front of a microphone, and no account.
+# Three times. With this PC's Python. With one that is an app package, as the Microsoft Store's is: what such a program
+# makes straight in AppData, Windows keeps apart from all other programs, and hear.py's "stop", "yes" and Claude's
+# instructions are files in %APPDATA%\Wilco\run, a folder that Wilco.exe and talk.ps1 make before Python starts. In these
+# two the recognizer is a stand-in too, so that nothing is misheard. And with real speech: Windows' own voice speaks,
+# ears.exe cuts it, and stt.ps1 has Windows' own recognizer turn it into words.
 param([Parameter(Mandatory)][string]$Download)
 $Transcript = 'whole-transcript.txt'
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -31,28 +33,45 @@ function New-Test([string]$name) {
     }
 }
 function Notes {
-    if (-not (Test-Path "$H\notes.txt")) { return }
-    $f = [IO.File]::Open("$H\notes.txt", 'Open', 'Read', 'ReadWrite')     # also while a stand-in is writing in it
-    $r = New-Object IO.StreamReader $f, $Utf8
-    try { $r.ReadToEnd() -split "`r?`n" | Where-Object { $_ } } finally { $r.Dispose() }
+    foreach ($n in @(Get-ChildItem "$H\notes-*.txt" -ErrorAction SilentlyContinue)) {
+        $f = [IO.File]::Open($n.FullName, 'Open', 'Read', 'ReadWrite')     # also while a stand-in is writing in it
+        $r = New-Object IO.StreamReader $f, $Utf8
+        try { $r.ReadToEnd() -split "`r?`n" | Where-Object { $_ } } finally { $r.Dispose() }
+    }
 }
 function Noted([string]$like, [int]$seconds = 20, [int]$times = 1) {
     WaitFor { $n = @(Notes | Where-Object { $_ -like $like }); if ($n.Count -ge $times) { $n[-1] } } $seconds
 }
+# Windows' own voice, into a file of the kind that ears.exe writes, with quiet before and after the words.
+function Voice {
+    if (-not $script:TheVoice) { Add-Type -AssemblyName System.Speech; $script:TheVoice = New-Object System.Speech.Synthesis.SpeechSynthesizer }
+    return $script:TheVoice
+}
+function Say-Into([string]$file, [string]$words) {
+    $v = Voice
+    $b = New-Object System.Speech.Synthesis.PromptBuilder
+    $b.AppendBreak([TimeSpan]::FromMilliseconds(300)); $b.AppendText($words); $b.AppendBreak([TimeSpan]::FromMilliseconds(1200))
+    $v.SetOutputToWaveFile($file, (New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo 16000, 'Sixteen', 'Mono'))
+    $v.Speak($b); $v.SetOutputToNull()
+}
 function Speak([string]$words) {
     $script:Said++
-    [IO.File]::WriteAllText("$H\say\next", $words, $Utf8); Rename-Item "$H\say\next" "$($script:Said).txt"
+    if (-not $script:Aloud) { [IO.File]::WriteAllText("$H\say\next", $words, $Utf8); Rename-Item "$H\say\next" "$($script:Said).txt"; return }
+    Say-Into "$H\say\next" $words
+    Rename-Item "$H\say\next" "$($script:Said).wav"
 }
 function Begin([string]$exe, [string]$with, [hashtable]$env2, [bool]$typed = $false) {
     $i = New-Object System.Diagnostics.ProcessStartInfo $exe, $with
     $i.UseShellExecute = $false; $i.WorkingDirectory = $Download; $i.CreateNoWindow = $true; $i.RedirectStandardInput = $typed
-    $all = @{ PATH = "$H\bin;$env:PATH"; VD_EARS = "$H\bin\ears.cmd"; VD_LARYNX = "$H\bin\larynx.cmd"; VD_SPEAK = '0'; VD_SOUNDS = '0'; WHOLE_APP = "$($np.Id)=Notepad" } + $env2
+    $all = @{ PATH = "$H\bin;$env:PATH"; VD_EARS = "$H\bin\ears.cmd"; VD_LARYNX = "$H\bin\larynx.cmd"; VD_SPEAK = '0'; VD_SOUNDS = '0'; WHOLE_APP = "$($np.Id)=Notepad"; REAL_EARS = "$Download\ears.exe" } + $env2
+    if ($script:Aloud) { $all.Remove('VD_LARYNX') }        # then hear.py takes stt.ps1, Windows' own recognizer
     foreach ($k in $all.Keys) { $i.EnvironmentVariables[$k] = $all[$k] }
     $p = [System.Diagnostics.Process]::Start($i); $script:Mine.Add($p); return $p
 }
 function Running { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$H*" -or $_.CommandLine -like '*hear.py*' -or $_.CommandLine -like '*talk.ps1*' }) }
 
-function Whole([string]$python, [string]$name) {
+function Whole([string]$python, [string]$name, [bool]$aloud = $false) {
+    $script:Aloud = $aloud
     New-Test ($name -replace '\W', '-')
     New-Item -ItemType Directory -Force "$env:APPDATA\Wilco" | Out-Null
     [IO.File]::WriteAllText("$env:APPDATA\Wilco\settings.json", '{"listenOnOpening": true}', $Utf8)
@@ -61,8 +80,12 @@ function Whole([string]$python, [string]$name) {
     $starts = [bool](Noted 'claude starts*' 25)
     Check $starts 'opened, it listens by itself, and starts Claude Code'
     if (-not $starts) {
-        $r = Start-Process (Join-Path $Download 'Wilco.exe') '--check' -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$H\check.txt"
+        $null = Start-Process (Join-Path $Download 'Wilco.exe') '--check' -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$H\check.txt"
         Get-Content "$H\check.txt", "$env:APPDATA\Wilco\wilco.log" -ErrorAction SilentlyContinue | ForEach-Object { Say "      $_" }
+        Say '      -- what the stand-ins saw:'; Notes | ForEach-Object { Say "      $_" }
+        Say '      -- what runs:'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'claude|hear\.py|stand-ins' } | ForEach-Object { Say "      $($_.ProcessId) from $($_.ParentProcessId): $($_.CommandLine)" }
+        Say '      -- its own log:'; Get-ChildItem "$env:APPDATA\Wilco\run" -Recurse | ForEach-Object { Say "      $($_.FullName) $($_.Length)" }
+        Get-Content "$env:APPDATA\Wilco\run\hear-live.jsonl" -Tail 12 -ErrorAction SilentlyContinue | ForEach-Object { Say "      $_" }
         $w.Kill(); return
     }
     Say "      hear.py runs on: $((Running | Where-Object { $_.CommandLine -like '*hear.py*' -and $_.Name -like 'py*' } | Select-Object -First 1).ExecutablePath)"
@@ -74,7 +97,9 @@ function Whole([string]$python, [string]$name) {
     Check ([bool]$pill) 'the pill is there'
 
     Speak 'Press return for me.'
-    Check ([bool](Noted 'claude is asked: *Press return for me.' 10)) 'what is said reaches Claude Code'
+    $r = Noted 'claude is asked: *' 10
+    Say "      $r"
+    Check ($r -like '*Press return for me.') 'what is said reaches Claude Code'
     $asks = $folder -and (WaitFor { Test-Path (Join-Path $folder "vd-confirm-$id") } 10)
     Check ([bool]$asks) 'the hands ask before they press Return'
     Start-Sleep -Milliseconds 1500
@@ -87,7 +112,7 @@ function Whole([string]$python, [string]$name) {
     $null = Noted 'hands: *' 30       # without it, the question ends by itself after 25 s
 
     Speak 'Keep going for me.'
-    $null = Noted 'claude is asked: *Keep going for me.' 10
+    Say "      $(Noted 'claude is asked: *' 10 2)"
     Start-Sleep -Milliseconds 1500
     $t = Get-Date; Speak 'Stop.'
     $r = Noted 'hands: *' 10 2
@@ -158,6 +183,71 @@ for p in sys.argv[1:]:
     Whole $Alias 'the Store''s'
 }
 
+Part 'the whole program, with real speech and Windows'' own recognizer' {
+    Whole $RealPy 'real speech' $true
+    $script:Aloud = $false
+}
+
+Part 'what Windows'' own recognizer makes of short sentences' {
+    # Once with Wilco's own words (stt.ps1) and once without (VD_STT_WORDS=0). How many it gets right is only noted. What is
+    # checked: none of the other sentences, and no sound without a voice, becomes one of those words.
+    $both = foreach ($words in '1', '0') {
+        $i = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Download\stt.ps1`""
+        $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
+        $i.EnvironmentVariables['VD_STT_WORDS'] = $words
+        $p = [System.Diagnostics.Process]::Start($i); $script:Mine.Add($p); $p
+    }
+    function Answer($p) { $l = $p.StandardOutput.ReadLineAsync(); if ($l.Wait(15000)) { $l.Result } else { throw 'stt.ps1 does not answer' } }
+    foreach ($p in $both) { Say "      $(Answer $p)" }
+    $script:Wrong = @()
+    function Ask-Both([string]$file, [string]$what, [bool]$other) {
+        $t = foreach ($p in $both) {
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            $p.StandardInput.WriteLine((@{ cmd = 'transcribe'; path = $file; mode = 'ai'; id = 1 } | ConvertTo-Json -Compress)); $p.StandardInput.Flush()
+            $r = Answer $p | ConvertFrom-Json
+            if ($other -and "$($r.sure)" -match 'own|its name') { $script:Wrong += "$what -> $($r.text)" }
+            '{0,-46}' -f "$($r.text) [$($r.sure)]$($r.error) $($clock.ElapsedMilliseconds) ms"
+        }
+        Say ('        {0,-30} {1} | {2}' -f $what, $t[0], $t[1])
+    }
+    foreach ($v in (Voice).GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name } | Where-Object { $_ -match 'Desktop|Mark' }) {
+        (Voice).SelectVoice($v); Say "      $v says:"; $other = $false
+        foreach ($words in 'Yes.', 'No.', 'Stop.', 'Stop it.', 'Wilco, stop.', 'Hey Wilco.', 'Wake up.', 'Wilco, wake up.', 'Hey Wilco, open Notepad.',
+                'Hey Wilco, what time is it?', 'Stop that.', 'Cancel.', 'Never mind.', 'Stop listening.', 'Yes, send.', 'No, don''t send it.', 'Open Notepad.', 'Type hello in Notepad.', 'Scroll down.', '--',
+                'They will go.', 'They will go home.', 'We''ll go over it later.', 'Hey, will you come here?', 'Hey Willow.', 'I know.', 'I don''t know.', 'Now.', 'So.',
+                'Go.', 'Snow.', 'Shop.', 'Step.', 'Top of the page.', 'Go to the top.', 'Don''t stop the music.', 'What''s up?', 'Make up.', 'Okay.', 'Thank you.',
+                'Start listening.', 'Start again.', 'Stop the video.', 'Stock prices.', 'Cancel my order.', 'I can sell it.', 'I never mind the rain.', 'Is it still listening?') {
+            if ($words -eq '--') { Say '        -- other words:'; $other = $true; continue }
+            Say-Into "$Work\said.wav" $words
+            Ask-Both "$Work\said.wav" $words $other
+        }
+    }
+    Say '      no voice at all:'
+    $chance = New-Object Random 22
+    foreach ($sound in 'rush, soft', 'rush, loud', 'hum', 'beeps', 'breaths', 'knocks') {
+        $f = [IO.File]::Create("$Work\said.wav"); $w = New-Object IO.BinaryWriter $f; $n = 32000
+        $w.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $w.Write([int](36 + 2 * $n)); $w.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); $w.Write([int]16)
+        $w.Write([int16]1); $w.Write([int16]1); $w.Write([int]16000); $w.Write([int]32000); $w.Write([int16]2); $w.Write([int16]16)
+        $w.Write([Text.Encoding]::ASCII.GetBytes('data')); $w.Write([int](2 * $n))
+        for ($k = 0; $k -lt $n; $k++) {
+            $r = $chance.NextDouble() * 2 - 1; $s = $k / 16000
+            $x = switch ($sound) {
+                'rush, soft' { 900 * $r }
+                'rush, loud' { 9000 * $r }
+                'hum' { 5000 * [Math]::Sin(754 * $s) + 2500 * [Math]::Sin(2262 * $s) }
+                'beeps' { if ($s % 0.6 -lt 0.18) { 8000 * [Math]::Sin(5655 * $s) } else { 60 * $r } }
+                'breaths' { 6000 * $r * [Math]::Pow([Math]::Max(0, [Math]::Sin(6.283 * $s)), 2) + 60 * $r }
+                'knocks' { if ($s % 0.5 -lt 0.03) { 15000 * $r * (1 - ($s % 0.5) / 0.03) } else { 60 * $r } }
+            }
+            $w.Write([int16]$x)
+        }
+        $w.Dispose()
+        Ask-Both "$Work\said.wav" $sound $true
+    }
+    Check ($script:Wrong.Count -eq 0) "none of the other sentences or sounds is taken for one of Wilco's own words $($script:Wrong -join ' / ')"
+    foreach ($p in $both) { $p.StandardInput.Close() }
+}
+
 Part 'Pause and Listen again' {
     # The tray's menu writes an empty line to talk.ps1, and only Windows PowerShell can pass that on to hear.py.
     New-Test 'pause'
@@ -165,8 +255,13 @@ Part 'Pause and Listen again' {
     $state = "$H\home\run\wilco-state-pause"
     function State([string]$is, [int]$seconds) { [bool](WaitFor { (Test-Path $state) -and (Get-Content -Raw $state) -eq $is } $seconds) }
     Check (State 'listening' 40) 'it listens'
+    Check ([bool](Noted 'claude starts*' 5)) 'and Claude Code runs'
+    # Something else has hear.py's small state file open just then, as a virus scanner may. Windows doesn't let anyone replace
+    # it meanwhile, so hear.py has to try again: "paused" was lost that way once (22 Dec), because this script was reading it.
+    $held = [IO.File]::Open($state, 'Open', 'Read', 'ReadWrite')
     $p.StandardInput.Write("`n"); $p.StandardInput.Flush()
-    Check (State 'paused' 5) 'Pause: hear.py gets it'
+    Start-Sleep -Milliseconds 100; $held.Dispose()
+    Check (State 'paused' 5) 'Pause: hear.py gets it, and says so in its state file'
     Check ([bool](Noted 'ears is told: quit' 5)) 'and the microphone''s program ends'
     $p.StandardInput.Write("`n"); $p.StandardInput.Flush()
     Check (State 'listening' 5) 'Listen again: it listens'
