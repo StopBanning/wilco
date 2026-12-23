@@ -54,6 +54,12 @@ func claudeSignedIn() -> Bool {
     return ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["loggedIn"] as? Bool ?? false
 }
 var translocated: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
+/// What was heard lies in there while Wilco is open. A backup (Time Machine) would keep it for years.
+func keepOutOfBackups(_ folder: String) {
+    try? fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    var u = URL(fileURLWithPath: folder, isDirectory: true), v = URLResourceValues()
+    v.isExcludedFromBackup = true; try? u.setResourceValues(v)
+}
 /// /usr/bin/python3 is only a stand-in until Apple's command line tools are installed.
 func pythonReady() -> Bool {
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["-p"]
@@ -632,6 +638,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         clearStalePermissions()
         try? fm.removeItem(atPath: heardFile)        // left by a Wilco that was killed, or by a Mac that was switched off
+        keepOutOfBackups(home + "/run")
         item.button?.image = markIcon(filled: false)
         item.button?.toolTip = "Wilco"
         let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
@@ -895,8 +902,9 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func openHeard() {
         if !fm.fileExists(atPath: heardFile) {
-            try? fm.createDirectory(atPath: home + "/run", withIntermediateDirectories: true)
-            fm.createFile(atPath: heardFile, contents: Data("What Wilco hears is written here while it is open, and deleted when you quit it.\n".utf8))
+            keepOutOfBackups(home + "/run")
+            let off = ProcessInfo.processInfo.environment["VD_NO_LOG"] == "1"
+            fm.createFile(atPath: heardFile, contents: Data((off ? "Nothing is written here: VD_NO_LOG=1 is set.\n" : "What Wilco hears is written here while it is open, and deleted when you quit it.\n").utf8))
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: heardFile))
     }

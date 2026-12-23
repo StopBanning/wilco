@@ -921,11 +921,11 @@ impl<B: Backend> Session<B> {
         }
         let up = dir.eq_ignore_ascii_case("up");
         if let Some(p) = self.b.scroll(self.pid(), up) {
-            self.log("scroll", json!({"dir": dir, "how": "bar", "to": p / 100.0}));
+            self.log("scroll", json!({"dir": if up { "up" } else { "down" }, "how": "bar", "to": p / 100.0}));
             return (format!("scrolled {dir} (now {}% of the way down)", p.round() as i64), true);
         }
         let r = self.key(if up { "pageup" } else { "pagedown" });
-        self.log("scroll", json!({"dir": dir, "how": "page key"}));
+        self.log("scroll", json!({"dir": if up { "up" } else { "down" }, "how": "page key"}));
         if r.1 {
             (format!("scrolled {dir} one page"), true)
         } else {
@@ -1088,7 +1088,7 @@ impl<B: Backend> Session<B> {
                 (if ok { format!("moved the window ({h})") } else { format!("{} did not let its window move (an app run as administrator cannot be moved)", self.app_name()) }, ok)
             }
         };
-        self.log("window", json!({"how": how, "ok": r.1}));
+        self.log("window", json!({"how": format!("{place:?}"), "ok": r.1})); // never what else the AI wrote there
         r
     }
 

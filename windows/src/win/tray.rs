@@ -1214,6 +1214,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_ENDSESSION => {
+            // The PC is shut down or its person signs out: Windows ends this program after this, without another word.
+            if wp.0 != 0 {
+                kill_job();
+                forget_heard();
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)

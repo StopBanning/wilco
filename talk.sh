@@ -46,7 +46,8 @@ if [[ "$VD_LISTEN" == 1 ]]; then
   exec python3 -I "$HERE/hear.py" --mcp-config "$CFG" --settings "$SET" --model "$MODEL" --prompt "$PROMPT" \
     --pause "${VD_PAUSE:-800}" "${EXTRA[@]}"
 fi
-exec env -u CLAUDECODE MAX_MCP_OUTPUT_TOKENS=60000 claude --no-chrome --mcp-config "$CFG" --strict-mcp-config --tools "" \
+# Typing instead of talking, with the two settings that hear.py gives it: no copy of the talk stays, and long windows arrive whole.
+exec env -u CLAUDECODE CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 MAX_MCP_OUTPUT_TOKENS=60000 claude --no-chrome --mcp-config "$CFG" --strict-mcp-config --tools "" \
   --allowedTools "mcp__screen__look,mcp__screen__do,mcp__screen__use_app" \
   --setting-sources project --settings "$SET" --model "$MODEL" \
   --system-prompt "${PROMPT//\{APPS\}/${(j:, :)@}}" "${ONCE[@]}"

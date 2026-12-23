@@ -95,7 +95,10 @@ if ($env:VD_LISTEN -eq '1') {
     exit $LASTEXITCODE
 }
 
-# Typing (no microphone): Claude Code in this window.
+# Typing (no microphone): Claude Code in this window, with the two settings that hear.py gives it: no copy of the talk
+# stays, and long windows arrive whole.
+$env:CLAUDE_CODE_SKIP_PROMPT_HISTORY = '1'
+$env:MAX_MCP_OUTPUT_TOKENS = '60000'
 $PromptFile = Join-Path $Tmp 'prompt.txt'
 Write-Utf8 $PromptFile $Prompt
 $Claude = Join-Path $env:USERPROFILE '.local\bin\claude.exe'

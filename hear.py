@@ -13,7 +13,7 @@ installed app, read-only: no history, no dictionary changes) turns each into tex
 
 Test mode: --feed file.wav plays a recording in real time instead of the microphone, and --log f.jsonl records timings.
 """
-import argparse, json, os, re, socket, subprocess, sys, tempfile, threading, time, queue, wave
+import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time, queue, wave
 from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Python would leave a __pycache__ next to these files, which is inside Wilco.app: one run and the app's signature no
@@ -97,16 +97,17 @@ def to_the_menu(line):
         except OSError:
             pass
 
-OWN_WORDS = {"event", "source", "how", "by", "where", "was", "answer", "code", "usage", "tool", "dir", "role"}
+OWN_WORDS = {"event", "source", "how", "by", "where", "was", "answer", "code", "usage", "tool", "dir", "role", "pause", "fault"}
 OWN_REASONS = {"stop", "quiet", "asleep", "awake", "mic_closed", "mic_reopened", "leads"}
 ERRORS = {"error", "speech_failed", "stop_key_gone"}         # of these the kind of error stays: "ValueError"
+ASLEEP_LINE = re.compile(r"\[asleep(, \d+ chars)?\]")         # Wilco's own words for what it heard while it slept
 
 def wordless(d):
     """A line for the log without what somebody said, what the AI answered or what is on the screen: how long it was instead."""
     own = OWN_WORDS | ({"why"} if d.get("event") in OWN_REASONS | ERRORS else set())
     if d.get("event") in ERRORS and isinstance(d.get("why"), str):
         d = dict(d, why=d["why"].split("(")[0][:40])
-    return {k: len(v) if isinstance(v, (str, list, dict)) and k not in own else v for k, v in d.items()}
+    return {k: len(v) if isinstance(v, (str, list, dict)) and k not in own and not ASLEEP_LINE.fullmatch(str(v)) else v for k, v in d.items()}
 
 def log(**d):
     if a.log:
@@ -119,40 +120,49 @@ def log(**d):
         except OSError:                                      # a full disk: that is no reason to stop listening
             pass
 
-def tidy_logs():
-    """What earlier runs left. Up to 0.1.9 the words were in there too: they come out. And a few weeks are enough."""
-    for name in ("hear-live.jsonl", "talk.jsonl", "instant.jsonl"):
-        p, kept = os.path.join(RUN, name), []
+def rewrite(p, cleaned):
+    """A log as `cleaned` leaves it, in its place: the app and this program may have it open. When the disk is too full for that,
+    it goes altogether: rather no times than the words."""
+    try:
+        with open(p, "r+", encoding="utf-8", errors="replace") as fh:
+            s = cleaned(fh.read())
+            fh.seek(0)
+            fh.write(s)
+            fh.truncate()
+    except OSError:
         try:
-            with open(p, encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()[-20000:]
-            for line in lines:
-                try:
-                    kept.append(json.dumps(wordless(json.loads(line))) + "\n")
-                except (ValueError, AttributeError):         # half a line, from a run that was killed
-                    pass
-            with open(p + ".tmp", "w") as fh:
-                fh.writelines(kept)
-            plat.replace(p + ".tmp", p)
+            os.remove(p)
         except OSError:                                      # there is none
             pass
 
+def tidy_logs():
+    """What earlier runs left. Up to 0.1.9 the words were in there too: they come out. And a few weeks are enough."""
+    def times(s):
+        kept = []
+        for line in s.splitlines()[-20000:]:
+            try:
+                kept.append(json.dumps(wordless(json.loads(line)), separators=(",", ":")) + "\n")
+            except (ValueError, AttributeError, TypeError):  # half a line, from a run that was killed
+                pass
+        return "".join(kept)
+    for name in ("hear-live.jsonl", "talk.jsonl", "instant.jsonl"):
+        rewrite(os.path.join(RUN, name), times)
+
 def tidy_app_log():
     """wilco.log, too: up to 0.1.9 all that was said and answered stayed in there. Of those runs only the line with the start is
-    kept. It is rewritten in its place, because the app and this program go on writing into it."""
-    p = os.path.join(os.path.dirname(RUN), "wilco.log")
+    kept."""
+    p, mine = os.path.join(os.path.dirname(RUN), "wilco.log"), False
+    def starts(s):
+        runs = re.split(r"(?m)^(?=--- (?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \+0000|\d{9,}) start)", s)[1:]
+        kept = "".join(r if NO_WORDS_HERE in r else r.split("\n")[0] + "\n\n" for r in runs).splitlines(True)[-5000:]
+        return "\n" + "".join(kept).rstrip("\n") + "\n"      # the last one is this very run, if the disk had room for its line
     try:
         mine = os.path.samestat(os.fstat(1), os.stat(p))
-        with open(p, "r+", encoding="utf-8", errors="replace") as fh:
-            runs = re.split(r"(?m)^(?=--- (?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \+0000|\d{9,}) start)", fh.read())[1:]
-            kept = "".join(r if NO_WORDS_HERE in r else r.split("\n")[0] + "\n\n" for r in runs).splitlines(True)[-5000:]
-            fh.seek(0)
-            fh.write("\n" + "".join(kept).rstrip("\n") + "\n")     # the last one is this very run, if the disk had room for its line
-            fh.truncate()
-        if mine:
-            os.lseek(1, 0, os.SEEK_END)
     except OSError:                                          # there is none
         pass
+    rewrite(p, starts)
+    if mine:                                                 # what is printed from here on goes to its new end
+        os.lseek(1, 0, os.SEEK_END)
 
 if LIVE and not KEEP_WORDS:
     tidy_logs()
@@ -835,7 +845,8 @@ def read_answers(proc):
             busy.clear()
             open_asks.clear()
             said = (m.get("result") or "").strip()
-            log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
+            log(event="result", text=said, error=bool(m.get("is_error")), status=m.get("api_error_status"), fault=m.get("api_error"),
+                turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
             if m.get("is_error") and not stop_seen[0]:
                 said = plain_error(m, said, asked, signed_out)
@@ -1555,7 +1566,7 @@ def read_ears(proc):
         m = json.loads(line)
         ev = m.get("event")
         if ev == "ready" and m.get("source") == "microphone":
-            out("(microphone: %s)" % m.get("device", "?"))
+            out("(microphone: ", m.get("device", "?"), ")")          # often somebody's name: "Colin's AirPods"
             if ears_failed.is_set() and proc is ears:
                 ears_failed.clear()
                 pill(state="ready", status=ASLEEP if asleep.is_set() else "Listening")
@@ -2122,10 +2133,33 @@ def finish(code=0):
     for f in os.listdir(SPOOL):
         if f.endswith(".wav"):
             os.remove(os.path.join(SPOOL, f))
+    forget_question()                            # its program may have been ended while it asked
     pill(quit="")
     if code == 0:
         keep_state(gone=True)
+    forget_heard()
     os._exit(code)
+
+def forget_heard():
+    """The app deletes "Show what it heard" when it quits. After a force quit or a crash nobody would."""
+    if HEARD and os.getppid() == 1:
+        try:
+            os.remove(HEARD)
+        except OSError:
+            pass
+
+def ended_from_outside(*_):
+    """The app ends all of it at once: at log out, and when closing took too long. No piece of a voice stays, and no question."""
+    forget_question()
+    for f in os.listdir(SPOOL):
+        if f.endswith(".wav"):
+            try:
+                os.remove(os.path.join(SPOOL, f))
+            except OSError:
+                pass
+    os._exit(143)
+
+signal.signal(signal.SIGTERM, ended_from_outside)
 
 ready = larynx_ready()
 if not ready or ready.get("event") != "ready":
