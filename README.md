@@ -128,7 +128,13 @@ is still Wilco.
   Settings to **Ask; I say the action**: then a plain "yes" never counts.
 - **Never:** terminals (where one misheard word could run a command), password managers, or password fields. It never
   opens a program or script.
-- **Stop any time:** say "stop" (or "cancel", "never mind"), or press the stop button on the pill.
+- **Stop any time:** press **Esc**, say "stop" (or "please stop", "cancel", "never mind"), or press the stop button on
+  the pill. What it had begun stays stopped, also when you ask for something else right away. While it works, "wait" and
+  "hold on" stop it too.
+- **Esc stays yours:** macOS lends Wilco that one key only while it works, asks or talks. The rest of the time it goes to
+  your apps as always. For a switch, or a keyboard with a spare key, choose F13 in Settings, or no key at all.
+- **While it talks, it can't hear you:** its microphone is off, so that it doesn't answer itself. Esc and the stop button
+  cut it short.
 - **Nothing done late after an outage:** when Claude can't be reached, because the internet or Claude's service is down,
   Wilco says so and keeps trying for about a minute. Then it drops the request and tells you, instead of doing it minutes
   later, and it says when Claude is back.
@@ -159,8 +165,8 @@ you wait less before you can speak again.
 
 ## Settings
 
-**Settings…** in the menu changes which apps Wilco may use, how it asks before acting, the Claude model, its name and
-voice, how patiently it listens, and the pill's look.
+**Settings…** in the menu changes which apps Wilco may use, how it asks before acting, the key that stops it, the Claude
+model, its name and voice, how patiently it listens, and the pill's look.
 
 <p align="center"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
@@ -202,6 +208,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_SPEAK=0` | Nothing read aloud. `VD_VOICE` and `VD_RATE` pick the voice and speed. |
 | `VD_YES=named` | Say the action to approve it ("yes, delete") instead of a plain "yes". |
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
+| `VD_STOP_KEY` | The key that stops it while it works, asks or talks: `esc` (default), `f13` or another key, or `off`. |
 | `VD_SLEEP_MIN` | Minutes with no request before it falls asleep (default 5). |
 | `VD_SLEEP_IGNORED` | Things not meant for it before it falls asleep (default 3, counted since your last request). Things you tell it for a request that's coming don't count, up to 8. |
 | `VD_CLOSE_MIN` | Minutes asleep before the microphone turns off (default 0: it stays on, so its name wakes it however long it has slept). |
