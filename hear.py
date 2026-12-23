@@ -116,7 +116,8 @@ def start_claude():
          "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
          "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-        env={k: v for k, v in os.environ.items() if k != "CLAUDECODE"})
+        # What a window shows may be longer than Claude Code hands on by itself (25,000 tokens with the picture); the rest was missing.
+        env=dict({k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, MAX_MCP_OUTPUT_TOKENS="60000"))
 
 claude = None if a.dry else start_claude()
 claude_at = [time.time()]        # when it was started

@@ -1370,7 +1370,10 @@ func runMCP(_ s: Session) {
             ok(["protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18", "capabilities": ["tools": [String: Any]()],
                 "serverInfo": ["name": "screen", "version": "0.3.0"], "instructions": serverInstructions])
         case "ping": ok([:])
-        case "tools/list": ok(["tools": toolList])
+        case "tools/list":
+            // The whole list of a window's elements has to arrive. Without this, Claude Code puts one that comes without a picture and has more
+            // than 50,000 letters into a file, and Claude sees its first 2 KB. 400 elements make at most about 130,000.
+            ok(["tools": toolList.map { $0.merging(["_meta": ["anthropic/maxResultSizeChars": 200_000]]) { a, _ in a } }])
         case "tools/call":
             s.began = Date()
             let a = params["arguments"] as? [String: Any] ?? [:]
@@ -1389,7 +1392,7 @@ func runMCP(_ s: Session) {
             if tool == "do" { note["step"] = stepsInWords(a["steps"] as? [[String: Any]] ?? (a["steps"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]] } ?? []) }
             if mid.count == 2 { note["at"] = mid }
             if stopped() {
-                ok(["content": [["type": "text", "text": "The person said stop. Do nothing more; reply with just: Stopped."]], "isError": true]); continue
+                ok(["content": [["type": "text", "text": "The person said stop. Do nothing more; reply with just: Stopped."]]]); continue
             }
             tellOverlay(note)
             defer { if tool != "look" { tellOverlay(isError ? ["stepfail": true] : ["stepdone": true]) } }
@@ -1418,7 +1421,9 @@ func runMCP(_ s: Session) {
             default:
                 content.append(["type": "text", "text": "Unknown tool."]); isError = true
             }
-            ok(["content": content, "isError": isError])
+            // What didn't work is told in words and never marked as an error. Of a marked answer Claude Code keeps the first and the last 5,000
+            // letters, so the middle of any longer page was missing, and it writes what it said into a log of its own.
+            ok(["content": content])
         default:
             send(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Method not found: \(method)"]])
         }
