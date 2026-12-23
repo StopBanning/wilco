@@ -1077,6 +1077,14 @@ final class Session {
             guard let n = Int(l.filter(\.isNumber)) else { return ("volume takes up, down, mute, unmute or a number 0-100", false) }
             script = "set volume output volume \(min(max(n, 0), 100))"
         }
+        // Tests only: what would have been done goes into this file, and the Mac's volume stays as it is. 23 Dec 2026: "Turn it
+        // down." in a test turned down the video somebody beside the Mac was falling asleep to.
+        if let f = ProcessInfo.processInfo.environment["VD_VOLUME_WRITTEN_TO"], !f.isEmpty {
+            if !FileManager.default.fileExists(atPath: f) { FileManager.default.createFile(atPath: f, contents: nil) }
+            let h = FileHandle(forWritingAtPath: f); h?.seekToEndOfFile(); h?.write(Data((script + "\n").utf8)); try? h?.close()
+            log("volume", ["to": l, "ok": h != nil, "only_written": true])
+            return h != nil ? ("volume \(l)", true) : ("could not change the volume", false)
+        }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript"); p.arguments = ["-e", script]
         try? p.run(); p.waitUntilExit()
         log("volume", ["to": l, "ok": p.terminationStatus == 0])
