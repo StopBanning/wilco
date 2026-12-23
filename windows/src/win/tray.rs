@@ -56,6 +56,7 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const CHOICES: &[(&str, &str, &str, &[(&str, &str)])] = &[
     ("yes", "VD_YES", "Before it buys, sends or deletes", &[("", "Ask; a plain \u{201C}yes\u{201D} is enough"), ("named", "Ask; I say the action (\u{201C}yes, delete\u{201D})")]),
     ("confirmS", "VD_CONFIRM_S", "Wait for my answer", &[("25", "25 seconds"), ("15", "15 seconds"), ("45", "45 seconds"), ("90", "90 seconds")]),
+    ("stopKey", "VD_STOP_KEY", "Key that stops it", &[("", "Esc"), ("f13", "F13, for a switch or a spare key"), ("off", "No key")]),
     ("rate", "VD_RATE", "Speaking speed", &[("", "Normal"), ("150", "Slower"), ("230", "Faster")]),
     ("patience", "VD_PATIENCE", "Wait for the rest of a sentence", &[("2", "2 s"), ("1", "1 s"), ("3", "3 s"), ("5", "5 s")]),
     ("pause", "VD_PAUSE", "A pause this long ends what I said", &[("800", "0.8 s"), ("600", "0.6 s"), ("1200", "1.2 s"), ("1600", "1.6 s")]),
@@ -794,7 +795,12 @@ fn welcome() {
     let running = TRAY.with(|t| t.borrow().running);
     if needs.is_empty() && (any || !chosen.is_empty()) {
         let who = if any { "It may use any app except terminals and password managers".to_string() } else { format!("It may use: {}", chosen.join(", ")) };
-        let text = format!("{who}.\n\nChoose Start listening in Wilco's menu (the tick-w by the clock), then just talk. When you pause, what you said is sent. Say \u{201C}stop\u{201D} at any time. Anything that spends, sends or deletes waits for your yes.{}",
+        let key = match get_str(&m, "stopKey").as_str() {
+            "off" => "",
+            "f13" => ", or press F13",
+            _ => ", or press Esc",
+        };
+        let text = format!("{who}.\n\nChoose Start listening in Wilco's menu (the tick-w by the clock), then just talk. When you pause, what you said is sent. Say \u{201C}stop\u{201D} at any time{key}. Anything that spends, sends or deletes waits for your yes.{}",
             if running { "" } else { "\n\nStart listening now?" });
         let r = message("Wilco is ready", &text, if running { MB_OK } else { MB_YESNO });
         if r == IDYES && !running {

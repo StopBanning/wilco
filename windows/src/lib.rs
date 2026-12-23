@@ -14,6 +14,7 @@ pub mod pill;
 pub mod python;
 pub mod session;
 pub mod signals;
+pub mod stopkey;
 pub mod wav;
 pub mod words;
 

@@ -455,14 +455,14 @@ def speaker():
 threading.Thread(target=keep_going(speaker), daemon=True).start()
 
 # ---- the stop key (22 Dec): Esc, or the one chosen in the settings (VD_STOP_KEY; "off" for none). `vd stopkey` asks macOS
-# for that one key, and only while there is something to stop: it works, asks or talks. The rest of the time the key is the
-# front app's, as ever, and Wilco is told about no other key. Mac only for now. Without that helper all else works as before.
+# or Windows for that one key, and only while there is something to stop: it works, asks or talks. The rest of the time the
+# key is the front app's, as ever, and Wilco is told about no other key. Without that helper all else works as before.
 STOP_KEY = (os.environ.get("VD_STOP_KEY") or "esc").strip().lower()
 key_helper = [None]
 key_on = [False]
 
 def start_stop_key():
-    if plat.WINDOWS or STOP_KEY in ("off", "none", "no", "0", "-") or a.dry or a.feed:       # a recording: a test
+    if STOP_KEY in ("off", "none", "no", "0", "-") or a.dry or a.feed:       # a recording: a test
         return
     try:
         p = key_helper[0] = subprocess.Popen([a.vd or plat.exe(HERE, "vd"), "stopkey", "--key", STOP_KEY], stdin=subprocess.PIPE,
