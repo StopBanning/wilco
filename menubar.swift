@@ -937,9 +937,10 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if noLog { p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice }
         if !noLog && !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
         if !noLog, let fh = try? FileHandle(forWritingTo: logURL) {
-            fh.seekToEndOfFile()
+            // `write(contentsOf:)`, not `write`: on a full disk that one ended the app the moment it was told to listen.
+            _ = try? fh.seekToEnd()
             let why = back.map { " again, it ended by itself (\($0))" } ?? ""
-            fh.write("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".data(using: .utf8)!)
+            try? fh.write(contentsOf: Data("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".utf8))
             p.standardOutput = fh; p.standardError = fh
         }
         p.environment = env

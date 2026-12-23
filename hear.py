@@ -145,10 +145,9 @@ def tidy_app_log():
         mine = os.path.samestat(os.fstat(1), os.stat(p))
         with open(p, "r+", encoding="utf-8", errors="replace") as fh:
             runs = re.split(r"(?m)^(?=--- (?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \+0000|\d{9,}) start)", fh.read())[1:]
-            now = runs.pop() if mine and runs else ""        # this very run: the app has just written its first line
             kept = "".join(r if NO_WORDS_HERE in r else r.split("\n")[0] + "\n\n" for r in runs).splitlines(True)[-5000:]
             fh.seek(0)
-            fh.write("\n" + "".join(kept) + now)
+            fh.write("\n" + "".join(kept).rstrip("\n") + "\n")     # the last one is this very run, if the disk had room for its line
             fh.truncate()
         if mine:
             os.lseek(1, 0, os.SEEK_END)

@@ -302,7 +302,7 @@ final class Session {
         d["ms"] = Int(Date().timeIntervalSince1970 * 1000)
         if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
         guard let line = try? JSONSerialization.data(withJSONObject: d), let fh = FileHandle(forWritingAtPath: path) else { return }
-        fh.seekToEndOfFile(); fh.write(line); fh.write("\n".data(using: .utf8)!); fh.closeFile()
+        _ = try? fh.seekToEnd(); try? fh.write(contentsOf: line + Data("\n".utf8)); try? fh.close()      // a full disk ended the whole tool here
     }
     static func running(_ name: String) -> NSRunningApplication? {
         let n = name.lowercased()
@@ -1086,7 +1086,7 @@ final class Session {
         // down." in a test turned down the video somebody beside the Mac was falling asleep to.
         if let f = ProcessInfo.processInfo.environment["VD_VOLUME_WRITTEN_TO"], !f.isEmpty {
             if !FileManager.default.fileExists(atPath: f) { FileManager.default.createFile(atPath: f, contents: nil) }
-            let h = FileHandle(forWritingAtPath: f); h?.seekToEndOfFile(); h?.write(Data((script + "\n").utf8)); try? h?.close()
+            let h = FileHandle(forWritingAtPath: f); _ = try? h?.seekToEnd(); try? h?.write(contentsOf: Data((script + "\n").utf8)); try? h?.close()
             log("volume", ["to": l, "ok": h != nil, "only_written": true])
             return h != nil ? ("volume \(l)", true) : ("could not change the volume", false)
         }
