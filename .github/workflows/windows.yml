@@ -70,6 +70,10 @@ jobs:
         shell: pwsh
         run: windows/ci/smoke.ps1
 
+      - name: Wilco.exe and the pill on the runner's desktop
+        shell: pwsh
+        run: windows/ci/app.ps1
+
       # The download: everything a PC needs to run Wilco without Rust or Visual Studio. Only after every check above
       # passed (no always()), so a red build never becomes the download.
       - name: Package Wilco for Windows
