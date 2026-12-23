@@ -154,7 +154,8 @@ is still Wilco.
 - **No account, no analytics.** There is no Wilco server. A log of each request stays on your Mac: when, how long and what
   kind of step, never what was said (`VD_NO_LOG=1` turns it off). Versions up to 0.1.9 kept the words in it, too; the first
   start of 0.1.10 cleans that. Claude Code kept those talks as well, in `~/.claude/projects/`. It no longer does, and what is
-  there stays until you delete it.
+  there stays until you delete it. It still notes steps that failed, with the name of what wasn't found, in
+  `~/Library/Caches/claude-cli-nodejs/`. "Show what it heard" in Wilco's menu holds the last 200 lines, only while Wilco is open.
 
 ## What it costs
 
