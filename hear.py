@@ -214,8 +214,10 @@ def start_claude():
          "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
          "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-        # By itself Claude Code keeps the whole talk on this computer for 30 days, with what it saw.
-        env=dict({k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, CLAUDE_CODE_SKIP_PROMPT_HISTORY="1"))
+        # By itself Claude Code keeps the whole talk on this computer, with a picture of every window it saw. And what a window
+        # shows may be longer than it hands on (25,000 tokens with the picture); the rest was missing.
+        env=dict({k: v for k, v in os.environ.items() if k != "CLAUDECODE"},
+                 CLAUDE_CODE_SKIP_PROMPT_HISTORY="1", MAX_MCP_OUTPUT_TOKENS="60000"))
 
 claude = None if a.dry else start_claude()
 claude_at = [time.time()]        # when it was started
