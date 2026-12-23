@@ -166,6 +166,7 @@ STOP_FILE = os.path.join(plat.run_dir(), "vd-stop-" + a.overlay_id) if a.overlay
 # old one (typing a page, waiting): they go by this too, so what was begun before a stop stays stopped (22 Dec).
 STOP_MARK = os.path.join(plat.run_dir(), "vd-stopped-" + a.overlay_id) if a.overlay_id else None
 stop_seen = [False]
+said_stop = [False]              # the person has said it. stop_seen is also set by Wilco's own stops: Claude ended, or can't be reached
 
 # 22 Dec: only "stop" and a few like it counted. "Please stop." and "Stop, stop, stop." went to the agent as something
 # said, and it worked on for seconds. Now the small words and repeats that people put around it don't matter. It is still
@@ -218,7 +219,7 @@ def remove(f):
         pass
 
 def clear_stop():
-    stop_seen[0] = False
+    stop_seen[0] = said_stop[0] = False
     remove(STOP_FILE)
 
 def forget_stop():
@@ -242,8 +243,10 @@ def interrupt():
 def stop_now(why):
     """Nothing more is pressed (the screen tool checks the stop file before every step) and the agent's turn is
     interrupted, the way Claude Code's own Esc does it."""
+    said_stop[0] = True
     halt(why)
     hush()
+    agent_asked[0] = 0.0                    # an "Okay." to somebody in the room is no answer to what it had asked before
     while not words.empty():
         try:
             words.get_nowait()
@@ -482,7 +485,7 @@ def read_stop_key(p):
 def key_pressed():
     """It may come just as the work ends: then there is nothing to do, and it does nothing."""
     if busy.is_set() or confirm[0] is not None:
-        if not stop_seen[0]:                    # pressed again while it is stopping
+        if not said_stop[0]:                    # pressed again while it is stopping
             stop_now("key")
     elif talks():
         be_quiet("key")
@@ -552,18 +555,35 @@ def answer_confirm(ans, text):
     log(event="confirm_answer", answer=ans, text=text)
     out("> " + text + {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
 
+def button_pressed():
+    """The pill's stop button writes "button" into the stop file, also when a stop of Wilco's own is in there already."""
+    if not STOP_FILE or said_stop[0]:
+        return False
+    try:
+        with open(STOP_FILE) as f:
+            return f.read() == "button" or not stop_seen[0]
+    except OSError:
+        return False
+
+def button_done():
+    """Seen. A stop of Wilco's own stands until the next request."""
+    if stop_seen[0]:
+        open(STOP_FILE, "w").write("Wilco")
+    else:
+        clear_stop()
+
 def watch_stop():
     while True:
         time.sleep(0.1)
         arm_stop_key()
-        if STOP_FILE and not stop_seen[0] and os.path.exists(STOP_FILE):
+        if button_pressed():
             if busy.is_set() or confirm[0]:
                 stop_now("button")
             elif talks():
-                clear_stop()
+                button_done()
                 be_quiet("button")
             else:                                           # nothing running: the button puts the listening to sleep
-                clear_stop()
+                button_done()
                 log(event="stop_button_idle")
                 fall_asleep("stop button")
         c = None
