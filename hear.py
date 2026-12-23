@@ -667,7 +667,7 @@ def keep_state(gone=False):
                 return
             with open(STATE_FILE + ".new", "w") as f:
                 f.write("paused" if not listening.is_set() else "asleep" if asleep.is_set() else "listening")
-            os.replace(STATE_FILE + ".new", STATE_FILE)
+            plat.replace(STATE_FILE + ".new", STATE_FILE)
         except OSError:
             pass
 
