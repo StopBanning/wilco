@@ -27,6 +27,9 @@ let home: String = {
     try? fm.createDirectory(atPath: h, withIntermediateDirectories: true)
     return h
 }()
+/// "Show what it heard": the last lines with their words, for the person, as long as Wilco is open. wilco.log, which stays,
+/// only counts words.
+let heardFile = home + "/run/what-it-heard.log"
 let userHome = NSHomeDirectory()
 
 func firstExisting(_ paths: [String]) -> String? { paths.first { fm.isExecutableFile(atPath: $0) } }
@@ -628,6 +631,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         clearStalePermissions()
+        try? fm.removeItem(atPath: heardFile)        // left by a Wilco that was killed, or by a Mac that was switched off
         item.button?.image = markIcon(filled: false)
         item.button?.toolTip = "Wilco"
         let menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
@@ -748,7 +752,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         listens.state = listensWhenOpened ? .on : .off; listens.isEnabled = login.isEnabled
         add(menu, "Settings…", #selector(showSettings), key: ",")
         add(menu, "Setup…", #selector(welcome))
-        add(menu, "Show what it heard (log)", #selector(openLog))
+        add(menu, "Show what it heard", #selector(openHeard))
         menu.addItem(.separator())
         add(menu, "Quit Wilco", #selector(quit), key: "q")
     }
@@ -889,10 +893,12 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         listensWhenOpened.toggle()
         if listensWhenOpened && SMAppService.mainApp.status != .enabled { toggleLogin() }
     }
-    @objc func openLog() {
-        let f = home + "/wilco.log"
-        if !fm.fileExists(atPath: f) { fm.createFile(atPath: f, contents: nil) }
-        NSWorkspace.shared.open(URL(fileURLWithPath: f))
+    @objc func openHeard() {
+        if !fm.fileExists(atPath: heardFile) {
+            try? fm.createDirectory(atPath: home + "/run", withIntermediateDirectories: true)
+            fm.createFile(atPath: heardFile, contents: Data("What Wilco hears is written here while it is open, and deleted when you quit it.\n".utf8))
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: heardFile))
     }
 
     // ---- listening
@@ -920,16 +926,17 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let extra = [claudePath().map { ($0 as NSString).deletingLastPathComponent }, "/opt/homebrew/bin", "/usr/local/bin"].compactMap { $0 }
         env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
         env["VD_LISTEN"] = "1"; env["VD_LISTEN_NOW"] = back == "paused" ? "0" : "1"; env["VD_HOME"] = home; env["VD_ID"] = overlayId
-        env["VD_CAME_BACK"] = back
+        env["VD_CAME_BACK"] = back; env["VD_HEARD"] = heardFile
         env["VD_MODEL"] = model
         if let v = voice { if v == "-" { env["VD_SPEAK"] = "0" } else { env["VD_VOICE"] = v } }
         for (k, e) in settingEnv { if let v = defaults.string(forKey: k), !v.isEmpty { env[e] = v } }
         for (k, e) in settingFlags where defaults.object(forKey: k) as? Bool == false { env[e] = "0" }
         if anyApp { env["VD_ANY"] = "1" }
         env.removeValue(forKey: "CLAUDECODE")
-        let logURL = URL(fileURLWithPath: home + "/wilco.log")
-        if !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
-        if let fh = try? FileHandle(forWritingTo: logURL) {
+        let logURL = URL(fileURLWithPath: home + "/wilco.log"), noLog = env["VD_NO_LOG"] == "1"
+        if noLog { p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice }
+        if !noLog && !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
+        if !noLog, let fh = try? FileHandle(forWritingTo: logURL) {
             fh.seekToEndOfFile()
             let why = back.map { " again, it ended by itself (\($0))" } ?? ""
             fh.write("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".data(using: .utf8)!)
@@ -942,7 +949,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func stop() { opener.end(); runner.stop() }
     func restartIfRunning() { runner.restart() }
     @objc func quit() { opener.end(); runner.quit(); NSApp.terminate(nil) }
-    func applicationWillTerminate(_ n: Notification) { runner.quit(wait: false) }
+    func applicationWillTerminate(_ n: Notification) { runner.quit(wait: false); try? fm.removeItem(atPath: heardFile) }
 }
 
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {

@@ -138,11 +138,17 @@ function Whole([string]$python, [string]$name, [bool]$aloud = $false) {
     Check ($r -match 'the person said stop') "the person's Esc does ($took s)"
     Check ([bool](Noted 'claude: interrupted' 3 2)) 'and interrupts Claude Code too'
 
+    # What stays on the PC: while Wilco is open, only the menu's own file has the words; afterwards nothing has.
+    function With-Words { @(Get-ChildItem "$env:APPDATA\Wilco" -Recurse -File | Where-Object { Select-String -LiteralPath $_.FullName -SimpleMatch 'Press return for me', 'Keep going for me' -Quiet } | ForEach-Object Name) }
+    $while = With-Words
+    Check ("$while" -eq 'what-it-heard.log') "while it is open, 'Show what it heard' has the words, and no other file: $while"
     $tray = [Win]::Top() | Where-Object { $_.Class -eq 'WilcoTray' -and $_.Pid -eq $w.Id } | Select-Object -First 1
     if ($tray) { $null = [Win]::PostMessageW($tray.H, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }     # WM_CLOSE
     Check ($w.WaitForExit(8000)) 'Wilco closes'
     $none = WaitFor { (Running).Count -eq 0 } 10
     Check ([bool]$none) "and everything it had started ends with it$(if (-not $none) { ': ' + ((Running | ForEach-Object Name) -join ', ') })"
+    $after = With-Words
+    Check ($after.Count -eq 0 -and (Test-Path "$env:APPDATA\Wilco\wilco.log")) "closed, no file of Wilco's holds a word of the talk: $after"
     Notes | Where-Object { $_ -match 'not there' } | ForEach-Object { Say "      $_" }
 }
 

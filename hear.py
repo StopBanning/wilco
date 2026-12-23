@@ -67,9 +67,35 @@ for f in os.listdir(SPOOL):                      # pieces left by a run that was
     if f.endswith(".wav"):
         os.remove(os.path.join(SPOOL, f))
 
-def out(s):
-    if not a.quiet:
-        print(s, flush=True)
+# What is printed is for somebody who looks at a Terminal. The app writes it into wilco.log, which stays: there the words are only
+# counted. With their words the last 200 lines are in VD_HEARD, "Show what it heard" in the app's menu; the app deletes that file
+# when it opens and when it quits.
+SHOWS_WORDS = KEEP_WORDS or sys.stdout.isatty()
+HEARD = None if NO_LOG else os.environ.get("VD_HEARD")
+NO_WORDS_HERE = "(this log counts words, it doesn't keep them)"
+out_lock = threading.Lock()
+
+def out(s, words="", end=""):
+    """A line to read. `words` is what somebody said, what the AI answered or what is on the screen; the rest is Wilco's own."""
+    if a.quiet:
+        return
+    with out_lock:
+        try:
+            print(s + (words if SHOWS_WORDS or not words else "(%d words)" % len(words.split())) + end, flush=True)
+        except OSError:                                      # a full disk
+            pass
+        to_the_menu(s + words + end)
+
+def to_the_menu(line):
+    if HEARD:
+        try:
+            with open(HEARD, "r+", encoding="utf-8", errors="replace") as fh:      # it never makes one: the app has deleted it when it quits
+                lines = (fh.read() + line + "\n").splitlines(True)[-200:]
+                fh.seek(0)
+                fh.writelines(lines)
+                fh.truncate()
+        except OSError:
+            pass
 
 OWN_WORDS = {"event", "source", "how", "by", "where", "was", "answer", "code", "usage", "tool", "dir", "role"}
 OWN_REASONS = {"stop", "quiet", "asleep", "awake", "mic_closed", "mic_reopened", "leads"}
@@ -111,8 +137,38 @@ def tidy_logs():
         except OSError:                                      # there is none
             pass
 
+def tidy_app_log():
+    """wilco.log, too: up to 0.1.9 all that was said and answered stayed in there. Of those runs only the line with the start is
+    kept. It is rewritten in its place, because the app and this program go on writing into it."""
+    p = os.path.join(os.path.dirname(RUN), "wilco.log")
+    try:
+        mine = os.path.samestat(os.fstat(1), os.stat(p))
+        with open(p, "r+", encoding="utf-8", errors="replace") as fh:
+            runs = re.split(r"(?m)^(?=--- (?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \+0000|\d{9,}) start)", fh.read())[1:]
+            now = runs.pop() if mine and runs else ""        # this very run: the app has just written its first line
+            kept = "".join(r if NO_WORDS_HERE in r else r.split("\n")[0] + "\n\n" for r in runs).splitlines(True)[-5000:]
+            fh.seek(0)
+            fh.write("\n" + "".join(kept) + now)
+            fh.truncate()
+        if mine:
+            os.lseek(1, 0, os.SEEK_END)
+    except OSError:                                          # there is none
+        pass
+
 if LIVE and not KEEP_WORDS:
     tidy_logs()
+    tidy_app_log()
+if not SHOWS_WORDS:
+    try:
+        print(NO_WORDS_HERE, flush=True)
+    except OSError:
+        pass
+if HEARD:
+    try:
+        open(HEARD, "a").close()
+    except OSError:
+        pass
+    to_the_menu(time.strftime("--- %Y-%m-%d %H:%M"))
 
 pill_q = queue.Queue()
 
@@ -446,7 +502,7 @@ def keep_going(fn):
                 return
             except Exception as e:
                 log(event="error", where=fn.__name__, why=repr(e)[:300])
-                out("  (" + fn.__name__ + ": " + repr(e)[:120] + "; carrying on)")
+                out("  (%s: %s: " % (fn.__name__, type(e).__name__), str(e)[:120], "; carrying on)")
                 time.sleep(0.2)
     return run
 
@@ -657,7 +713,7 @@ def answer_confirm(ans, text):
     plat.replace(tmp, ANSWER_FILE)
     confirm[0] = None
     log(event="confirm_answer", answer=ans, text=text)
-    out("> " + text + {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
+    out("> ", text, {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
 
 def button_pressed():
     """The pill's stop button writes "button" into the stop file, also when a stop of Wilco's own is in there already."""
@@ -705,7 +761,7 @@ def watch_stop():
                 earcon("needs")
                 if not has_filter[0] and noise_lately(60) >= 2:
                     name_the_action(c, aloud=False)             # a small "yes" won't do: said and shown from the start
-                out("  " + c.get("question", "") + " (" + (c.get("hint") or "Say yes or no.").lower().rstrip(".") + ")")
+                out("  ", c.get("question", "") + " (" + (c.get("hint") or "Say yes or no.").lower().rstrip(".") + ")")
                 speak(c.get("question", "") + " " + (c.get("hint") or "Say yes or no."))
         elif not c and confirm[0]:
             log(event="confirm_closed")                     # answered on screen, timed out, or stopped
@@ -730,7 +786,7 @@ def ask(text, source):
     sent_at[n] = time.time()
     log(event="sent", n=n, text=text, source=source, busy=busy.is_set())
     if claude is None:
-        out("> would send: " + text)
+        out("> would send: ", text)
         return
     if not send_ask(text, words):
         told_down[0] = True
@@ -796,7 +852,7 @@ def read_answers(proc):
                 busy_now()
             if said and said not in ("-", "…", "..."):
                 agent_asked[0] = time.time() if said.rstrip().endswith("?") else 0.0
-                out("  " + said)
+                out("  ", said)
                 more_to_read[0] = reading[0] and said.rstrip().endswith("?")
                 if not stop_seen[0]:
                     speak(said, whole=reading[0])
@@ -1657,7 +1713,7 @@ def handle_words():
             if teach_left[0]:
                 speak("Again, please."); continue
             kept = save_heard_as(taught)
-            out("(learned how you say %s: %s)" % (NAME, ", ".join([NAME] + kept)))
+            out("(learned how you say %s: " % NAME, ", ".join([NAME] + kept), ")")
             speak("Thanks. Now I know how you say my name.")
             pill(state="ready", status="Listening")
             continue
@@ -1690,7 +1746,7 @@ def handle_words():
                 continue
             log(event="confirm_unclear", text=text, means=ans)
             if ans != "moved":
-                out("> " + text + "   (waiting for a yes or no)")
+                out("> ", text, "   (waiting for a yes or no)")
                 if ans != "wait":                        # "Let me think.": it waits in silence
                     speak((c.get("question", "") + " " if ans == "again" else "") + (c.get("hint") or "Say yes or no."))
                 continue
@@ -1704,7 +1760,7 @@ def handle_words():
                 pill(state="ready", status="Listening")
             continue
         if stops:
-            out("> " + text)
+            out("> ", text)
             stop_now("voice")
             continue
         if ends_listening(text):
@@ -1714,7 +1770,7 @@ def handle_words():
             out("Hanging up.")
             pill(state="ready", status="Ended")
             finish()
-        out("> " + text)
+        out("> ", text)
         own = OWN_CLICK.fullmatch(low)
         if own and HUMAN_CHECK.search(own.group(1)):
             run_own_click(own.group(1), text)
@@ -1794,7 +1850,7 @@ def run_own_click(label, text):
         speak("Clicked it.")
         pill(state="ready", status="Clicked it")
     else:
-        out("  " + said)
+        out("  ", said)
         speak("I couldn't find that box. Say the words on it, like: click I am human.")
         pill(state="ready", status="Box not found")
 
@@ -1807,7 +1863,7 @@ def run_instant(hit, text):
     quick = instant.answer(text) if said is None or app is None else None
     if quick is not None:
         log(event="instant_answer", text=text, said="It's " + quick, ms=round((time.time() - t0) * 1000))
-        out("  It's " + quick + "  (instant)")
+        out("  ", "It's " + quick, "  (instant)")
         speak("It's " + quick + ".")
         pill(state="ready", status="It's " + quick)
     if app is None:                                             # nothing shared to show it in: the answer is all
@@ -1833,12 +1889,12 @@ def run_instant(hit, text):
         said = ("It's " + m.group(1)) if m else "Done"
         if quick is not None and m and m.group(1) != quick:      # never expected; say so if it happens
             log(event="instant_mismatch", text=text, mine=quick, calculator=m.group(1))
-            out("  (Calculator shows " + m.group(1) + ")")
+            out("  (Calculator shows ", m.group(1), ")")
     done_here.append(f'{said.lower() if said[0].isupper() and not said.startswith("It") else said} in {app} ("{text}")')
     log(event="instant", text=text, app=app, said=said, ms=ms)
     last_instant[0] = (time.time(), hit)
     if quick is None:
-        out("  " + said + "  (instant)")
+        out("  ", said, "  (instant)")
         speak(said + ("" if said.endswith(".") else "."))
         pill(state="ready", status=said)
     return True
