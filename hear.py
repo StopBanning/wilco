@@ -644,6 +644,7 @@ def read_claude():
         claude_ended()
 
 def read_answers(proc):
+    signed_out = False
     for line in proc.stdout:
         last_out[0] = time.time()
         try:
@@ -654,6 +655,8 @@ def read_answers(proc):
             last_step[0] = time.time()
         if m.get("type") == "user":              # a tool has answered: something was looked at, or done
             stepped[0] = True
+        if m.get("error") == "authentication_failed":        # nobody signed in, or expired, or taken back: each has its own words
+            signed_out = True
         if m.get("subtype") == "api_retry":      # no status: it got no answer at all; a status: the service has a problem
             once = m.get("attempt") == 1 and line_known[0]       # a hiccup, unless the look finds nobody there either
             retry_at[0] = 0.0 if m.get("error_status") or once else time.time()
@@ -668,11 +671,12 @@ def read_answers(proc):
             log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
             if m.get("is_error") and not stop_seen[0]:
-                said = plain_error(m, said, asked)
+                said = plain_error(m, said, asked, signed_out)
             elif not m.get("is_error"):
                 answered_once[0] = True
                 if away.is_set():
                     claude_is_back(answered=True)
+            signed_out = False
             if said in ("-", "…", "...", ""):
                 if not stop_seen[0]:
                     # "-": not for it. "...": maybe the start of a request ("Rent is 1,450." ... "What's the total?"), so it
@@ -989,12 +993,12 @@ def dropped_note():
     return ("(You could not be reached just before this, and the person was told that \u201c" + dropped[0][-300:] + "\u201d was "
             "dropped. Some of it may already be done, so look first, and only do it if they ask for it again.)\n")
 
-def plain_error(m, said, asked):
+def plain_error(m, said, asked, signed_out):
     """An error in words that can be said aloud. What Claude Code says in words of its own (the plan's limit is reached)
-    stays as it is, but not its "Not logged in", which goes on about /login and a terminal (23 Dec)."""
+    stays as it is, but not its words for a sign-in, which go on about OAuth, /login and a terminal (23 Dec)."""
     if "abort" in str(m.get("terminal_reason")):      # stopped: whoever stopped it has said so
         return ""
-    signed_out = m.get("api_error") == "no_credential" or said.startswith("Not logged in")
+    signed_out = signed_out or "/login" in said
     if said and "API Error" not in said and not signed_out:
         return said
     dropped[0] = asked
