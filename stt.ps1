@@ -74,14 +74,18 @@ while ($true) {
         $id = $req.id
         if ($req.cmd -ne 'transcribe') { Say-Line @{ id = $id; error = "unknown cmd $($req.cmd)" }; continue }
         $engine.SetInputToWaveFile($req.path)
-        $parts = @(); $sure = @()
+        $parts = @(); $sure = @(); $stops = $false
         # A piece can hold more than one phrase: read until the file ends. Then the recognizer has no input any more, and
         # Recognize says so with an error (22 Dec: that error threw away the words of every piece). Nothing back for one
         # phrase means that it understood nothing there; the next one may still come.
         for ($n = 0; $n -lt 50; $n++) {
             try { $r = $engine.Recognize() } catch { if ($n -gt 0) { break }; throw }
             if ($r -and $r.Text) {
-                $parts += $(if ($r.Grammar.Name -eq 'own' -and $r.Text -like '* stop') { 'stop' } else { $r.Text })
+                $own = $r.Grammar.Name -eq 'own'
+                # "Stop, please" came out as "Stop" and "east", and it was 0.19 sure of that one (23 Dec). A stop counts more.
+                if ($stops -and -not $own -and $r.Confidence -lt 0.3) { $sure += ('left out {0:N2}' -f $r.Confidence); continue }
+                $stops = $own -and $r.Text -match 'stop|cancel|never mind|forget it|hold on'
+                $parts += $(if ($own -and $r.Text -like '* stop') { 'stop' } else { $r.Text })
                 $sure += ('{0} {1:N2}' -f $r.Grammar.Name, $r.Confidence).Trim()
             }
         }

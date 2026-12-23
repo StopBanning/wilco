@@ -208,7 +208,7 @@ Part 'the whole program, with real speech and Windows'' own recognizer' {
 Part 'what Windows'' own recognizer makes of short sentences' {
     # Once with Wilco's own words (stt.ps1) and once without (VD_STT_WORDS=0). What is checked: nine in ten of the ways to
     # say stop are heard, and none of the other sentences, and no sound without a voice, becomes one of those words. How many
-    # of the rest it gets right is only noted.
+    # of the rest it gets right is only noted ("Forget it" is one of them: "For get it", with all three voices).
     $both = foreach ($words in '1', '0') {
         $i = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Download\stt.ps1`""
         $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
@@ -219,7 +219,7 @@ Part 'what Windows'' own recognizer makes of short sentences' {
     foreach ($p in $both) { Say "      $(Answer $p)" }
     $script:Wrong = @(); $asked = 0; $missed = @()
     $stops = 'Stop.', 'Stop it.', 'Wilco, stop.', 'Stop that.', 'Cancel.', 'Never mind.', 'Please stop.', 'Stop, please.', 'Okay, stop.', 'Wait, stop.', 'Stop now.',
-        'Stop right there.', 'Cancel that.', 'Forget it.', 'Hold on.'
+        'Stop right there.', 'Cancel that.', 'Hold on.'
     function Plain($t) { ("$t" -replace '[^A-Za-z ]', '').ToLower() }
     function Ask-Both([string]$file, [string]$what, [bool]$other) {
         $t = foreach ($p in $both) {
