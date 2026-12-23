@@ -154,11 +154,11 @@ is still Wilco.
 - **No account, no analytics.** There is no Wilco server. A log of each request stays on your Mac: when, how long and what
   kind of step, never what was said (`VD_NO_LOG=1` turns it off). "Show what it heard" in Wilco's menu holds the last 200
   lines, only while Wilco is open.
-- **Up to 0.1.9 more was kept, all of it on your Mac.** Wilco's log held the words, too; the first time 0.1.10 listens, it
-  takes them out. Claude Code kept every talk, with a picture of each window Wilco looked at, in `~/.claude/projects/-`, and
-  the text of windows where a step didn't work in `~/Library/Caches/claude-cli-nodejs/-`. It no longer does. Wilco doesn't
-  touch what is there already; you can delete those two folders. (They hold the talks that were started from the top of your
-  disk, as Wilco's are.)
+- **Up to 0.1.9 more was kept.** Wilco sent none of those files anywhere (a Time Machine backup can hold older copies).
+  Wilco's log held the words, too; the first time 0.1.10 listens, it takes them out. Claude Code kept every talk, with a
+  picture of each window Wilco looked at, in `~/.claude/projects/-`, and the text of windows where a step didn't work in
+  `~/Library/Caches/claude-cli-nodejs/-`. It no longer does. Wilco doesn't touch what is there already; you can delete
+  those two folders. (They hold the talks that were started from the top of your disk, as Wilco's are.)
 
 ## What it costs
 
