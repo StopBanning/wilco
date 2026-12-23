@@ -51,6 +51,33 @@ func claudeSignedIn() -> Bool {
     return ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["loggedIn"] as? Bool ?? false
 }
 var translocated: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
+/// One Wilco at a time: a second one would answer the same voice. `all`: also one that doesn't listen, for its app was just
+/// moved to the Trash. It is asked to quit, and ended when it is still there after five seconds. Tells how it was, as
+/// `Runner.start` wants it: whoever has nothing but their voice must not be left with a new Wilco that doesn't listen.
+@discardableResult func endOtherWilcos(all: Bool) -> String? {
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "-").filter { $0.processIdentifier != getpid() }
+    let how = others.map { howItListens($0.processIdentifier) }
+    var left = zip(others, how).filter { all || $1 != nil }.map(\.0)
+    left.forEach { $0.terminate() }
+    let until = Date() + 5
+    while true {
+        left = left.filter { !$0.isTerminated }
+        if left.isEmpty || Date() > until { break }
+        RunLoop.current.run(until: Date() + 0.1)
+    }
+    left.forEach { $0.forceTerminate() }
+    return how.compactMap { $0 }.first
+}
+/// Nil when that Wilco doesn't listen. Its microphone helper runs just while it does, or waits for its name; since 0.1.9 a file
+/// tells the two apart.
+func howItListens(_ wilco: pid_t) -> String? {
+    let p = Process(), out = Pipe(); p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-axo", "pid=,ppid=,comm="]; p.standardOutput = out
+    guard (try? p.run()) != nil else { return nil }
+    let all = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").map { $0.split(separator: " ", maxSplits: 2) }.filter { $0.count == 3 }
+    let listener = all.filter { pid_t($0[1]) == wilco }.map { $0[0] }
+    guard all.contains(where: { listener.contains($0[1]) && $0[2].hasSuffix("/ears") }) else { return nil }
+    return (try? String(contentsOfFile: NSTemporaryDirectory() + "wilco-state-wilco\(wilco)", encoding: .utf8)) == "asleep" ? "asleep" : "quiet"
+}
 /// /usr/bin/python3 is only a stand-in until Apple's command line tools are installed.
 func pythonReady() -> Bool {
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["-p"]
@@ -262,14 +289,22 @@ final class Setup: ObservableObject {
         }
     }
     func openPane(_ pane: String) { openPrivacyPane(pane) }
+    private var moving = false
     func moveToApplications() {
-        let dest = "/Applications/Wilco.app"
+        if moving { return }
+        moving = true; defer { moving = false }
+        let dest = "/Applications/Wilco.app", fresh = dest + ".new"
         do {
+            // The copy first: when it fails (a full disk), the Wilco that is there stays, and goes on listening.
+            try? fm.removeItem(atPath: fresh)
+            try fm.copyItem(atPath: Bundle.main.bundlePath, toPath: fresh)
             if fm.fileExists(atPath: dest) { try fm.trashItem(at: URL(fileURLWithPath: dest), resultingItemURL: nil) }
-            try fm.copyItem(atPath: Bundle.main.bundlePath, toPath: dest)
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-n", dest]; try p.run()
+            try fm.moveItem(atPath: fresh, toPath: dest)
+            let goOn = endOtherWilcos(all: true).map { ["--args", "-goOn", $0] } ?? []
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-n", dest] + goOn; try p.run()
             NSApp.terminate(nil)
         } catch {
+            try? fm.removeItem(atPath: fresh)
             let a = NSAlert(); a.messageText = "Drag Wilco into Applications"
             a.informativeText = "Wilco could not move itself (\(error.localizedDescription)). In Finder, drag Wilco into the Applications folder, then open it from there."
             a.runModal()
@@ -647,10 +682,11 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defaults.set(true, forKey: "setUp")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.welcome() }
         }
-        opener.wanted = { listensWhenOpened && !translocated }      // that copy has to move to Applications first
+        let goOn = defaults.string(forKey: "goOn")                  // an older Wilco listened until this one took its place
+        opener.wanted = { (listensWhenOpened || goOn != nil) && !translocated }      // that copy has to move to Applications first
         opener.alone = { NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").count < 2 }
         opener.missing = { [unowned self] in self.toListen(self.missing()) }
-        opener.start = { [unowned self] in self.setupWindow?.close(); return self.runner.start() == nil }
+        opener.start = { [unowned self] in self.setupWindow?.close(); return self.runner.start(goOn) == nil }
         opener.say = { if voice != "-" { sayAloud($0) } }
         opener.begin(toListen(needs))
     }
@@ -906,6 +942,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             a.runModal(); item.button?.performClick(nil); return
         }
         opener.end()
+        endOtherWilcos(all: false)
         if let error = runner.start() {
             let a = NSAlert(); a.messageText = "Wilco could not start"; a.informativeText = error.localizedDescription; a.runModal()
         }
@@ -931,7 +968,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
         if let fh = try? FileHandle(forWritingTo: logURL) {
             fh.seekToEndOfFile()
-            let why = back.map { " again, it ended by itself (\($0))" } ?? ""
+            let why = back.map { " again (\($0))" } ?? ""
             fh.write("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".data(using: .utf8)!)
             p.standardOutput = fh; p.standardError = fh
         }

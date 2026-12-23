@@ -116,7 +116,8 @@ def start_claude():
          "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
          "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-        env={k: v for k, v in os.environ.items() if k != "CLAUDECODE"})
+        # What a window shows may be longer than Claude Code hands on by itself (25,000 tokens with the picture); the rest was missing.
+        env=dict({k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, MAX_MCP_OUTPUT_TOKENS="60000"))
 
 claude = None if a.dry else start_claude()
 claude_at = [time.time()]        # when it was started
@@ -524,7 +525,8 @@ CONFIRM_FILE = os.path.join(plat.run_dir(), "vd-confirm-" + a.overlay_id) if a.o
 ANSWER_FILE = os.path.join(plat.run_dir(), "vd-answer-" + a.overlay_id) if a.overlay_id else None
 confirm = [None]                     # the question waiting for an answer: {"nonce", "question"}
 YES = {"yes", "yeah", "yep", "yup", "yes please", "yes do it", "yes go ahead", "do it", "go ahead", "go for it", "sure",
-       "okay", "ok", "yes okay", "confirm", "yes confirm", "press it", "yes press it", "correct", "that's right", "yes yes"}
+       "okay", "ok", "yes okay", "confirm", "yes confirm", "press it", "yes press it", "correct", "that's right", "sure thing",
+       "yes yes"}
 NO_START = {"no", "nope", "nah", "don't", "dont", "stop", "cancel", "wait", "never", "not"}
 
 YES_NAMED = os.environ.get("VD_YES") == "named"     # the yes must name the action: "yes, delete"
@@ -540,18 +542,21 @@ SMALL = {"to", "in", "on", "for", "from", "with", "and", "or", "of", "by", "at",
 # A yes in other words, and what may stand beside a yes or a no without saying more (23 Dec: "Yes, please do it." and "Go
 # ahead, please." were taken for new requests, and Wilco asked the same thing once more). "Okay" and "sure" alone count, see
 # YES. "Of course", "absolutely" and "please do" alone don't: a slow speaker's "not" may still come.
-CLEAR_YES = re.compile(r"(?<![\w'])(?:yes|yeah|yep|yup|correct|confirm(?:ed)?|that's right|go for it|press it|(?:let's )?do (?:it|that)|"
-                       r"go ahead)(?![\w'])")
-BESIDE = re.compile(r"(?<![\w'])(?:absolutely|definitely|certainly|of course|please do|"
-                    r"(?:that's|that is|it's|it is) (?:fine|okay|ok|good|great|right|correct|al(?:l ?)?right)|"
+CLEAR_YES = re.compile(r"(?<![\w'])(?:yes|yeah|yep|yup|(?:(?:that's|that is) )?correct|confirm(?:ed)?|(?:that's|that is) right|go for it|press it|"
+                       r"(?:let's )?do (?:it|that|so)|go (?:right )?ahead)(?![\w'])")
+BESIDE = re.compile(r"(?<![\w'])(?:absolutely|definitely|certainly|exactly|indeed|of course|please do|actually|by all means|be my guest|"
+                    r"very (?:well|much(?: so)?)|sir|ma'am|hell|(?:(?:that|it) )?works(?: for me)?|(?:that's|that is) (?:it|the one|what i (?:want|mean|meant|said))|"
+                    r"(?:(?:that's|that is|it's|it is|(?:that|it) would be|(?:(?:that|it|all|everything) )?(?:sounds|looks)(?: like)?|all|very) )?(?:an? )?"
+                    r"(?:fine|okay|ok|good|great|right|correct|al(?:l ?)?right|perfect|excellent|wonderful|lovely|nice|cool)(?: idea)?(?: (?:by|to|with) me)?|"
+                    r"i(?:'m| am) (?:fine|okay|ok|good|happy) with (?:it|that|this)|i(?:'d| would) (?:appreciate (?:it|that)|love to)|"
                     r"i(?:'m| am) sure|i(?: want| would like|'d like)(?: you)?(?: (?:it|that|to))?|i (?:agree|do|would)|you (?:can|may)|"
                     r"okay|ok|sure|al(?:l ?)?right|right now|right|please|just|well|oh|so|then|and|now|i mean|i said|let's go|continue|proceed|"
                     r"carry on|make it so|thanks|thank you(?: (?:so|very) much)?)(?![\w'])")
 # "Yes, and": there is more to come. And "Okay, now" is how a request begins.
-GOES_ON = re.compile(r".*\b(?:and(?: then| now)?|so|just|well|oh|let's|i mean|i said)|(?:(?:yes|yeah|yep|yup|okay|ok|sure|correct|oh|well) )+(?:now|then)")
+GOES_ON = re.compile(r".*\b(?:and(?: then| now)?|(?<!do )(?<!much )so|just|(?<!very )well|oh|let's|(?<!what )i (?:mean|said)|actually|(?:want|like)(?: you)? to)|(?:(?:yes|yeah|yep|yup|okay|ok|sure|correct|oh|well) )+(?:now|then)")
 UNSURE = re.compile(r"(?<![\w'])(?:i(?:'m| am) not sure|not sure|i don't know|(?:i have )?no idea|i (?:guess|think|suppose)(?: so)?)(?![\w'])")
 NO_SAID = re.compile(r"(?:(?:oh|well|please|of course|absolutely|definitely|certainly|god|hell|sorry|so|and|but|okay|ok|right|al(?:l ?)?right|i said|"
-                     r"i mean|i'd|i would|i|better|rather|probably|maybe) )*(?:no|nope|nah|don't|dont|do not|stop|cancel|wait|never|not)(?= |$)")
+                     r"i mean|i'd|i would|i|better|rather|probably|maybe|sounds good) )*(no|nope|nah|don't|dont|do not|stop|cancel|wait|never|not)(?= |$)")
 NO_REST = re.compile(r"(?<![\w'])(?:no|nope|nah|stop|cancel|wait|never|not|yet|today|way|at all|leave it|forget it|rather|better|maybe|probably|"
                      r"i|i'd|sorry|god|hell|it|that|this|them|one)(?![\w'])")
 SAY_AGAIN = re.compile(r"(?:(?:sorry|wait|okay|please|can you|could you|would you) )*(?:say (?:(?:that|it|this) )?(?:again|once more|one more time)|"
@@ -581,10 +586,10 @@ def yes_or_no(text, word="", question="", so_far=False):
         return "again"
     if LET_ME_THINK.fullmatch(said):
         return "wait"
-    said = " ".join(re.sub(r"\bno (?:problem|worries)\b", " ", said).split())        # "No problem, go ahead."
+    said = " ".join(re.sub(r"\b(?:no (?:problem|worries)|why not|i (?:don't|do not) (?:mind|care)|if you (?:like|want))\b", " ", said).split())     # "No problem, go ahead."
     doubts = hesitates or UNSURE.search(said) is not None
     said = " ".join(UNSURE.sub(" ", said).split())
-    denied = re.compile(r"(?<![\w'])(?:(?:of course|absolutely|definitely|certainly) )?(?:don't|dont|do not|not|never)(?: (?:please|just|you|want|like|think|so|to|do|press|go ahead|it|that|this|them%s)(?![\w']))*"
+    denied = re.compile(r"(?<![\w'])(?:(?:of course|absolutely|definitely|certainly) )?(?:don't|dont|do not|not|never)(?: (?:please|just|you|dare|want|like|think|so|to|do|press|go ahead|it|that|this|them%s)(?![\w']))*"
                         % ("|" + re.escape(word) if word else ""))
     left = denied.sub(" ", said)                 # "Don't do it." has no "do it" in it
     clear, small = CLEAR_YES.search(left), words[0] in ("yes", "yeah", "yep", "yup", "okay", "ok", "sure")
@@ -599,10 +604,12 @@ def yes_or_no(text, word="", question="", so_far=False):
                               (clear and not asks and not GOES_ON.fullmatch(said) and
                                not BESIDE.sub(" ", CLEAR_YES.sub(" ", said)).split())):
             return "yes"
-    more = set(ALSO_YES.sub(" ", NO_REST.sub(" ", BESIDE.sub(" ", CLEAR_YES.sub(" ", left)))).split()) - asked
+    no = NO_SAID.match(said)
+    rest = denied.sub(" ", said[no.start(1):] if no else said)                  # "Okay, but not now.": what counts comes after the "but"
+    more = set(ALSO_YES.sub(" ", NO_REST.sub(" ", BESIDE.sub(" ", CLEAR_YES.sub(" ", rest)))).split()) - asked
     if more and (so_far or len(words) >= 3):
         return "moved"
-    return "no" if NO_SAID.match(said) and not clear else None
+    return "no" if no and not clear else None
 
 def answer_confirm(ans, text):
     c = confirm[0]

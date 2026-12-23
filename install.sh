@@ -28,8 +28,15 @@ ditto -x -k "$tmp/Wilco.zip" "$tmp/unzipped" || fail "the download was damaged; 
 [ -x "$tmp/unzipped/Wilco.app/Contents/MacOS/Wilco" ] || fail "the download did not contain Wilco.app."
 codesign --verify "$tmp/unzipped/Wilco.app" 2>/dev/null || fail "the download did not pass its signature check."
 
-# An older copy here: quit it if it is running, and move it to the Trash (not deleted).
+# An older copy here: quit it if it is running, and move it to the Trash (not deleted). If it was listening (its microphone
+# helper runs), the new one goes on: someone may be running this with nothing but their voice.
+go_on=
 if [ -e "$DEST/Wilco.app" ]; then
+  for app in $(pgrep -f "$DEST/Wilco.app/Contents/MacOS/"); do
+    for listener in $(pgrep -P "$app"); do
+      if pgrep -P "$listener" -x ears >/dev/null; then go_on="--args -goOn quiet"; fi
+    done
+  done
   pkill -f "$DEST/Wilco.app/Contents/MacOS/" 2>/dev/null && sleep 1 || true
   mkdir -p "$HOME/.Trash"
   mv "$DEST/Wilco.app" "$HOME/.Trash/Wilco $(date +%Y-%m-%d\ %H.%M.%S).app"
@@ -38,6 +45,6 @@ ditto "$tmp/unzipped/Wilco.app" "$DEST/Wilco.app" 2>/dev/null || fail "could not
 
 say "Wilco is in $DEST."
 if [ -z "${WILCO_NO_OPEN:-}" ]; then
-  open "$DEST/Wilco.app"
+  open "$DEST/Wilco.app" $go_on
   say "Opening it now: the setup window takes you through the rest."
 fi

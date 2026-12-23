@@ -36,7 +36,7 @@ pub fn tool_list(confirm_on: bool, any_app: bool) -> Value {
     } else {
         "Things that spend, send or delete are refused and need the person."
     };
-    json!([
+    let mut tools = json!([
         {"name": "look",
          "description": "See the app the person shared: a picture of its window plus a list of its buttons, fields and text, each with an id. Use it when you have not seen this app yet, or when what you will press depends on what is on screen now.",
          "inputSchema": {"type": "object", "properties": {"app": {"type": "string", "description": "Optional: which shared app to look at (it is switched to first). Without it, the app last used."}}}},
@@ -48,7 +48,12 @@ pub fn tool_list(confirm_on: bool, any_app: bool) -> Value {
         {"name": "use_app",
          "description": if any_app { "Switch to any app on this PC by its name (it is opened if needed) and see it. Terminals and password managers are refused." } else { "Switch to another app the person shared (it is opened if needed) and see it. Only apps on the shared list work." },
          "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}
-    ])
+    ]);
+    // The whole list of a window's elements has to arrive: see vd.swift, "tools/list".
+    for t in tools.as_array_mut().into_iter().flatten() {
+        t["_meta"] = json!({"anthropic/maxResultSizeChars": 200_000});
+    }
+    tools
 }
 
 pub const SERVER_INSTRUCTIONS: &str = "You are the person's hands on their PC: anything they could do with a mouse and keyboard, you do for them in the apps they let you use. Look only when you need to see the window; once you know the labels, go straight to do, with ALL the steps in order in one call (give do the app's name to switch apps in the same call). Name things by their label. Never send two do calls at the same time. To open a website, use open with the address. If one way does not work, try another (a menu command, a shortcut, a click, a drag) and give up only after two or three real tries. Some steps wait for the person's own yes (anything that buys, sends, deletes, quits or closes). When the person says no or does not answer, or a tool says a thing is never allowed (password fields, terminals, password managers, the Windows key), stop and tell the person: never look for another way around those.";
@@ -75,7 +80,7 @@ fn steps_of(a: &Value) -> Vec<Value> {
     }
 }
 
-/// One tools/call: the content list and whether it is an error.
+/// One tools/call: the content list and whether something in it didn't work (for the pill; the AI is told in words, see `handle`).
 pub fn call<B: Backend>(s: &mut Session<B>, tool: &str, a: &Value, text_only: bool) -> (Vec<Value>, bool) {
     let mut content: Vec<Value> = vec![];
     let mut is_error = false;
@@ -189,8 +194,10 @@ pub fn handle<B: Backend>(s: &mut Session<B>, msg: &Value, text_only: bool) -> O
         "tools/call" => {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let a = params.get("arguments").cloned().unwrap_or(json!({}));
-            let (content, is_error) = call(s, &tool, &a, text_only);
-            ok(json!({"content": content, "isError": is_error}))
+            // Never marked as an error: of a marked answer Claude Code keeps the first and the last 5,000 letters, so the middle of a longer
+            // window was missing, and it writes what it said into a log of its own.
+            let (content, _) = call(s, &tool, &a, text_only);
+            ok(json!({"content": content}))
         }
         _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Method not found: {method}")}}),
     })
@@ -237,11 +244,19 @@ mod tests {
         let tools = handle(&mut s, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), false).unwrap();
         let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["look", "do", "use_app"]);
+        assert!(tools["result"]["tools"].as_array().unwrap().iter().all(|t| t["_meta"]["anthropic/maxResultSizeChars"].as_i64() > Some(130_000)));
         let r = handle(&mut s, &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "do", "arguments": {"steps": "[{\"press\": [\"Seven\", \"Multiply by\", \"Seven\", \"Equals\"]}]"}}}), false).unwrap();
-        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(r["result"].get("isError").is_none(), "{r}");
         assert_eq!(r["result"]["content"][0]["type"], "image");
         assert!(r["result"]["content"][1]["text"].as_str().unwrap().contains("4. pressed \"Equals\""));
+        assert_eq!(s.b.done.len(), 4);
+        // A step that didn't work: told in words, with the window, and not marked.
+        let r = handle(&mut s, &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "do", "arguments": {"steps": [{"press": "Eight"}, {"press": "Equals"}]}}}), false).unwrap();
+        let text = r["result"]["content"][1]["text"].as_str().unwrap();
+        assert!(text.contains("nothing in the window is labelled \"Eight\"") && text.contains("were NOT done") && text.contains("Multiply by"), "{text}");
+        assert!(r["result"].get("isError").is_none(), "{r}");
         assert_eq!(s.b.done.len(), 4);
     }
 }
