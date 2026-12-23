@@ -34,15 +34,16 @@ try {
     $engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
     # The few words that Wilco itself acts on, and its name, which no dictionary has: the dictionary alone made "They will
     # go" of "Hey Wilco", and "To stop" of "Stop" (22 Dec, Windows' own voices). Each one is a whole phrase, because with
-    # "stop" alone in here "Stop it" came out as "To stop it". "Yes" isn't one of them: the dictionary gets it right, and
-    # a wrong "yes" could do the most harm.
+    # "stop" alone in here "Stop it" came out as "To stop it", and "Wait, stop" as "Way to stop" (23 Dec). "Yes" isn't one
+    # of them: the dictionary gets it right, and a wrong "yes" could do the most harm.
     if ($info.Culture.TwoLetterISOLanguageName -eq 'en' -and $env:VD_STT_WORDS -ne '0') {
         try {
             $name = if ("$env:VD_NAME".Trim()) { "$env:VD_NAME".Trim() } else { 'Wilco' }
             foreach ($more in $false, $true) {
                 $c = New-Object System.Speech.Recognition.Choices
                 $c.Add([string[]]$(if ($more) { "hey $name", "okay $name" } else {
-                    'stop', "$name stop", 'stop it', 'stop that', 'cancel', 'never mind', 'stop listening', 'no', "hey $name", $name, 'wake up', "$name wake up" }))
+                    'stop', "$name stop", 'stop it', 'stop that', 'please stop', 'stop please', 'okay stop', 'wait stop', 'stop now', 'stop right there',
+                    'cancel', 'cancel that', 'never mind', 'forget it', 'hold on', 'stop listening', 'no', "hey $name", $name, 'wake up', "$name wake up" }))
                 $b = New-Object System.Speech.Recognition.GrammarBuilder
                 $b.Culture = $info.Culture
                 $b.Append($c)

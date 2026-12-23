@@ -206,8 +206,9 @@ Part 'the whole program, with real speech and Windows'' own recognizer' {
 }
 
 Part 'what Windows'' own recognizer makes of short sentences' {
-    # Once with Wilco's own words (stt.ps1) and once without (VD_STT_WORDS=0). How many it gets right is only noted. What is
-    # checked: none of the other sentences, and no sound without a voice, becomes one of those words.
+    # Once with Wilco's own words (stt.ps1) and once without (VD_STT_WORDS=0). What is checked: nine in ten of the ways to
+    # say stop are heard, and none of the other sentences, and no sound without a voice, becomes one of those words. How many
+    # of the rest it gets right is only noted.
     $both = foreach ($words in '1', '0') {
         $i = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Download\stt.ps1`""
         $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
@@ -216,12 +217,16 @@ Part 'what Windows'' own recognizer makes of short sentences' {
     }
     function Answer($p) { $l = $p.StandardOutput.ReadLineAsync(); if ($l.Wait(15000)) { $l.Result } else { throw 'stt.ps1 does not answer' } }
     foreach ($p in $both) { Say "      $(Answer $p)" }
-    $script:Wrong = @()
+    $script:Wrong = @(); $asked = 0; $missed = @()
+    $stops = 'Stop.', 'Stop it.', 'Wilco, stop.', 'Stop that.', 'Cancel.', 'Never mind.', 'Please stop.', 'Stop, please.', 'Okay, stop.', 'Wait, stop.', 'Stop now.',
+        'Stop right there.', 'Cancel that.', 'Forget it.', 'Hold on.'
+    function Plain($t) { ("$t" -replace '[^A-Za-z ]', '').ToLower() }
     function Ask-Both([string]$file, [string]$what, [bool]$other) {
         $t = foreach ($p in $both) {
             $clock = [System.Diagnostics.Stopwatch]::StartNew()
             $p.StandardInput.WriteLine((@{ cmd = 'transcribe'; path = $file; mode = 'ai'; id = 1 } | ConvertTo-Json -Compress)); $p.StandardInput.Flush()
             $r = Answer $p | ConvertFrom-Json
+            if ($p -eq $both[0]) { $script:Heard = "$($r.text)" }
             if ($other -and "$($r.sure)" -match 'own|its name') { $script:Wrong += "$what -> $($r.text)" }
             '{0,-46}' -f "$($r.text) [$($r.sure)]$($r.error) $($clock.ElapsedMilliseconds) ms"
         }
@@ -234,10 +239,13 @@ Part 'what Windows'' own recognizer makes of short sentences' {
                 'Please stop.', 'Stop, please.', 'Okay, stop.', 'Wait, stop.', 'Stop now.', 'Stop right there.', 'Cancel that.', 'Forget it.', 'Hold on.', '--',
                 'They will go.', 'They will go home.', 'We''ll go over it later.', 'Hey, will you come here?', 'Hey Willow.', 'I know.', 'I don''t know.', 'Now.', 'So.',
                 'Go.', 'Snow.', 'Shop.', 'Step.', 'Top of the page.', 'Go to the top.', 'Don''t stop the music.', 'What''s up?', 'Make up.', 'Okay.', 'Thank you.',
-                'Start listening.', 'Start again.', 'Stop the video.', 'Stock prices.', 'Cancel my order.', 'I can sell it.', 'I never mind the rain.', 'Is it still listening?') {
+                'Start listening.', 'Start again.', 'Stop the video.', 'Stock prices.', 'Cancel my order.', 'I can sell it.', 'I never mind the rain.', 'Is it still listening?',
+                'All done.', 'Go on.', 'Get it.', 'Order it.', 'Hold on to it.', 'Wait for it.', 'Forget it ever happened.', 'Please start.', 'Okay, start.', 'Right there.',
+                'Cancel that order.', 'Please stop the music.', 'Stop now and then.', 'Wait for the next stop.') {
             if ($words -eq '--') { Say '        -- other words:'; $other = $true; continue }
             Say-Into "$Work\said.wav" $words
             Ask-Both "$Work\said.wav" $words $other
+            if ($words -in $stops) { $asked++; if ((Plain $script:Heard) -notin 'stop', (Plain $words)) { $missed += "$words -> $($script:Heard)" } }
         }
     }
     Say '      no voice at all:'
@@ -262,6 +270,7 @@ Part 'what Windows'' own recognizer makes of short sentences' {
         $w.Dispose()
         Ask-Both "$Work\said.wav" $sound $true
     }
+    Check ($asked -gt 0 -and $missed.Count -le $asked / 10) "the ways to say stop are heard: $($asked - $missed.Count) of $asked $($missed -join ' / ')"
     Check ($script:Wrong.Count -eq 0) "none of the other sentences or sounds is taken for one of Wilco's own words $($script:Wrong -join ' / ')"
     foreach ($p in $both) { $p.StandardInput.Close() }
 }
