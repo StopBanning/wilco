@@ -230,7 +230,8 @@ Part 'what Windows'' own recognizer makes of short sentences' {
     foreach ($v in (Voice).GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name } | Where-Object { $_ -match 'Desktop|Mark' }) {
         (Voice).SelectVoice($v); Say "      $v says:"; $other = $false
         foreach ($words in 'Yes.', 'No.', 'Stop.', 'Stop it.', 'Wilco, stop.', 'Hey Wilco.', 'Wake up.', 'Wilco, wake up.', 'Hey Wilco, open Notepad.',
-                'Hey Wilco, what time is it?', 'Stop that.', 'Cancel.', 'Never mind.', 'Stop listening.', 'Yes, send.', 'No, don''t send it.', 'Open Notepad.', 'Type hello in Notepad.', 'Scroll down.', '--',
+                'Hey Wilco, what time is it?', 'Stop that.', 'Cancel.', 'Never mind.', 'Stop listening.', 'Yes, send.', 'No, don''t send it.', 'Open Notepad.', 'Type hello in Notepad.', 'Scroll down.',
+                'Please stop.', 'Stop, please.', 'Okay, stop.', 'Wait, stop.', 'Stop now.', 'Stop right there.', 'Cancel that.', 'Forget it.', 'Hold on.', '--',
                 'They will go.', 'They will go home.', 'We''ll go over it later.', 'Hey, will you come here?', 'Hey Willow.', 'I know.', 'I don''t know.', 'Now.', 'So.',
                 'Go.', 'Snow.', 'Shop.', 'Step.', 'Top of the page.', 'Go to the top.', 'Don''t stop the music.', 'What''s up?', 'Make up.', 'Okay.', 'Thank you.',
                 'Start listening.', 'Start again.', 'Stop the video.', 'Stock prices.', 'Cancel my order.', 'I can sell it.', 'I never mind the rain.', 'Is it still listening?') {

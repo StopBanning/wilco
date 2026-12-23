@@ -365,6 +365,7 @@ fn key_input(vk: u16, up: bool) -> INPUT {
 }
 
 pub fn send_key(k: Key) {
+    super::stopkey::own_press(k);
     let mut seq = vec![];
     let mods: Vec<u16> = [(k.ctrl, 0x11u16), (k.shift, 0x10), (k.alt, 0x12)].iter().filter(|(on, _)| *on).map(|(_, v)| *v).collect();
     for m in &mods {
