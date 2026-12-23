@@ -641,16 +641,18 @@ SMALL = {"to", "in", "on", "for", "from", "with", "and", "or", "of", "by", "at",
 # YES. "Of course", "absolutely" and "please do" alone don't: a slow speaker's "not" may still come.
 CLEAR_YES = re.compile(r"(?<![\w'])(?:yes|yeah|yep|yup|correct|confirm(?:ed)?|that's right|go for it|press it|(?:let's )?do (?:it|that)|"
                        r"go ahead)(?![\w'])")
-BESIDE = re.compile(r"(?<![\w'])(?:absolutely|definitely|certainly|of course|please do|"
-                    r"(?:that's|that is|it's|it is) (?:fine|okay|ok|good|great|right|correct|al(?:l ?)?right)|"
+BESIDE = re.compile(r"(?<![\w'])(?:absolutely|definitely|certainly|of course|please do|actually|by all means|be my guest|(?:that )?works for me|"
+                    r"(?:(?:that's|that is|it's|it is|(?:that|it) would be|(?:(?:that|it) )?sounds(?: like)?) )?(?:an? )?"
+                    r"(?:fine|okay|ok|good|great|right|correct|al(?:l ?)?right|perfect|excellent|wonderful|lovely|nice|cool)(?: idea)?(?: (?:by|to|with) me)?|"
+                    r"i(?:'m| am) (?:fine|okay|ok|good|happy) with (?:it|that|this)|i(?:'d| would) appreciate (?:it|that)|"
                     r"i(?:'m| am) sure|i(?: want| would like|'d like)(?: you)?(?: (?:it|that|to))?|i (?:agree|do|would)|you (?:can|may)|"
                     r"okay|ok|sure|al(?:l ?)?right|right now|right|please|just|well|oh|so|then|and|now|i mean|i said|let's go|continue|proceed|"
                     r"carry on|make it so|thanks|thank you(?: (?:so|very) much)?)(?![\w'])")
 # "Yes, and": there is more to come. And "Okay, now" is how a request begins.
-GOES_ON = re.compile(r".*\b(?:and(?: then| now)?|so|just|well|oh|let's|i mean|i said)|(?:(?:yes|yeah|yep|yup|okay|ok|sure|correct|oh|well) )+(?:now|then)")
+GOES_ON = re.compile(r".*\b(?:and(?: then| now)?|so|just|well|oh|let's|i mean|i said|actually)|(?:(?:yes|yeah|yep|yup|okay|ok|sure|correct|oh|well) )+(?:now|then)")
 UNSURE = re.compile(r"(?<![\w'])(?:i(?:'m| am) not sure|not sure|i don't know|(?:i have )?no idea|i (?:guess|think|suppose)(?: so)?)(?![\w'])")
 NO_SAID = re.compile(r"(?:(?:oh|well|please|of course|absolutely|definitely|certainly|god|hell|sorry|so|and|but|okay|ok|right|al(?:l ?)?right|i said|"
-                     r"i mean|i'd|i would|i|better|rather|probably|maybe) )*(?:no|nope|nah|don't|dont|do not|stop|cancel|wait|never|not)(?= |$)")
+                     r"i mean|i'd|i would|i|better|rather|probably|maybe|sounds good) )*(no|nope|nah|don't|dont|do not|stop|cancel|wait|never|not)(?= |$)")
 NO_REST = re.compile(r"(?<![\w'])(?:no|nope|nah|stop|cancel|wait|never|not|yet|today|way|at all|leave it|forget it|rather|better|maybe|probably|"
                      r"i|i'd|sorry|god|hell|it|that|this|them|one)(?![\w'])")
 SAY_AGAIN = re.compile(r"(?:(?:sorry|wait|okay|please|can you|could you|would you) )*(?:say (?:(?:that|it|this) )?(?:again|once more|one more time)|"
@@ -680,10 +682,10 @@ def yes_or_no(text, word="", question="", so_far=False):
         return "again"
     if LET_ME_THINK.fullmatch(said):
         return "wait"
-    said = " ".join(re.sub(r"\bno (?:problem|worries)\b", " ", said).split())        # "No problem, go ahead."
+    said = " ".join(re.sub(r"\b(?:no (?:problem|worries)|i (?:don't|do not) (?:mind|care)|if you (?:like|want))\b", " ", said).split())     # "No problem, go ahead."
     doubts = hesitates or UNSURE.search(said) is not None
     said = " ".join(UNSURE.sub(" ", said).split())
-    denied = re.compile(r"(?<![\w'])(?:(?:of course|absolutely|definitely|certainly) )?(?:don't|dont|do not|not|never)(?: (?:please|just|you|want|like|think|so|to|do|press|go ahead|it|that|this|them%s)(?![\w']))*"
+    denied = re.compile(r"(?<![\w'])(?:(?:of course|absolutely|definitely|certainly) )?(?:don't|dont|do not|not|never)(?: (?:please|just|you|dare|want|like|think|so|to|do|press|go ahead|it|that|this|them%s)(?![\w']))*"
                         % ("|" + re.escape(word) if word else ""))
     left = denied.sub(" ", said)                 # "Don't do it." has no "do it" in it
     clear, small = CLEAR_YES.search(left), words[0] in ("yes", "yeah", "yep", "yup", "okay", "ok", "sure")
@@ -698,10 +700,12 @@ def yes_or_no(text, word="", question="", so_far=False):
                               (clear and not asks and not GOES_ON.fullmatch(said) and
                                not BESIDE.sub(" ", CLEAR_YES.sub(" ", said)).split())):
             return "yes"
-    more = set(ALSO_YES.sub(" ", NO_REST.sub(" ", BESIDE.sub(" ", CLEAR_YES.sub(" ", left)))).split()) - asked
+    no = NO_SAID.match(said)
+    rest = denied.sub(" ", said[no.start(1):] if no else said)                  # "Okay, but not now.": what counts comes after the "but"
+    more = set(ALSO_YES.sub(" ", NO_REST.sub(" ", BESIDE.sub(" ", CLEAR_YES.sub(" ", rest)))).split()) - asked
     if more and (so_far or len(words) >= 3):
         return "moved"
-    return "no" if NO_SAID.match(said) and not clear else None
+    return "no" if no and not clear else None
 
 def answer_confirm(ans, text):
     c = confirm[0]
