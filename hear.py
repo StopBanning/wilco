@@ -50,9 +50,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Where a run leaves its logs and sound pieces: next to the scripts, or VD_HOME (the Mac app sets it, since an app's
 # own folder is not for writing).
 RUN = os.path.join(os.environ["VD_HOME"], "run") if os.environ.get("VD_HOME") else os.path.join(HERE, "run")
-if not a.log and not a.feed and os.environ.get("VD_NO_LOG") != "1":
-    # Live runs are timed by default: run/hear-live.jsonl, on this Mac only (VD_NO_LOG=1 to skip).
+# Live runs are timed by default, on this Mac only: run/hear-live.jsonl, and what the hands did in talk.jsonl and instant.jsonl
+# (VD_NO_LOG=1: none of them). Times and numbers, no words. A test names its own log and gets the words too; VD_LOG_WORDS=1
+# keeps them in a live run, for looking into a problem.
+LIVE = not a.log and not a.feed
+KEEP_WORDS = not LIVE or os.environ.get("VD_LOG_WORDS") == "1"
+NO_LOG = os.environ.get("VD_NO_LOG") == "1"
+if LIVE and not NO_LOG:
     a.log = os.path.join(RUN, "hear-live.jsonl")
+HANDS_LOG = [] if NO_LOG else ["--log", os.path.join(RUN, "instant.jsonl")]
 LARYNX = os.environ.get("VD_LARYNX") or next((p for p in (os.path.expanduser("~/Applications/Larynx.app/Contents/MacOS/larynx"),
     "/Applications/Larynx.app/Contents/MacOS/larynx") if os.path.exists(p)), "larynx")
 SPOOL = os.path.join(RUN, "ears")
@@ -65,11 +71,45 @@ def out(s):
     if not a.quiet:
         print(s, flush=True)
 
+OWN_WORDS = {"event", "source", "how", "by", "where", "was", "answer", "code", "usage", "tool", "dir", "role"}
+OWN_REASONS = {"stop", "quiet", "asleep", "awake", "mic_closed", "mic_reopened", "leads"}
+ERRORS = {"error", "speech_failed", "stop_key_gone"}         # of these the kind of error stays: "ValueError"
+
+def wordless(d):
+    """A line for the log without what somebody said, what the AI answered or what is on the screen: how long it was instead."""
+    own = OWN_WORDS | ({"why"} if d.get("event") in OWN_REASONS | ERRORS else set())
+    if d.get("event") in ERRORS and isinstance(d.get("why"), str):
+        d = dict(d, why=d["why"].split("(")[0][:40])
+    return {k: len(v) if isinstance(v, (str, list, dict)) and k not in own else v for k, v in d.items()}
+
 def log(**d):
     if a.log:
+        if not KEEP_WORDS:
+            d = wordless(d)
         d["t"] = time.time()
         with open(a.log, "a") as fh:
             fh.write(json.dumps(d) + "\n")
+
+def tidy_logs():
+    """What earlier runs left. Up to 0.1.9 the words were in there too: they come out. And a few weeks are enough."""
+    for name in ("hear-live.jsonl", "talk.jsonl", "instant.jsonl"):
+        p, kept = os.path.join(RUN, name), []
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-20000:]
+            for line in lines:
+                try:
+                    kept.append(json.dumps(wordless(json.loads(line))) + "\n")
+                except (ValueError, AttributeError):         # half a line, from a run that was killed
+                    pass
+            with open(p + ".tmp", "w") as fh:
+                fh.writelines(kept)
+            plat.replace(p + ".tmp", p)
+        except OSError:                                      # there is none
+            pass
+
+if LIVE and not KEEP_WORDS:
+    tidy_logs()
 
 pill_q = queue.Queue()
 
@@ -1481,7 +1521,7 @@ def run_own_click(label, text):
     vd = a.vd or os.path.join(HERE, "vd")
     t0 = time.time()
     try:
-        r = subprocess.run([vd, "own-click"] + VD_ARGS + ["--label", label, "--log", os.path.join(RUN, "instant.jsonl")],
+        r = subprocess.run([vd, "own-click"] + VD_ARGS + ["--label", label] + HANDS_LOG,
                            capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
         ok, said = r.returncode == 0, r.stdout.strip()[-200:]
     except (subprocess.SubprocessError, OSError) as e:
@@ -1514,8 +1554,8 @@ def run_instant(hit, text):
         return True
     vd = a.vd or plat.exe(HERE, "vd")
     try:
-        r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps),
-                            "--log", os.path.join(RUN, "instant.jsonl")] + (["--no-look"] if said else []),
+        r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps)] + HANDS_LOG
+                           + (["--no-look"] if said else []),
                            capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
         failed, why = r.returncode != 0, r.stdout[-200:]
     except (subprocess.SubprocessError, OSError) as e:

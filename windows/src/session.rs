@@ -387,6 +387,15 @@ impl<B: Backend> Session<B> {
         let Some(path) = &self.log_path else { return };
         d["tool"] = json!(tool);
         d["app"] = json!(self.app_name());
+        // Times and numbers. What is on the screen stays out of it (titles, labels, names, addresses): only how long it was.
+        // VD_LOG_WORDS=1 keeps it, for looking into a problem.
+        if std::env::var("VD_LOG_WORDS").map_or(true, |v| v != "1") {
+            for (k, v) in d.as_object_mut().into_iter().flatten() {
+                if !["tool", "how", "dir", "role", "answer"].contains(&k.as_str()) {
+                    if let Some(n) = v.as_str().map(|s| s.chars().count()) { *v = json!(n); }
+                }
+            }
+        }
         d["pid"] = json!(self.pid());
         d["ms"] = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(0));
         use std::io::Write;

@@ -18,16 +18,17 @@ PILL="${VD_PILL:-1}"; ID="${VD_ID:-vd$$}"
 RUN="${VD_HOME:+$VD_HOME/run}"; RUN="${RUN:-$HERE/run}"      # the Mac app sets VD_HOME: its own folder is not for writing
 mkdir -p "$RUN"
 TMP="$(mktemp -d)"; CFG="$TMP/mcp.json"; SET="$TMP/settings.json"
-python3 -I -c 'import json,sys
+python3 -I -c 'import json,os,sys
 here, cfg, sett, pill, ident, run, anyapp = sys.argv[1:8]
 args=["mcp"] + (["--any"] if anyapp == "1" else [])
 for a in sys.argv[8:]: args += (["--pid", a[4:]] if a.startswith("pid:") else ["--app", a])   # pid:123=Name: a window with no app bundle (tests)
-server={"command":here+"/vd","args":args+["--log",run+"/talk.jsonl"]}
+server={"command":here+"/vd","args":args+([] if os.environ.get("VD_NO_LOG")=="1" else ["--log",run+"/talk.jsonl"])}
 hooks={}
 if pill != "0":
     server["env"]={"VD_OVERLAY":ident}
     tell=[{"hooks":[{"type":"command","command":"\x27"+here+"/vd\x27 show --id "+ident+" --hook"}]}]
     hooks={"UserPromptSubmit":tell,"Stop":tell}
+if os.environ.get("VD_LOG_WORDS")=="1": server.setdefault("env",{})["VD_LOG_WORDS"]="1"
 json.dump({"mcpServers":{"screen":server}}, open(cfg,"w"))
 json.dump({"hooks":hooks}, open(sett,"w"))' "$HERE" "$CFG" "$SET" "$PILL" "$ID" "$RUN" "${VD_ANY:-0}" "$@"
 [[ "$PILL" != 0 ]] && "$HERE/vd" overlay --id "$ID" --parent $$ </dev/null >/dev/null 2>&1 &!     # ends when this session ends

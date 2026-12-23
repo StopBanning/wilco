@@ -286,11 +286,16 @@ final class Session {
     var pid: pid_t { shared.isEmpty ? -1 : shared[current].pid ?? -1 }
     var appName: String { shared.isEmpty ? "no app yet" : shared[current].name }
 
+    /// Times and numbers. What is on the screen stays out of it (titles, labels, names, addresses): only how long it was.
+    /// VD_LOG_WORDS=1 keeps it, for looking into a problem.
+    static let logWords = ProcessInfo.processInfo.environment["VD_LOG_WORDS"] == "1"
+    static let ownWords: Set<String> = ["tool", "how", "dir", "role", "answer"]
     func log(_ tool: String, _ detail: [String: Any]) {
         guard let path = logPath else { return }
         var d = detail
         d["tool"] = tool
         d["app"] = appName
+        if !Session.logWords { d = Dictionary(uniqueKeysWithValues: d.map { k, v in (k, Session.ownWords.contains(k) ? v : (v as? String)?.count ?? v) }) }
         d["pid"] = Int(pid)
         d["ms"] = Int(Date().timeIntervalSince1970 * 1000)
         if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
