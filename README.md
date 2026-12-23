@@ -148,11 +148,17 @@ is still Wilco.
 
 - **Your voice stays on your Mac.** Each piece of sound is turned into text on the Mac (by Larynx, or macOS's own
   recognizer) and deleted at once.
-- **Only while awake.** What you say goes to Claude, through your own Claude Code, only while Wilco is awake. Asleep,
-  nothing is sent anywhere. When Claude doesn't answer, Wilco checks whether its address can be reached; that check sends
-  nothing.
-- **No account, no analytics.** There is no Wilco server. A timing log of each request stays on your Mac
-  (`VD_NO_LOG=1` turns it off).
+- **Only while awake.** What you say goes to Claude, through your own Claude Code, together with the text and a picture of
+  the window Wilco works in, and only while Wilco is awake. Asleep, nothing is sent anywhere. When Claude doesn't answer,
+  Wilco checks whether its address can be reached; that check sends nothing.
+- **No account, no analytics.** There is no Wilco server. A log of each request stays on your Mac: when, how long and what
+  kind of step, never what was said (`VD_NO_LOG=1` turns it off). "Show what it heard" in Wilco's menu holds the last 200
+  lines, only while Wilco is open.
+- **Up to 0.1.9 more was kept, all of it on your Mac.** Wilco's log held the words, too; the first time 0.1.10 listens, it
+  takes them out. Claude Code kept every talk, with a picture of each window Wilco looked at, in `~/.claude/projects/-`, and
+  the text of windows where a step didn't work in `~/Library/Caches/claude-cli-nodejs/-`. It no longer does. Wilco doesn't
+  touch what is there already; you can delete those two folders. (They hold the talks that were started from the top of your
+  disk, as Wilco's are.)
 
 ## What it costs
 
