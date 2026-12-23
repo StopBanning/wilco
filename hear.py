@@ -509,10 +509,19 @@ NO_START = {"no", "nope", "nah", "don't", "dont", "stop", "cancel", "wait", "nev
 
 YES_NAMED = os.environ.get("VD_YES") == "named"     # the yes must name the action: "yes, delete"
 
-def yes_or_no(text, word=""):
+# What a yes that names the action may say besides: "Yes, please go ahead and send it now.", "Yes, place the order."
+ALSO_YES = re.compile(r"(?<![\w'])(?:yes|yeah|yep|yup|sure|okay|ok|please|then|and|just|right now|now|definitely|absolutely|of course|"
+                      r"correct|that's right|i'm sure|i am sure|i said|do it|do|go ahead|go for it|let's|you can|you may|"
+                      r"i want (?:you )?to|i'd like (?:you )?to|press|click|push|tap|it|this|that one|that|them|the|my|"
+                      r"thanks|thank you(?: (?:so|very) much)?|button|message|mail|email|letter|text|note|reply|answer|comment|"
+                      r"post|order|payment|form|files?|folder|document|photos?|pictures?|event|app|(?:to (?:the )?)?trash)(?![\w'])")
+SMALL = {"to", "in", "on", "for", "from", "with", "and", "or", "of", "by", "at", "as", "all"}
+
+def yes_or_no(text, word="", question=""):
     if stop_phrase(text):                       # "Please stop.", "Okay, stop.", "Hold on.": it asked again after these (22 Dec)
         return "no"
-    words = [w for w in re.sub(r"[^\w' ]", " ", text.lower()).split() if w not in ("um", "uh", "erm")]
+    text = text.lower().replace("\u2019", "'")
+    words = [w for w in re.sub(r"[^\w' ]", " ", text).split() if w not in ("um", "uh", "erm")]
     # "Y-yes.", "Yes, yes, yes.", "Yep, yep.": a stutter's letter and a repeated word are not more words.
     words = [w for i, w in enumerate(words) if not (len(w) == 1 and w not in ("i", "a"))]
     words = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
@@ -521,8 +530,11 @@ def yes_or_no(text, word=""):
     if not YES_NAMED and len(words) > 1 and words[0] in ("yes", "yeah", "yep", "yup", "sure", "okay", "ok") \
             and " ".join(words[1:]) in YES and not any(w in NO_START for w in words[1:]):
         return "yes"                                  # "Yeah, do it.", "Sure, go ahead."
+    # It names the action and says nothing more. 23 Dec: "Yes, but send it to Bob instead." pressed Send, and so did "Okay, who
+    # do I send it to?". Those are new requests now: the question is closed, nothing is pressed, and the agent gets the sentence.
+    asked = {word} | set(re.sub(r"[^\w' ]", " ", question.lower()).split()) - SMALL
     named = word and words[0] in ("yes", "yeah", "yep", "yup", "okay", "ok", "sure") and word in words[1:] and \
-        not any(w in NO_START for w in words[1:])
+        not any(w in NO_START for w in words[1:]) and set(ALSO_YES.sub(" ", " ".join(words)).split()) <= asked
     if named or (not YES_NAMED and " ".join(words) in YES):
         return "yes"
     if words[0] in NO_START or words[:2] == ["do", "not"]:
@@ -1386,7 +1398,7 @@ def read_ears(proc):
             except OSError:
                 pass
             c = confirm[0]
-            yn = yes_or_no(text, c.get("word", "")) if c is not None else None
+            yn = yes_or_no(text, c.get("word", ""), c.get("question", "")) if c is not None else None
             with held_lock:
                 holding = bool(held)
             # "Stop" at the first pause, while there is something to stop: half a second sooner (22 Dec). With nothing to
@@ -1469,7 +1481,7 @@ def read_ears(proc):
             meant = text
             if machine(voice, text):
                 noises.append(time.time()); text = ""
-            if c is not None and meant and yes_or_no(meant, c.get("word", "")) == "yes" and (not text or unsure_yes(voice, meant, c.get("word", ""))):
+            if c is not None and meant and yes_or_no(meant, c.get("word", ""), c.get("question", "")) == "yes" and (not text or unsure_yes(voice, meant, c.get("word", ""))):
                 log(event="confirm_unsure", text=meant, voice=voice)
                 name_the_action(c, aloud=bool(text) or c.get("hint", "").count("\u201c") == 0)
                 text = ""
@@ -1528,7 +1540,7 @@ def handle_words():
         stops = means_stop(text)
         c = confirm[0]
         if c and text:
-            ans = yes_or_no(text, c.get("word", ""))
+            ans = yes_or_no(text, c.get("word", ""), c.get("question", ""))
             if ans == "yes" and (getattr(text, "began", None) or confirm_at[0]) < confirm_at[0]:
                 log(event="before_question", text=text)       # held for the rest, and the question came meanwhile
                 continue
