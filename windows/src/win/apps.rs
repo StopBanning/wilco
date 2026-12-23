@@ -378,16 +378,24 @@ pub fn send_key(k: Key) {
     unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32) };
 }
 
-/// Types text as Unicode characters, one at a time.
-pub fn type_text(text: &str) {
-    for unit in text.encode_utf16() {
-        let mk = |up: bool| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE }, time: 0, dwExtraInfo: OURS } },
-        };
-        unsafe { SendInput(&[mk(false), mk(true)], std::mem::size_of::<INPUT>() as i32) };
-        std::thread::sleep(std::time::Duration::from_millis(4));
+/// Types text as Unicode characters, one at a time, until `stop` says so; how many it typed.
+pub fn type_text(text: &str, stop: &dyn Fn() -> bool) -> usize {
+    let mut typed = 0;
+    for c in text.chars() {
+        if typed % 8 == 0 && stop() {
+            break;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            let mk = |up: bool| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: *unit, dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE }, time: 0, dwExtraInfo: OURS } },
+            };
+            unsafe { SendInput(&[mk(false), mk(true)], std::mem::size_of::<INPUT>() as i32) };
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        typed += 1;
     }
+    typed
 }
 
 /// The app whose window is at this screen point.

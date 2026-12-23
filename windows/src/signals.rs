@@ -1,7 +1,9 @@
 //! The stop file and asking the person first: the same files and the same contents as vd.swift, so hear.py answers
 //! both unchanged.
 //!
-//! - Stop: the pill's stop button or a spoken "stop" makes `vd-stop-<id>`; every step checks for it first.
+//! - Stop: the pill's stop button or a spoken "stop" makes `vd-stop-<id>`; every step checks for it first, and typing and
+//!   waiting do in between. The next request takes that file away, so hear.py also touches `vd-stopped-<id>`: what was
+//!   begun before the last stop stays stopped.
 //! - Asking: vd writes `vd-confirm-<id>` = {"nonce","question","word","hint"} and waits. Only `vd-answer-<id>` holding
 //!   "<that nonce> yes" counts as yes (hear.py writes it from what the microphone heard; the pill's Yes and No write it
 //!   too). The yes is for that one step; "no", "stop" or no answer in time means it is not done.
@@ -10,7 +12,7 @@
 //! Win32 pick the temp folder from TEMP and TMP in different orders), else the system temp folder.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -39,6 +41,7 @@ impl Answer {
 pub struct Signals {
     pub overlay_id: String,
     pub stop: Option<PathBuf>,
+    pub mark: Option<PathBuf>,
     pub confirm: Option<PathBuf>,
     pub answer: Option<PathBuf>,
     /// Asking is on only with a listener to answer (an overlay id) and VD_CONFIRM not "0".
@@ -63,6 +66,7 @@ impl Signals {
         Signals {
             overlay_id: overlay_id.to_string(),
             stop: f("vd-stop"),
+            mark: f("vd-stopped"),
             confirm: f("vd-confirm"),
             answer: f("vd-answer"),
             confirm_on: !overlay_id.is_empty() && confirm_env != Some("0"),
@@ -82,6 +86,11 @@ impl Signals {
 
     pub fn stopped(&self) -> bool {
         self.asker_gone.is_some_and(|gone| gone()) || self.stop.as_ref().map(|p| p.exists()).unwrap_or(false)
+    }
+
+    /// Stopped now, or at any time after `began`.
+    pub fn stopped_since(&self, began: SystemTime) -> bool {
+        self.stopped() || self.mark.as_ref().and_then(|p| std::fs::metadata(p).ok()?.modified().ok()).is_some_and(|at| at > began)
     }
 
     pub fn clear_stop(&self) {
@@ -123,10 +132,10 @@ impl Signals {
             self.tell(serde_json::json!({"point": c, "press": false}));
         }
         self.tell(serde_json::json!({"confirm": question, "nonce": nonce, "hint": hint}));
-        let end = Instant::now() + self.wait;
+        let (asked, end) = (SystemTime::now(), Instant::now() + self.wait);
         let mut got = Answer::Timeout;
         while Instant::now() < end {
-            if self.stopped() {
+            if self.stopped_since(asked) {
                 got = Answer::Stopped;
                 break;
             }
@@ -260,6 +269,21 @@ mod tests {
         assert_eq!(s.ask("Press \u{201C}Pay\u{201D}?", None), Answer::Stopped);
         s.clear_stop();
         assert!(!s.stopped());
+    }
+
+    #[test]
+    fn what_began_before_the_last_stop_stays_stopped() {
+        let d = temp("mark");
+        let s = Signals::new("t4", &d, None, 0.3, false);
+        let before = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(30));
+        s.press_stop("voice");
+        std::fs::write(s.mark.as_ref().unwrap(), "voice").unwrap();
+        s.clear_stop(); // the next request
+        assert!(!s.stopped() && s.stopped_since(before));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!s.stopped_since(SystemTime::now()));
+        assert_eq!(s.ask("Press \u{201C}Pay\u{201D}?", None), Answer::Timeout); // asked after it: not stopped
     }
 
     #[test]

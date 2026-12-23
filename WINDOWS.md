@@ -151,6 +151,8 @@ tested" list below is covered, apart from what is named here.
 - **Merging `first-version`:** hear.py conflicts (d79ca55 changed its speech-to-text start, where plat.py's
   `stt_cmd` goes). prompt.txt is not changed here; talk.ps1 rewrites the Mac words of both its versions.
 
+- **The stop key** (Esc on the Mac, `vd stopkey`): not on Windows yet. Wilco's own keys go through SendInput there, and
+  they would set it off. "Please stop" and the rest, and the pill's **Stop**, work: they are in hear.py and overlay.rs.
 - **In the pill:** the pointer that shows where Wilco presses, the glow around the screen's edge (`VD_GLOW`), the
   level meter and `VD_MARK`.
 - **Narrator** does not yet say the answers itself (VoiceOver does on the Mac). For now `vd say` speaks them, which
