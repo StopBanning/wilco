@@ -148,11 +148,13 @@ is still Wilco.
 
 - **Your voice stays on your Mac.** Each piece of sound is turned into text on the Mac (by Larynx, or macOS's own
   recognizer) and deleted at once.
-- **Only while awake.** What you say goes to Claude, through your own Claude Code, only while Wilco is awake. Asleep,
-  nothing is sent anywhere. When Claude doesn't answer, Wilco checks whether its address can be reached; that check sends
-  nothing.
-- **No account, no analytics.** There is no Wilco server. A timing log of each request stays on your Mac
-  (`VD_NO_LOG=1` turns it off).
+- **Only while awake.** What you say goes to Claude, through your own Claude Code, together with the text and a picture of
+  the window Wilco works in, and only while Wilco is awake. Asleep, nothing is sent anywhere. When Claude doesn't answer,
+  Wilco checks whether its address can be reached; that check sends nothing.
+- **No account, no analytics.** There is no Wilco server. A log of each request stays on your Mac: when, how long and what
+  kind of step, never what was said (`VD_NO_LOG=1` turns it off). Versions up to 0.1.9 kept the words in it, too; the first
+  start of 0.1.10 cleans that. Claude Code kept those talks as well, in `~/.claude/projects/`. It no longer does, and what is
+  there stays until you delete it.
 
 ## What it costs
 
