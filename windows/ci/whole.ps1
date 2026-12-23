@@ -10,6 +10,7 @@
 param([Parameter(Mandatory)][string]$Download)
 $Transcript = 'whole-transcript.txt'
 . (Join-Path $PSScriptRoot 'common.ps1')
+. (Join-Path $PSScriptRoot 'keys.ps1')
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 
 # GitHub's Windows has the microphone's switch off, and then Wilco.exe waits until somebody turns it on.
@@ -120,6 +121,22 @@ function Whole([string]$python, [string]$name, [bool]$aloud = $false) {
     Say "      $r"
     Check ($r -match 'the person said stop') "a spoken `"stop`" reaches the hands ($took s)"
     Check ([bool](Noted 'claude: interrupted' 3)) 'and interrupts Claude Code'
+
+    # The stop key: the person's Esc stops it, and one that Wilco presses itself does not.
+    Start-Sleep -Milliseconds 800
+    Speak 'Press escape for me.'
+    $r = Noted 'hands: *' 15 3
+    Say "      $r"
+    Check ($r -match 'key escape' -and $r -notmatch 'the person said stop') 'an Esc that Wilco presses itself does not stop it'
+    Speak 'Keep going for me.'
+    Say "      $(Noted 'claude is asked: *' 10 4)"
+    Start-Sleep -Milliseconds 1500
+    $t = Get-Date; Press $VK_ESC
+    $r = Noted 'hands: *' 10 4
+    $took = '{0:N1}' -f ((Get-Date) - $t).TotalSeconds
+    Say "      $r"
+    Check ($r -match 'the person said stop') "the person's Esc does ($took s)"
+    Check ([bool](Noted 'claude: interrupted' 3 2)) 'and interrupts Claude Code too'
 
     $tray = [Win]::Top() | Where-Object { $_.Class -eq 'WilcoTray' -and $_.Pid -eq $w.Id } | Select-Object -First 1
     if ($tray) { $null = [Win]::PostMessageW($tray.H, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }     # WM_CLOSE

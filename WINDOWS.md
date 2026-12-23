@@ -13,6 +13,7 @@ expect more to fix. The Mac version does not depend on any of it.
 | `ears` (Swift, Core Audio) | `ears.exe` (WASAPI): the same JSON lines, stdin commands, `--feed`, `--pace`, `--status` and cut rules, except the Mac's voice filter (no `voice`, `aside` or `leads` in its lines) | `windows/src/cutter.rs`, `ears.rs`, `win/mic.rs` |
 | `vd` (Swift, Accessibility) | `vd.exe` (UI Automation): `look` / `do` / `use_app` over MCP, `apps`, `look`, `do`, `show`, `overlay` | `windows/src/session.rs`, `gates.rs`, `mcp.rs`, `win/uia.rs`, `win/vd_main.rs` |
 | the pill (`vd overlay`) | a small window at the top of the screen, in front, that never takes the keyboard: state, steps, answer, **Stop** while there is something to stop, and **Yes / No** when it asks. They are real buttons, so Narrator and Tab reach them | `pill.rs`, `win/overlay.rs` |
+| the stop key (`vd stopkey`) | the same: Esc, or the one from the settings, and only while there is something to stop. Windows tells Wilco about no other key (RegisterHotKey). Wilco's own keys go through SendInput here and would set it off, so it lets go of that key for a moment before it presses it itself | `stopkey.rs`, `win/stopkey.rs` |
 | `say` | `vd say [-v Voice] [-r words-per-minute] [--list] -- text` (SAPI, Windows' own voices) | `win/vd_main.rs` |
 | `larynx serve` | `stt.ps1`: the same JSON lines, using Windows' own recognizer (System.Speech). Larynx for Windows has no `serve` yet (its W10). Set `VD_LARYNX` to a Larynx that has it, and hear.py uses that instead | `stt.ps1` |
 | menu-bar app | `Wilco.exe` in the notification area (by the clock): the same menu, settings as submenus of choices, Open at login, Start listening when Wilco opens, Check setup, the log | `win/tray.rs` |
@@ -68,7 +69,7 @@ Each gate has the same rule as on the Mac. The portable ones are covered by test
 
 `.github/workflows/windows.yml`, on every push to `main` and on pull requests that touch the Windows parts. It
 builds `windows/` (release), runs `cargo test`, parses every `.ps1` in PowerShell 7 and Windows PowerShell 5.1,
-compiles the Python parts, and runs three scripts on the runner's desktop.
+compiles the Python parts, and runs four scripts on the runner's desktop.
 
 `windows/ci/smoke.ps1`, the hands, with no person to answer:
 
@@ -89,11 +90,18 @@ compiles the Python parts, and runs three scripts on the runner's desktop.
 - Python: the launcher for everybody or for one person, a python.exe on the PATH, and Windows' own python.exe, which
   only leads to the Store and is not taken for one.
 
+`windows/ci/stopkey.ps1`, the stop key, with a window that counts the keys it gets:
+
+- With nothing to stop, Esc is the app's and Wilco is not told. With something to stop, Wilco is told and the app does not
+  get it. An Esc that Wilco presses itself reaches the app and stops nothing.
+- Held down, what it repeats does not reach the app; one that never comes up is given back after three seconds.
+- When another program has the key, it says so once, and takes it when it is free.
+
 `windows/ci/whole.ps1`, the download itself, from `Wilco.exe` to a key pressed in Notepad. The microphone and Claude are
 stand-ins (`stand-ins.py`).
 
 - It opens and listens by itself; "Press return for me" asks first; a spoken "Yes." presses; a spoken "Stop." ends a long
-  job; Wilco closes, and everything it started ends with it.
+  job, and so does Esc, but not an Esc that Wilco presses itself; Wilco closes, and everything it started ends with it.
 - That runs three times: with an ordinary Python; with one that is an app package, as the Microsoft Store's is; and with
   real speech, where Windows' own voice speaks, `ears.exe` cuts it and Windows' own recognizer turns it into words. The
   first time (22 Dec) this found that every word was lost: at the end of each piece the recognizer answers with an error,
@@ -175,8 +183,7 @@ apart from what is named here.
 - **Merging `first-version`:** hear.py conflicts (d79ca55 changed its speech-to-text start, where plat.py's
   `stt_cmd` goes). prompt.txt is not changed here; talk.ps1 rewrites the Mac words of both its versions.
 
-- **The stop key** (Esc on the Mac, `vd stopkey`): not on Windows yet. Wilco's own keys go through SendInput there, and
-  they would set it off. "Please stop" and the rest, and the pill's **Stop**, work: they are in hear.py and overlay.rs.
+- **The stop key** came after the preview download of 23 Dec: it is in the code, and in the next download.
 - **In the pill:** the pointer that shows where Wilco presses, the glow around the screen's edge (`VD_GLOW`), the
   level meter and `VD_MARK`.
 - **Narrator** does not yet say the answers itself (VoiceOver does on the Mac). For now `vd say` speaks them, which

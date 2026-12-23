@@ -1,6 +1,6 @@
 # Wilco for Windows on a real Windows desktop: GitHub's windows-latest runner builds windows/, runs its tests, and
 # runs the screen tool against Notepad and a local form in Edge (windows/ci/smoke.ps1), the tray app and the pill
-# (app.ps1), and the finished download from start to end (whole.ps1). Nobody at Wilco has a PC.
+# (app.ps1), the stop key (stopkey.ps1), and the finished download from start to end (whole.ps1). Nobody at Wilco has a PC.
 name: Windows
 
 on:
@@ -73,6 +73,10 @@ jobs:
       - name: Wilco.exe and the pill on the runner's desktop
         shell: pwsh
         run: windows/ci/app.ps1
+
+      - name: The stop key on the runner's desktop
+        shell: pwsh
+        run: windows/ci/stopkey.ps1
 
       # The download: everything a PC needs to run Wilco without Rust or Visual Studio. Only after every check above
       # passed (no always()), so a red build never becomes the download.

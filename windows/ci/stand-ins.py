@@ -98,7 +98,11 @@ def claude():
     note("claude: the hands' folder is " + env["VD_RUNDIR"])
 
     def work(text):
-        steps = [{"key": "return"}] if "return" in text.lower() else [{"wait": 250}] * 60      # those take 15 s and more
+        steps = [{"wait": 250}] * 60                       # those take 15 s and more
+        if "return" in text.lower():
+            steps = [{"key": "return"}]
+        elif "escape" in text.lower():
+            steps = [{"key": "escape"}] + steps[:6]
         p = subprocess.run([server["command"], "do", "--pid", os.environ["WHOLE_APP"], "--no-look", "--steps",
                             json.dumps(steps)], env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
         said = (p.stdout + p.stderr).split("\n")
