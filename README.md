@@ -152,10 +152,13 @@ is still Wilco.
   the window Wilco works in, and only while Wilco is awake. Asleep, nothing is sent anywhere. When Claude doesn't answer,
   Wilco checks whether its address can be reached; that check sends nothing.
 - **No account, no analytics.** There is no Wilco server. A log of each request stays on your Mac: when, how long and what
-  kind of step, never what was said (`VD_NO_LOG=1` turns it off). Versions up to 0.1.9 kept the words in it, too; the first
-  start of 0.1.10 cleans that. Claude Code kept those talks as well, in `~/.claude/projects/`. It no longer does, and what is
-  there stays until you delete it. It still notes steps that failed, with the name of what wasn't found, in
-  `~/Library/Caches/claude-cli-nodejs/`. "Show what it heard" in Wilco's menu holds the last 200 lines, only while Wilco is open.
+  kind of step, never what was said (`VD_NO_LOG=1` turns it off). "Show what it heard" in Wilco's menu holds the last 200
+  lines, only while Wilco is open.
+- **Up to 0.1.9 more was kept, all of it on your Mac.** Wilco's log held the words, too; the first time 0.1.10 listens, it
+  takes them out. Claude Code kept every talk, with a picture of each window Wilco looked at, in `~/.claude/projects/-`, and
+  the text of windows where a step didn't work in `~/Library/Caches/claude-cli-nodejs/-`. It no longer does. Wilco doesn't
+  touch what is there already; you can delete those two folders. (They hold the talks that were started from the top of your
+  disk, as Wilco's are.)
 
 ## What it costs
 
