@@ -1624,7 +1624,7 @@ def handle_words():
                 continue
             wake("phrase")
         if rest is not None:                    # "Hey Wilco, open a new tab": the request is what follows the name
-            text = rest
+            text = spoken(rest, getattr(text, "began", None))        # "Wilco, yes.": still older than the question that came after it
             if confirm[0] is None and (not text or FILLER.match(text)):      # else it may be the answer: "Hey Wilco, okay."
                 speak("I'm listening.")
                 continue
