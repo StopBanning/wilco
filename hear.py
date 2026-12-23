@@ -87,8 +87,11 @@ def log(**d):
         if not KEEP_WORDS:
             d = wordless(d)
         d["t"] = time.time()
-        with open(a.log, "a") as fh:
-            fh.write(json.dumps(d) + "\n")
+        try:
+            with open(a.log, "a") as fh:
+                fh.write(json.dumps(d) + "\n")
+        except OSError:                                      # a full disk: that is no reason to stop listening
+            pass
 
 def tidy_logs():
     """What earlier runs left. Up to 0.1.9 the words were in there too: they come out. And a few weeks are enough."""
