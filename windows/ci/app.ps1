@@ -177,6 +177,30 @@ Part 'the Python that is there is found' {
     }
 }
 
+Part 'talk.ps1 starts hear.py with that Python' {
+    $dir = Join-Path $Work 'a folder'; New-Item -ItemType Directory -Force $dir | Out-Null
+    Copy-Item (Join-Path $Repo 'talk.ps1'), (Join-Path $Repo 'prompt.txt'), $VdExe $dir
+    # In hear.py's place: it writes down which Python it runs on and how it was started.
+    "import sys; open(sys.argv[0] + '.txt', 'w').write('%s isolated=%d utf8=%d' % (sys.executable, sys.flags.isolated, sys.flags.utf8_mode))" |
+        Set-Content -Path (Join-Path $dir 'hear.py') -Encoding utf8
+    function Started([string]$python) {
+        $note = Join-Path $dir 'hear.py.txt'
+        if (Test-Path $note) { Remove-Item $note }
+        $i = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$dir\talk.ps1`" Notepad"
+        $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true
+        $i.EnvironmentVariables['VD_LISTEN'] = '1'; $i.EnvironmentVariables['VD_PILL'] = '0'
+        $i.EnvironmentVariables['VD_HOME'] = Join-Path $Work 'home'
+        if ($python) { $i.EnvironmentVariables['VD_PYTHON'] = $python }
+        $p = [System.Diagnostics.Process]::Start($i)
+        $all = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+        $got = if (Test-Path $note) { Get-Content -Raw $note } else { "not started; exit $($p.ExitCode); $all" }
+        Say "      $got"
+        return $got
+    }
+    Check ((Started $RealPy) -eq "$RealPy isolated=1 utf8=1") 'the one the tray app found'
+    Check ((Started '') -match 'python\.exe isolated=1 utf8=1$') 'started by hand, vd.exe finds one'
+}
+
 # A Python that is an app package, as the Microsoft Store's is: Windows keeps the files such a program makes in AppData
 # apart from other programs, and Wilco's "stop" and "yes" are small files that hear.py makes for vd.exe.
 Part 'a Python like the Store''s' {
@@ -191,11 +215,11 @@ Part 'a Python like the Store''s' {
   <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
   <Resources><Resource Language="en-us"/></Resources>
   <Applications>
-    <Application Id="Python" Executable="python.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="Python" Executable="python.exe" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
       <uap:VisualElements DisplayName="Wilco test Python" Description="For Wilco's tests" BackgroundColor="transparent" Square150x150Logo="logo.png" Square44x44Logo="logo.png" AppListEntry="none"/>
       <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="python.exe" EntryPoint="Windows.FullTrustApplication">
-          <uap5:AppExecutionAlias desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true"><uap5:ExecutionAlias Alias="python.exe"/></uap5:AppExecutionAlias>
+          <uap5:AppExecutionAlias desktop4:Subsystem="console"><uap5:ExecutionAlias Alias="python.exe"/></uap5:AppExecutionAlias>
         </uap5:Extension>
       </Extensions>
     </Application>

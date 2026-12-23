@@ -163,7 +163,8 @@ tested" list below is covered, apart from what is named here.
 ## How to try it on a PC (exact steps)
 
 **1. Install, once.**
-- **Python 3:** from python.org, with "py launcher" ticked.
+- **Python 3.9 or newer:** from python.org, or the one you have. Wilco takes the `py` launcher if there is one, else
+  `python.exe`.
 - **Claude Code:** run `irm https://claude.ai/install.ps1 | iex` in PowerShell, then run `claude` once to sign in.
 - **Speech:** in Settings > Time & language > Speech, install your language's speech pack. Windows 11 24H2 may no
   longer have the recognizer this uses; `Wilco.exe --check` says so. Then use Larynx (see "Not done yet").
