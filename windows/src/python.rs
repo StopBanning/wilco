@@ -19,14 +19,15 @@ pub struct Python {
     pub version: String,
 }
 
-/// The one Wilco uses: found once, then remembered for as long as its file is there. While there is none, every call
-/// looks again, so one that was just installed is noticed.
+/// The one Wilco uses: VD_PYTHON when it names one that runs, else the first that is found. Found once, it is remembered
+/// for as long as its file is there. While there is none, every call looks again, so one just installed is noticed.
 pub fn find() -> Option<Python> {
     static FOUND: Mutex<Option<Python>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
     if !found.as_ref().is_some_and(|p| there(&p.path)) {
         let env = |k: &str| std::env::var_os(k);
-        let all = places(env("WINDIR").as_deref(), env("LOCALAPPDATA").as_deref(), env("PATH").as_deref());
+        let mut all: Vec<PathBuf> = env("VD_PYTHON").filter(|p| !p.is_empty()).map(PathBuf::from).into_iter().collect();
+        all.extend(places(env("WINDIR").as_deref(), env("LOCALAPPDATA").as_deref(), env("PATH").as_deref()));
         *found = first(&all, LIMIT);
     }
     found.clone()

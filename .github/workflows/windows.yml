@@ -122,6 +122,11 @@ jobs:
           if ($code -ne 0) { Write-Output 'vd.exe apps failed from the package'; exit 1 }
           Write-Output 'the package runs on its own'
 
+      # On the copy: Python leaves a __pycache__ next to hear.py.
+      - name: The whole program, from Wilco.exe to a key pressed in Notepad
+        shell: pwsh
+        run: windows/ci/whole.ps1 (Join-Path $env:RUNNER_TEMP 'try-the-download')
+
       - name: Upload the download
         uses: actions/upload-artifact@v4
         with:

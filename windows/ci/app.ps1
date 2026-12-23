@@ -5,69 +5,11 @@
 #   #52  setup said Python was missing on a PC that has one, but not the `py` launcher
 #   #53  while paused, the pill had a green dot and a Stop button that did nothing
 # Nothing here talks, listens or needs a Claude account. Pictures and words go to smoke-out\, which is uploaded.
-$ErrorActionPreference = 'Stop'
-$Repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$Transcript = 'app-transcript.txt'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $Rel = Join-Path $Repo 'windows\target\release'
 $VdExe = Join-Path $Rel 'vd.exe'
 $Wilco = Join-Path $Rel 'wilco.exe'
-$Out = Join-Path $Repo 'smoke-out'
-New-Item -ItemType Directory -Force $Out | Out-Null
-$Transcript = Join-Path $Out 'app-transcript.txt'
-$Work = Join-Path $env:RUNNER_TEMP ('wilco-app-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-New-Item -ItemType Directory -Force $Work | Out-Null
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type @'
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
-public static class Win {
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
-    public class W { public IntPtr H; public string Class, Title; public uint Pid; public bool Visible; public RECT R; }
-    delegate bool Each(IntPtr h, IntPtr l);
-    [DllImport("user32.dll")] static extern bool EnumWindows(Each e, IntPtr l);
-    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, Each e, IntPtr l);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
-    static W Of(IntPtr h) {
-        var t = new StringBuilder(512); var c = new StringBuilder(256); uint p; RECT r;
-        GetWindowTextW(h, t, 512); GetClassNameW(h, c, 256); GetWindowThreadProcessId(h, out p); GetWindowRect(h, out r);
-        return new W { H = h, Class = c.ToString(), Title = t.ToString(), Pid = p, Visible = IsWindowVisible(h), R = r };
-    }
-    public static List<W> Top() { var l = new List<W>(); EnumWindows((h, x) => { l.Add(Of(h)); return true; }, IntPtr.Zero); return l; }
-    public static List<W> In(IntPtr p) { var l = new List<W>(); EnumChildWindows(p, (h, x) => { l.Add(Of(h)); return true; }, IntPtr.Zero); return l; }
-}
-'@
-
-$script:Fails = [System.Collections.Generic.List[string]]::new()
-function Say([string]$s) { Write-Host $s; Add-Content -Path $Transcript -Value $s -Encoding utf8 }
-function Check([bool]$ok, [string]$what) {
-    if ($ok) { Say "PASS  $what" } else { Say "FAIL  $what"; $script:Fails.Add($what) }
-}
-function Part([string]$name, [scriptblock]$do) {
-    Say "`n---- $name"
-    try { & $do } catch { Say "FAIL  $name stopped: $_ ($($_.InvocationInfo.ScriptLineNumber))"; $script:Fails.Add("$name stopped: $_") }
-}
-function WaitFor([scriptblock]$test, [int]$seconds = 15) {
-    $end = (Get-Date).AddSeconds($seconds)
-    while ((Get-Date) -lt $end) { $v = & $test; if ($v) { return $v }; Start-Sleep -Milliseconds 100 }
-    return $null
-}
-function Picture($r, [string]$name) {
-    $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size); $g.Dispose()
-    $bmp.Save((Join-Path $Out "$name.png"))
-    return $bmp
-}
-# Only programs this script started, each by its own process.
-$script:Mine = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
-function Open-Mine([string]$exe, [string[]]$with = @()) {
-    $p = if ($with.Count) { Start-Process -FilePath $exe -ArgumentList $with -PassThru } else { Start-Process -FilePath $exe -PassThru }
-    $script:Mine.Add($p); return $p
-}
 
 # ------------------------------------------------------------------------------------------------ #53, the pill
 Part 'the pill says what is true' {
@@ -151,10 +93,7 @@ function PythonLine([string]$windir, [string]$local, [string[]]$path) {
     Say "      $line"
     return $line
 }
-$RealPy = (Get-Command python.exe).Source
-$RealDir = Split-Path $RealPy
 $None = Join-Path $Work 'nothing'; New-Item -ItemType Directory -Force $None | Out-Null
-$Alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\python.exe'
 Part 'the Python that is there is found' {
     Say "      this PC: $RealPy; launcher: $(Test-Path "$env:SystemRoot\py.exe")"
     # What Windows has without Python: a python.exe that only names the Store.
@@ -201,72 +140,4 @@ Part 'talk.ps1 starts hear.py with that Python' {
     Check ((Started '') -match 'python\.exe isolated=1 utf8=1$') 'started by hand, vd.exe finds one'
 }
 
-# A Python that is an app package, as the Microsoft Store's is: Windows keeps the files such a program makes in AppData
-# apart from other programs, and Wilco's "stop" and "yes" are small files that hear.py makes for vd.exe.
-Part 'a Python like the Store''s' {
-    $pkg = Join-Path $Work 'package'; New-Item -ItemType Directory -Force $pkg | Out-Null
-    robocopy $RealDir $pkg /E /XD site-packages test Scripts Doc include libs tcl __pycache__ /NFL /NDL /NJH /NJS | Out-Null
-    $logo = New-Object System.Drawing.Bitmap 150, 150; $logo.Save((Join-Path $pkg 'logo.png')); $logo.Dispose()
-    @'
-<?xml version="1.0" encoding="utf-8"?>
-<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5" xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap uap5 desktop4 rescap">
-  <Identity Name="WilcoTest.Python" Publisher="CN=WilcoTest" Version="1.0.0.0" ProcessorArchitecture="x64"/>
-  <Properties><DisplayName>Wilco test Python</DisplayName><PublisherDisplayName>Wilco test</PublisherDisplayName><Logo>logo.png</Logo></Properties>
-  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
-  <Resources><Resource Language="en-us"/></Resources>
-  <Applications>
-    <Application Id="Python" Executable="python.exe" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
-      <uap:VisualElements DisplayName="Wilco test Python" Description="For Wilco's tests" BackgroundColor="transparent" Square150x150Logo="logo.png" Square44x44Logo="logo.png" AppListEntry="none"/>
-      <Extensions>
-        <uap5:Extension Category="windows.appExecutionAlias" Executable="python.exe" EntryPoint="Windows.FullTrustApplication">
-          <uap5:AppExecutionAlias desktop4:Subsystem="console"><uap5:ExecutionAlias Alias="python.exe"/></uap5:AppExecutionAlias>
-        </uap5:Extension>
-      </Extensions>
-    </Application>
-  </Applications>
-  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
-</Package>
-'@ | Set-Content -Path (Join-Path $pkg 'AppxManifest.xml') -Encoding utf8
-    # Windows' own python.exe has the same name: this one takes its place, as the Store's does.
-    if (Test-Path $Alias) { Remove-Item -Force $Alias }
-    New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Force | Out-Null
-    Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -Value 1 -Type DWord
-    $reg = powershell.exe -NoProfile -Command "try { Add-AppxPackage -Register '$pkg\AppxManifest.xml' -ErrorAction Stop; 'registered' } catch { `$_.Exception.Message }"
-    Say "      $($reg -join ' ')"
-    if (-not (Test-Path $Alias)) { Say 'NOTE  this Windows did not take the test package: nothing measured'; return }
-    $real = Join-Path $env:APPDATA 'WilcoTest\run'; New-Item -ItemType Directory -Force $real | Out-Null
-    $own = Join-Path $env:USERPROFILE '.wilco-test'; New-Item -ItemType Directory -Force $own | Out-Null
-    Set-Content (Join-Path $real 'made-outside') 'x'; Set-Content (Join-Path $real 'made-outside-2') 'x'
-    $py = Join-Path $Work 'packaged.py'
-    @'
-import os, subprocess, sys
-print("version", sys.version.split()[0], "at", sys.executable)
-for d in sys.argv[1:]:
-    p = os.path.join(d, "from-python")
-    open(p, "w").write("x")
-    print("wrote", p, "->", os.path.realpath(p))
-    open(p + ".new", "w").write("y")
-    os.replace(p + ".new", p + "-replaced")
-    subprocess.run('cmd /c echo x > "%s-child"' % p)
-run = sys.argv[1]
-print("sees the file made outside:", os.path.exists(os.path.join(run, "made-outside")))
-os.remove(os.path.join(run, "made-outside"))
-os.replace(os.path.join(run, "from-python"), os.path.join(run, "made-outside-2"))
-'@ | Set-Content -Path $py -Encoding utf8
-    & $Alias -I $py $real $env:TEMP $own | ForEach-Object { Say "      $_" }
-    Say "      its exit code: $LASTEXITCODE"
-    foreach ($d in $real, $env:TEMP, $own) {
-        foreach ($f in 'from-python', 'from-python-replaced', 'from-python-child') {
-            Say "      other programs see $f in ${d}: $(Test-Path (Join-Path $d $f))"
-        }
-    }
-    Say "      the file made outside and deleted by Python is gone: $(-not (Test-Path (Join-Path $real 'made-outside')))"
-    Say "      the file made outside and replaced by Python holds: $(Get-Content (Join-Path $real 'made-outside-2'))"
-    Say "      Wilco with only this Python: $(PythonLine $None $env:LOCALAPPDATA @((Split-Path $Alias)))"
-}
-
-foreach ($p in $script:Mine) { if (-not $p.HasExited) { $p.Kill() } }
-Say "`n---- result"
-if ($script:Fails.Count) { Say "$($script:Fails.Count) check(s) failed:"; $script:Fails | ForEach-Object { Say "  $_" }; exit 1 }
-Say 'all checks passed'
-exit 0
+Finish
