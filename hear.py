@@ -530,7 +530,7 @@ def read_answers(proc):
                 pill_idle()
             elif stop_seen[0]:
                 pill(state="ready", status="Stopped")
-            elif listening.is_set():
+            elif listening.is_set() and not asleep.is_set():     # it may just have fallen asleep, and the pill says so
                 pill(state="ready", status="Listening")
 
 # ---- when Claude's program ends by itself (21 Dec): it crashed, or the Mac ran out of memory. Wilco used to end with it,
