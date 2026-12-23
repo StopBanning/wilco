@@ -10,6 +10,7 @@
 #
 # Larynx writes sentences with a capital and a full stop, and hear.py's "does it sound finished?" rule needs the full
 # stop: dictation here has none, so one is added. VD_STT_CULTURE picks the language (for example en-GB).
+# VD_STT_WORDS=0 leaves out Wilco's own words (see below), for tests.
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -31,6 +32,27 @@ try {
     if (-not $info) { $info = $all[0] }
     $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine $info
     $engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+    # The few words that Wilco itself acts on, and its name, which no dictionary has: the dictionary alone made "They will
+    # go" of "Hey Wilco", and "To stop" of "Stop" (22 Dec, Windows' own voices). Each one is a whole phrase, because with
+    # "stop" alone in here "Stop it" came out as "To stop it". "Yes" isn't one of them: the dictionary gets it right, and
+    # a wrong "yes" could do the most harm.
+    if ($info.Culture.TwoLetterISOLanguageName -eq 'en' -and $env:VD_STT_WORDS -ne '0') {
+        try {
+            $name = if ("$env:VD_NAME".Trim()) { "$env:VD_NAME".Trim() } else { 'Wilco' }
+            foreach ($more in $false, $true) {
+                $c = New-Object System.Speech.Recognition.Choices
+                $c.Add([string[]]$(if ($more) { "hey $name", "okay $name" } else {
+                    'stop', "$name stop", 'stop it', 'stop that', 'cancel', 'never mind', 'stop listening', 'no', "hey $name", $name, 'wake up', "$name wake up" }))
+                $b = New-Object System.Speech.Recognition.GrammarBuilder
+                $b.Culture = $info.Culture
+                $b.Append($c)
+                if ($more) { $b.AppendDictation() }          # "Hey Wilco, open Notepad"
+                $g = New-Object System.Speech.Recognition.Grammar $b
+                $g.Name = if ($more) { 'its name, and more' } else { 'own' }
+                $engine.LoadGrammar($g)
+            }
+        } catch { }                                          # the dictionary alone still hears most of what is said
+    }
     $engine.BabbleTimeout = [TimeSpan]::FromSeconds(0)
     $engine.InitialSilenceTimeout = [TimeSpan]::FromSeconds(0)
     $engine.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(500)
@@ -51,12 +73,16 @@ while ($true) {
         $id = $req.id
         if ($req.cmd -ne 'transcribe') { Say-Line @{ id = $id; error = "unknown cmd $($req.cmd)" }; continue }
         $engine.SetInputToWaveFile($req.path)
-        $parts = @()
-        # A piece can hold more than one phrase: read until the file ends.
-        while ($true) {
-            $r = $engine.Recognize()
-            if ($null -eq $r) { break }
-            if ($r.Text) { $parts += $r.Text }
+        $parts = @(); $sure = @()
+        # A piece can hold more than one phrase: read until the file ends. Then the recognizer has no input any more, and
+        # Recognize says so with an error (22 Dec: that error threw away the words of every piece). Nothing back for one
+        # phrase means that it understood nothing there; the next one may still come.
+        for ($n = 0; $n -lt 50; $n++) {
+            try { $r = $engine.Recognize() } catch { if ($n -gt 0) { break }; throw }
+            if ($r -and $r.Text) {
+                $parts += $(if ($r.Grammar.Name -eq 'own' -and $r.Text -like '* stop') { 'stop' } else { $r.Text })
+                $sure += ('{0} {1:N2}' -f $r.Grammar.Name, $r.Confidence).Trim()
+            }
         }
         $engine.SetInputToNull()
         $text = ($parts -join ' ').Trim()
@@ -64,7 +90,7 @@ while ($true) {
             $text = $text.Substring(0, 1).ToUpper() + $text.Substring(1)
             if ($text -notmatch '[.?!]$') { $text += '.' }
         }
-        Say-Line @{ id = $id; text = $text }
+        Say-Line @{ id = $id; text = $text; sure = ($sure -join ', ') }
     } catch {
         try { $engine.SetInputToNull() } catch {}
         Say-Line @{ id = $id; text = ''; error = "$($_.Exception.Message)" }
