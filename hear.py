@@ -990,14 +990,15 @@ def dropped_note():
             "dropped. Some of it may already be done, so look first, and only do it if they ask for it again.)\n")
 
 def plain_error(m, said, asked):
-    """An error in words that can be said aloud. What Claude Code says in words of its own (the plan's limit is reached,
-    nobody is signed in) stays as it is."""
+    """An error in words that can be said aloud. What Claude Code says in words of its own (the plan's limit is reached)
+    stays as it is, but not its "Not logged in", which goes on about /login and a terminal (23 Dec)."""
     if "abort" in str(m.get("terminal_reason")):      # stopped: whoever stopped it has said so
         return ""
-    if said and "API Error" not in said:
+    signed_out = m.get("api_error") == "no_credential" or said.startswith("Not logged in")
+    if said and "API Error" not in said and not signed_out:
         return said
     dropped[0] = asked
-    if m.get("api_error_status") in (401, 403):
+    if signed_out or m.get("api_error_status") in (401, 403):
         return "Claude wants you to sign in again, so that isn't finished."
     if m.get("api_error") == "connection_failed":
         return "I couldn't reach Claude, so that isn't finished. Please say it again in a minute."
