@@ -803,8 +803,8 @@ impl Backend for Uia {
         apps::send_key(key)
     }
 
-    fn type_text(&mut self, text: &str) {
-        apps::type_text(text)
+    fn type_text(&mut self, text: &str, stop: &dyn Fn() -> bool) -> usize {
+        apps::type_text(text, stop)
     }
 
     fn scroll(&mut self, pid: u32, up: bool) -> Option<f64> {

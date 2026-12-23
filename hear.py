@@ -160,23 +160,77 @@ pending = [0]
 last_out = [time.time()]
 last_step = [time.time()]      # the agent's last message or tool result (not status lines)
 
-# ---- stop: a spoken "stop" or the pill's stop button ends what the agent is doing, at once
+# ---- stop: a spoken "stop", the stop key or the pill's stop button ends what the agent is doing, at once
 STOP_FILE = os.path.join(plat.run_dir(), "vd-stop-" + a.overlay_id) if a.overlay_id else None
-STOP_WORDS = {"stop", "stop it", "stop that", "stop stop", "stop now", "cancel", "cancel that", "never mind", "nevermind",
-              "wait stop", "no stop", "abort"}
+# When it was last stopped. The next request takes the stop file away, and the hands may still be busy with a step of the
+# old one (typing a page, waiting): they go by this too, so what was begun before a stop stays stopped (22 Dec).
+STOP_MARK = os.path.join(plat.run_dir(), "vd-stopped-" + a.overlay_id) if a.overlay_id else None
 stop_seen = [False]
+
+# 22 Dec: only "stop" and a few like it counted. "Please stop." and "Stop, stop, stop." went to the agent as something
+# said, and it worked on for seconds. Now the small words and repeats that people put around it don't matter. It is still
+# the whole of what was said, never a part of it: "Stop the video" and "Don't stop" are requests. "So" is not among the
+# small words: a "Don't stop." may be written "So stop.".
+STOP_LEAD = (r"(?:(?:please|okay|ok|oh|hey|no|wait|hold on|hang on|just|now|well|actually|sorry|right|all ?right|you know what"
+             r"|um+|uh+|er+m?|ah+|hm+|mm+|i said|you can|(?:can|could|would|will) you|i (?:want|need) you to) )*")
+STOP_TAIL = r"(?: (?:please|now|right now|right away|at once|already|okay|ok|no|thanks|thank you|um+|uh+))*"
+STOP_CORE = (r"(?:stop(?: (?:it|that|this|everything|(?:right )?t?here|doing (?:it|that|this)|what you(?:'re| are) doing))?"
+             r"|cancel(?: that)?|never ?mind(?: (?:about )?(?:it|that))?|forget (?:about )?(?:it|that)|abort)")
+STOP_SAID = re.compile("(?:%s%s%s(?: |$))+" % (STOP_LEAD, STOP_CORE, STOP_TAIL))
+# These stop it only while it works: at any other time they are said to somebody, or about what is on the screen.
+STOP_HOLD = re.compile("(?:%s(?:(?:wait|hold on|hang on)(?: (?:just )?(?:a|one) (?:second|2nd|sec|minute|moment|bit))?|cancel (?:it|this))%s(?: |$))+"
+                       % (STOP_LEAD, STOP_TAIL))
+STOP_OWN = re.compile(r"stop|cancel|never|mind|forget|abort|wait|hold|hang|not|.*n't")       # never taken for the name
+
+def nameless(ws):
+    """The words without the assistant's name ("Wilco, stop.", "Stop, Wilco."), which may be written as two ("will co")."""
+    keep, i = [], 0
+    while i < len(ws):
+        k = next((k for k in (2, 1) if len(ws[i:i + k]) == k and not any(STOP_OWN.match(w) for w in ws[i:i + k])
+                  and max(wakeword.similar("".join(ws[i:i + k]), n) for n in [NAME, *HEARD_AS]) >= 0.75), 0)
+        if not k:
+            keep.append(ws[i])
+        i += k or 1
+    return keep
+
+def stop_phrase(text):
+    """"stop" when that is all it says, "wait" for the ones that only count while it works, "" for anything else."""
+    ws = re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower().replace("\u2019", "'"))
+    if not 0 < len(ws) <= 14:
+        return ""
+    # "St- stop.": the start of a word, cut off, and then the word.
+    ws = [w for w, then in zip(ws, ws[1:] + [""]) if not (len(w) < 4 and w != then and then.startswith(w))]
+    said = " ".join(nameless(ws))
+    return "stop" if STOP_SAID.fullmatch(said) else "wait" if STOP_HOLD.fullmatch(said) else ""
+
+def means_stop(text):
+    """Said or typed now, it stops what is going on."""
+    kind = stop_phrase(text)
+    return kind == "stop" or (kind == "wait" and busy.is_set())
+
+def anything_to_stop():
+    return busy.is_set() or confirm[0] is not None or talks()
+
+def remove(f):
+    try:
+        f and os.remove(f)
+    except OSError:
+        pass
 
 def clear_stop():
     stop_seen[0] = False
-    if STOP_FILE:
-        try:
-            os.remove(STOP_FILE)
-        except OSError:
-            pass
+    remove(STOP_FILE)
+
+def forget_stop():
+    """Nothing is left behind, and nothing of an earlier Wilco counts."""
+    clear_stop()
+    remove(STOP_MARK)
 
 def halt(why):
-    """The screen tool looks for this file before every step: nothing more is pressed."""
+    """The screen tool looks for these files before every step, and while it types: nothing more is pressed."""
     stop_seen[0] = True
+    if STOP_MARK:
+        open(STOP_MARK, "w").write(why)
     if STOP_FILE and not os.path.exists(STOP_FILE):
         open(STOP_FILE, "w").write(why)
 
@@ -204,17 +258,28 @@ def stop_now(why):
     pill(state="ready", status="Stopped")
     speak("Stopped.")
 
+def be_quiet(why):
+    """Nothing runs, it only talks: its voice ends, and nothing else does. No "Stopped.", the silence says it. 22 Dec: the
+    pill's stop button put it to sleep then, and the voice read on to the end of the letter."""
+    hush()
+    agent_asked[0] = 0.0                    # a "Yeah." from the room is no answer to "Go on?" when nobody heard that
+    log(event="quiet", why=why)
+    pill_idle()
+
 import atexit
-atexit.register(clear_stop)          # leave no stop file behind
+atexit.register(forget_stop)         # leave no stop file behind
 
 # ---- speaking (17 Dec): answers, questions and "Stopped" are said out loud, for people who can't see the screen.
 # The microphone is muted while it speaks and a moment after (the speakers would otherwise be heard as the person),
-# so a spoken "stop" can't cut it short; the pill's stop button can. With VoiceOver on, VoiceOver says it instead, in
+# so a spoken "stop" can't cut it short; the stop key and the pill's stop button can. With VoiceOver on, VoiceOver says it instead, in
 # the person's own voice and speed. VD_SPEAK=0 turns it off (the speaker races set that); VD_VOICE / VD_RATE pick the
 # voice and words per minute for macOS's say (default: the voice chosen in System Settings, Spoken Content).
 SPEAK = os.environ.get("VD_SPEAK", "1") != "0"
-speak_q = queue.Queue()
+speak_q = queue.Queue()              # (how often it had been hushed by then, what to say)
 speaking = [None]
+saying = [False]                     # it says some words, or has them and waits for the person to finish talking
+hushed = [0]
+voice_lock = threading.Lock()        # a voice is never started just after it was told to be quiet
 speech_on = threading.Event()        # set while it speaks and for the echo's tail after
 
 def voiceover_on():
@@ -258,7 +323,7 @@ def for_speech(text, whole=False):
 
 def speak(text, whole=False):
     if SPEAK and text:
-        speak_q.put(for_speech(text, whole))
+        speak_q.put((hushed[0], for_speech(text, whole)))
 
 # Sounds: a soft tick when it has your request, a chime when it needs
 # you, and a sound as it falls asleep and wakes, so a person who isn't looking at the pill still knows. Quiet, macOS's
@@ -276,17 +341,26 @@ def earcon(name):
     if name == "heard":
         subprocess.Popen(sound_cmd(name), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        speak_q.put(("sound", name))
+        speak_q.put((hushed[0], ("sound", name)))
 
 def hush():
-    while not speak_q.empty():
-        try:
-            speak_q.get_nowait()
-        except queue.Empty:
-            break
-    p = speaking[0]
-    if p is not None and p.poll() is None:
-        p.kill()
+    """Whatever it says or was going to say is not said. 22 Dec: words already taken from the queue, waiting for the person
+    to finish talking, were said all the same after a "stop"."""
+    with voice_lock:
+        hushed[0] += 1
+        while not speak_q.empty():
+            try:
+                speak_q.get_nowait()
+            except queue.Empty:
+                break
+        p = speaking[0]
+        if p is not None and p.poll() is None:
+            p.kill()
+
+def talks():
+    """It is saying something, or about to. Its sounds don't count."""
+    with speak_q.mutex:
+        return saying[0] or any(isinstance(t, str) for _, t in speak_q.queue)
 
 def ears_say(cmd):
     e = ears
@@ -323,17 +397,20 @@ def say_limit(text):
         pace = 130
     return SAY_LIMIT + max(len(text.split()), len(text) / 4) * 120 / max(pace, 30)
 
-def run_voice(cmd, limit):
-    p = speaking[0] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def run_voice(cmd, limit, n):
+    with voice_lock:
+        if n != hushed[0]:
+            return
+        p = speaking[0] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         p.wait(limit)
     except subprocess.TimeoutExpired:
         log(event="voice_stuck", after=round(limit))
         p.kill()
 
-def say_one(text):
+def say_one(text, n):
     if isinstance(text, tuple):                                      # a sound
-        run_voice(sound_cmd(text[1]), 5)
+        run_voice(sound_cmd(text[1]), 5, n)
         time.sleep(0.2)
         return
     vo = voiceover_on()
@@ -341,33 +418,84 @@ def say_one(text):
     log(event="speak_start", text=text, how="voiceover" if vo else "say")
     if vo:
         pill(json=json.dumps({"announce": text}))
-        time.sleep(min(20, 0.6 + len(text.split()) / 2.6))           # VoiceOver gives no "done": a fair guess at its pace
+        until = t0 + min(20, 0.6 + len(text.split()) / 2.6)          # VoiceOver gives no "done": a fair guess at its pace
+        while time.time() < until and n == hushed[0]:
+            time.sleep(0.05)
     else:
-        run_voice(plat.say_cmd(HERE, text), say_limit(text))
+        run_voice(plat.say_cmd(HERE, text), say_limit(text), n)
     time.sleep(0.3)                                                  # the room's echo dies away
     log(event="speak_end", ms=round((time.time() - t0) * 1000))
 
 def speaker():
     while True:
-        text = speak_q.get()
-        # 18 Dec: muting the microphone closes the piece being said, so speaking over the person cut their words
-        # short and lost the rest. Wait for their pause first (at most 6 s).
-        waited = time.time()
-        while talking.is_set() and time.time() - waited < 6:
-            time.sleep(0.05)
-        speech_on.set()
-        ears_say("mute")
+        n, text = speak_q.get()
+        saying[0] = isinstance(text, str)
         try:
-            say_one(text)
+            # 18 Dec: muting the microphone closes the piece being said, so speaking over the person cut their words
+            # short and lost the rest. Wait for their pause first (at most 6 s).
+            waited = time.time()
+            while talking.is_set() and time.time() - waited < 6 and n == hushed[0]:
+                time.sleep(0.05)
+            if n == hushed[0]:                       # not stopped while it waited
+                speech_on.set()
+                ears_say("mute")
+                say_one(text, n)
         finally:
+            saying[0] = False
             # 22 Dec: always, whatever went wrong while it spoke. A voice that hung or could not start left the
             # microphone muted for good, with "Listening" still on the pill: nothing said could bring it back.
-            if speak_q.empty():
+            if speak_q.empty() and speech_on.is_set():
                 speech_on.clear()
                 if listening.is_set():
                     ears_say("unmute")
 
 threading.Thread(target=keep_going(speaker), daemon=True).start()
+
+# ---- the stop key (22 Dec): Esc, or the one chosen in the settings (VD_STOP_KEY; "off" for none). `vd stopkey` asks macOS
+# for that one key, and only while there is something to stop: it works, asks or talks. The rest of the time the key is the
+# front app's, as ever, and Wilco is told about no other key. Mac only for now. Without that helper all else works as before.
+STOP_KEY = (os.environ.get("VD_STOP_KEY") or "esc").strip().lower()
+key_helper = [None]
+key_on = [False]
+
+def start_stop_key():
+    if plat.WINDOWS or STOP_KEY in ("off", "none", "no", "0", "-") or a.dry or a.feed:       # a recording: a test
+        return
+    try:
+        p = key_helper[0] = subprocess.Popen([a.vd or plat.exe(HERE, "vd"), "stopkey", "--key", STOP_KEY], stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except OSError as e:
+        log(event="stop_key_gone", why=repr(e)[:200])
+        return
+    threading.Thread(target=read_stop_key, args=(p,), daemon=True).start()
+
+def read_stop_key(p):
+    for line in p.stdout:
+        if line.strip() == "pressed":
+            key_pressed()
+        elif line.strip():
+            log(event="stop_key", says=line.strip()[:200])
+    key_helper[0] = None
+    if not ending.is_set():
+        log(event="stop_key_gone", code=p.wait())
+
+def key_pressed():
+    """It may come just as the work ends: then there is nothing to do, and it does nothing."""
+    if busy.is_set() or confirm[0] is not None:
+        if not stop_seen[0]:                    # pressed again while it is stopping
+            stop_now("key")
+    elif talks():
+        be_quiet("key")
+
+def arm_stop_key():
+    p, want = key_helper[0], anything_to_stop()
+    if p is not None and want != key_on[0]:
+        key_on[0] = want
+        try:
+            p.stdin.write("on\n" if want else "off\n")
+            p.stdin.flush()
+        except (OSError, ValueError):
+            pass
 
 # ---- asking first (17 Dec): the screen tool waits for the person's yes before anything that can spend, send or
 # delete. It writes the question to the confirm file; what the microphone hears next answers it. Only a whole short
@@ -382,6 +510,8 @@ NO_START = {"no", "nope", "nah", "don't", "dont", "stop", "cancel", "wait", "nev
 YES_NAMED = os.environ.get("VD_YES") == "named"     # the yes must name the action: "yes, delete"
 
 def yes_or_no(text, word=""):
+    if stop_phrase(text):                       # "Please stop.", "Okay, stop.", "Hold on.": it asked again after these (22 Dec)
+        return "no"
     words = [w for w in re.sub(r"[^\w' ]", " ", text.lower()).split() if w not in ("um", "uh", "erm")]
     # "Y-yes.", "Yes, yes, yes.", "Yep, yep.": a stutter's letter and a repeated word are not more words.
     words = [w for i, w in enumerate(words) if not (len(w) == 1 and w not in ("i", "a"))]
@@ -410,12 +540,16 @@ def answer_confirm(ans, text):
     log(event="confirm_answer", answer=ans, text=text)
     out("> " + text + {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
 
-def watch_stop_button():
-    while STOP_FILE:
+def watch_stop():
+    while True:
         time.sleep(0.1)
-        if not stop_seen[0] and os.path.exists(STOP_FILE):
+        arm_stop_key()
+        if STOP_FILE and not stop_seen[0] and os.path.exists(STOP_FILE):
             if busy.is_set() or confirm[0]:
                 stop_now("button")
+            elif talks():
+                clear_stop()
+                be_quiet("button")
             else:                                           # nothing running: the button puts the listening to sleep
                 clear_stop()
                 log(event="stop_button_idle")
@@ -956,6 +1090,7 @@ def _transcribe(path, n):
 seg_n = [0]
 early_sent = [False]          # this piece's early cut was sent, so its final piece carries only the rest
 early_text = [None]           # the early cut's words when it was not sent: reused when nothing was said after it
+early_stop = [False]          # what was sent early was a stop
 
 # ---- waiting for the rest (18 Dec). People pause in the middle of what they say: to find a word, to breathe, or
 # because speaking takes effort. A pause used to end the request, so "open Wikipedia and search for ... red pandas"
@@ -1147,6 +1282,13 @@ def back_to_listening():
     else:
         pill_busy() if busy.is_set() else pill_idle()
 
+def drop_held():
+    """"Stop" drops what was being said too."""
+    with held_lock:
+        dropped = held[:]; held.clear(); _cancel_held_timer()
+    for p, _ in dropped:
+        remove(p)
+
 def take_piece(path, text, began=None):
     """A finished piece of sound and its words: held for the rest, or handed on at once."""
     if not text:                                  # a cough, a click, a machine: nothing new, so any wait goes on
@@ -1156,23 +1298,15 @@ def take_piece(path, text, began=None):
             pass
         resume_held()
         return
-    low = text.lower().strip(" .!?,")
     # Asleep, only a piece that wakes it is worth waiting on ("Hey Wilco, open Wikipedia and search for ... red
     # pandas"); anything else is dropped at once, as before.
     with held_lock:
         holding = bool(held)
     asleep_other = asleep.is_set() and not holding and woke(text) is None
-    now = (asleep_other or teach_left[0] > 0 or confirm[0] is not None or low in STOP_WORDS
-           or low.replace(",", "") in STOP_WORDS)
-    if now:
-        if low in STOP_WORDS or low.replace(",", "") in STOP_WORDS:
-            with held_lock:                       # "stop" drops what was being said too
-                dropped = held[:]; held.clear(); _cancel_held_timer()
-            for p, _ in dropped:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+    stops = means_stop(text)
+    if asleep_other or teach_left[0] > 0 or confirm[0] is not None or stops:
+        if stops:
+            drop_held()
         else:
             flush_held()
         try:
@@ -1255,9 +1389,15 @@ def read_ears(proc):
             yn = yes_or_no(text, c.get("word", "")) if c is not None else None
             with held_lock:
                 holding = bool(held)
+            # "Stop" at the first pause, while there is something to stop: half a second sooner (22 Dec). With nothing to
+            # stop it waits for the whole pause, for people who say "Stop ... the video".
+            stops = stop_phrase(text) == "stop" and anything_to_stop() and not asleep.is_set()
             # A yes is never taken early: "Yes, ... no, wait!" must not place the order (18 Dec). A no can be.
-            go = (sure_done(text) and not holding and not asleep.is_set() and c is None) or yn == "no"
+            go = (sure_done(text) and not holding and not asleep.is_set() and c is None) or yn == "no" or stops
             early_text[0] = None if go else text
+            early_stop[0] = stops
+            if stops:
+                drop_held()
             log(event="early", text=text if not asleep.is_set() else "[asleep, %d chars]" % len(text), sent=go, asr_ms=round((time.time() - t0) * 1000),
                 speech_end=m["at"] - m["silenceMs"] / 1000.0, cut_at=m["at"])
             if go:
@@ -1273,15 +1413,20 @@ def read_ears(proc):
             c = confirm[0]
             if c is not None and started < confirm_at[0]:
                 # Begun before the question was asked: not an answer to it ("Okay" said to someone else).
-                log(event="before_question", seconds=m.get("seconds"))
+                # Unless it is "stop", which is meant for whatever is going on (22 Dec: it was dropped too).
+                said = ""
+                if not aside and not early_sent[0] and m.get("path") and (m.get("seconds") or 0) < 5:
+                    seg_n[0] += 1
+                    said = transcribe(m["path"], seg_n[0])
+                stops = stop_phrase(said) == "stop"
+                log(event="before_question", seconds=m.get("seconds"), stops=stops)
                 for f in (m.get("path"), m.get("restPath")):
-                    try:
-                        f and os.remove(f)
-                    except OSError:
-                        pass
+                    remove(f)
                 if not aside:
                     early_sent[0] = False; early_text[0] = None
                     back_to_listening()
+                if stops:
+                    words.put(spoken(said, started))
                 continue
             seg_n[0] += 1
             t0 = time.time()
@@ -1295,6 +1440,9 @@ def read_ears(proc):
                 # The sentence already went: only what was said after it (if anything) is new.
                 text = transcribe(rest, seg_n[0]) if rest else ""
                 keep = rest
+                if text and early_stop[0]:               # "Stop ... the video.": it has stopped, and all of it is the request
+                    seg_n[0] += 1
+                    text, keep = transcribe(m["path"], seg_n[0]) or text, m["path"]
             elif m.get("early") and reuse is not None and not m.get("restSpeechMs"):
                 text = reuse                             # nothing was said after the early cut: same words
                 keep = m["path"]
@@ -1377,6 +1525,7 @@ def handle_words():
                 speak("I'm listening.")
                 continue
         low = text.lower().strip(" .!?,")
+        stops = means_stop(text)
         c = confirm[0]
         if c and text:
             ans = yes_or_no(text, c.get("word", ""))
@@ -1385,7 +1534,7 @@ def handle_words():
                 continue
             if ans:
                 answer_confirm(ans, text); busy_now()
-                if ans == "no" and (low in STOP_WORDS or low.replace(",", "") in STOP_WORDS):
+                if stop_phrase(text) == "stop":
                     stop_now("voice")
                 continue
             log(event="confirm_unclear", text=text)
@@ -1402,7 +1551,7 @@ def handle_words():
             if not busy.is_set():
                 pill(state="ready", status="Listening")
             continue
-        if low in STOP_WORDS or low.replace(",", "") in STOP_WORDS:
+        if stops:
             out("> " + text)
             stop_now("voice")
             continue
@@ -1748,7 +1897,7 @@ def watch_slow():
 
 def finish(code=0):
     ending.set()
-    clear_stop()
+    forget_stop()
     stop_ears()
     for p in (larynx, claude):
         try:
@@ -1767,11 +1916,12 @@ ready = larynx_ready()
 if not ready or ready.get("event") != "ready":
     out("Larynx could not start: " + json.dumps(ready))
     finish(1)                                    # not what anybody asked for: the app tries again
-clear_stop()                                     # left by a Wilco that ended before it could tidy up: the app gives every
+forget_stop()                                    # left by a Wilco that ended before it could tidy up: the app gives every
 forget_question()                                # one the same id, and an old question must not be asked again
-for target in (read_claude, handle_words, watch_stop_button, watch_sleep, watch_ears, watch_slow, watch_line):
+for target in (read_claude, handle_words, watch_stop, watch_sleep, watch_ears, watch_slow, watch_line):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
+start_stop_key()
 if CAME_BACK == "asleep":
     asleep.set(); asleep_since[0] = time.time()
 if a.feed or (os.environ.get("VD_LISTEN_NOW") == "1" and CAME_BACK != "paused"):
@@ -1818,6 +1968,8 @@ try:
                 set_listening(not listening.is_set())
                 if listening.is_set():
                     busy_now()
+        elif means_stop(line):
+            stop_now("typed")
         else:
             ask(line, "typed")
 except KeyboardInterrupt:

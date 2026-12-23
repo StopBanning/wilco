@@ -150,7 +150,7 @@ let settingEnv: [(key: String, env: String)] = [
     ("name", "VD_NAME"), ("theme", "VD_THEME"), ("textScale", "VD_TEXT_SCALE"), ("mark", "VD_MARK"), ("rate", "VD_RATE"),
     ("patience", "VD_PATIENCE"), ("pause", "VD_PAUSE"), ("sleepMin", "VD_SLEEP_MIN"), ("closeMin", "VD_CLOSE_MIN"),
     ("minLevel", "VD_MIN_LEVEL"),
-    ("yes", "VD_YES"), ("confirmS", "VD_CONFIRM_S"),
+    ("yes", "VD_YES"), ("confirmS", "VD_CONFIRM_S"), ("stopKey", "VD_STOP_KEY"),
 ]
 let settingFlags: [(key: String, env: String)] = [("glow", "VD_GLOW"), ("sounds", "VD_SOUNDS")]   // on unless turned off
 
@@ -360,6 +360,7 @@ struct SettingsView: View {
     @AppStorage("minLevel") var minLevel = "0.004"
     @AppStorage("yes") var yes = ""
     @AppStorage("confirmS") var confirmS = "25"
+    @AppStorage("stopKey") var stopKey = ""
     let voices: [String]
     let changed: () -> Void
 
@@ -415,6 +416,13 @@ struct SettingsView: View {
                     Text("Turns off after 20 minutes").tag("20")
                 }
             }
+            Section("Stopping") {
+                Picker("Key that stops it", selection: $stopKey) {
+                    Text("Esc").tag(""); Text("F13, for a switch or a spare key").tag("f13"); Text("No key").tag("off")
+                }
+                Text("It works while Wilco is busy, asking or talking. The rest of the time the key does what it always does. You can also say \u{201C}stop\u{201D}, or press the button on the pill.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Section("Look and sound") {
                 Picker("The pill", selection: $theme) { Text("Glass").tag("glass"); Text("White").tag("white"); Text("Black").tag("black") }
                 Picker("Text size", selection: $textScale) { Text("Normal").tag("1"); Text("Larger").tag("1.4"); Text("Largest").tag("1.8") }
@@ -429,7 +437,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520, height: 640)
         .onChange(of: [anyApp ? "1" : "0", model, voice, rate, name, theme, textScale, mark, glow ? "1" : "0", sounds ? "1" : "0",
-                       patience, pause, sleepMin, closeMin, minLevel, yes, confirmS]) { _, _ in changed() }
+                       patience, pause, sleepMin, closeMin, minLevel, yes, confirmS, stopKey]) { _, _ in changed() }
     }
 }
 
