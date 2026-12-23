@@ -194,6 +194,23 @@ def nameless(ws):
         i += k or 1
     return keep
 
+UMS = re.compile(r"u+m+|u+h+|er+m?|a+h+|h+m+|mm+")
+
+def fluent(ws):
+    """The words as they were meant: without ums, without the start of a word that was cut off ("Ch- change"), and what was
+    said twice in a row, a word or the whole sentence, only once ("Change the, change the AI")."""
+    ws, was = [w for w in ws if not UMS.fullmatch(w)], None
+    while ws != was:
+        was = ws                             # "No, now." and "Do that, that's fine." have no cut-off word in them
+        ws = [w for w, then in zip(ws, ws[1:] + [""])
+              if w in (then, "no") or not then.startswith(w) or (w != "i" and then.startswith(w + "'"))]
+        for k in range(len(ws) // 2, 0, -1):
+            i = next((i for i in range(len(ws) - 2 * k + 1) if ws[i:i + k] == ws[i + k:i + 2 * k]), None)
+            if i is not None:
+                ws = ws[:i] + ws[i + k:]
+                break
+    return ws
+
 def stop_phrase(text):
     """"stop" when that is all it says, "wait" for the ones that only count while it works, "" for anything else."""
     ws = re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower().replace("\u2019", "'"))
@@ -501,8 +518,8 @@ def arm_stop_key():
             pass
 
 # ---- asking first (17 Dec): the screen tool waits for the person's yes before anything that can spend, send or
-# delete. It writes the question to the confirm file; what the microphone hears next answers it. Only a whole short
-# "yes" counts as yes, never a sentence that has "yes" in it; anything that starts with no, don't, stop or cancel is no.
+# delete. It writes the question to the confirm file; what the microphone hears next answers it. A yes counts when the
+# sentence says nothing else. The same goes for a no: "No, send it to Bob instead." is a new request, and nothing is pressed.
 CONFIRM_FILE = os.path.join(plat.run_dir(), "vd-confirm-" + a.overlay_id) if a.overlay_id else None
 ANSWER_FILE = os.path.join(plat.run_dir(), "vd-answer-" + a.overlay_id) if a.overlay_id else None
 confirm = [None]                     # the question waiting for an answer: {"nonce", "question"}
@@ -520,29 +537,72 @@ ALSO_YES = re.compile(r"(?<![\w'])(?:yes|yeah|yep|yup|sure|okay|ok|please|then|a
                       r"post|order|payment|form|files?|folder|document|photos?|pictures?|event|app|(?:to (?:the )?)?trash)(?![\w'])")
 SMALL = {"to", "in", "on", "for", "from", "with", "and", "or", "of", "by", "at", "as", "all"}
 
-def yes_or_no(text, word="", question=""):
+# A yes in other words, and what may stand beside a yes or a no without saying more (23 Dec: "Yes, please do it." and "Go
+# ahead, please." were taken for new requests, and Wilco asked the same thing once more). "Okay" and "sure" alone count, see
+# YES. "Of course", "absolutely" and "please do" alone don't: a slow speaker's "not" may still come.
+CLEAR_YES = re.compile(r"(?<![\w'])(?:yes|yeah|yep|yup|correct|confirm(?:ed)?|that's right|go for it|press it|(?:let's )?do (?:it|that)|"
+                       r"go ahead)(?![\w'])")
+BESIDE = re.compile(r"(?<![\w'])(?:absolutely|definitely|certainly|of course|please do|"
+                    r"(?:that's|that is|it's|it is) (?:fine|okay|ok|good|great|right|correct|al(?:l ?)?right)|"
+                    r"i(?:'m| am) sure|i(?: want| would like|'d like)(?: you)?(?: (?:it|that|to))?|i (?:agree|do|would)|you (?:can|may)|"
+                    r"okay|ok|sure|al(?:l ?)?right|right now|right|please|just|well|oh|so|then|and|now|i mean|i said|let's go|continue|proceed|"
+                    r"carry on|make it so|thanks|thank you(?: (?:so|very) much)?)(?![\w'])")
+# "Yes, and": there is more to come. And "Okay, now" is how a request begins.
+GOES_ON = re.compile(r".*\b(?:and(?: then| now)?|so|just|well|oh|let's|i mean|i said)|(?:(?:yes|yeah|yep|yup|okay|ok|sure|correct|oh|well) )+(?:now|then)")
+UNSURE = re.compile(r"(?<![\w'])(?:i(?:'m| am) not sure|not sure|i don't know|(?:i have )?no idea|i (?:guess|think|suppose)(?: so)?)(?![\w'])")
+NO_SAID = re.compile(r"(?:(?:oh|well|please|of course|absolutely|definitely|certainly|god|hell|sorry|so|and|but|okay|ok|right|al(?:l ?)?right|i said|"
+                     r"i mean|i'd|i would|i|better|rather|probably|maybe) )*(?:no|nope|nah|don't|dont|do not|stop|cancel|wait|never|not)(?= |$)")
+NO_REST = re.compile(r"(?<![\w'])(?:no|nope|nah|stop|cancel|wait|never|not|yet|today|way|at all|leave it|forget it|rather|better|maybe|probably|"
+                     r"i|i'd|sorry|god|hell|it|that|this|them|one)(?![\w'])")
+SAY_AGAIN = re.compile(r"(?:(?:sorry|wait|okay|please|can you|could you|would you) )*(?:say (?:(?:that|it|this) )?(?:again|once more|one more time)|"
+                       r"repeat(?: (?:that|it|this|the question))?|ask(?: me)?(?: (?:that|it))? again|(?:once|one) more(?: time)?|again|pardon(?: me)?|"
+                       r"sorry|come again|huh|what|what (?:was|is) (?:that|it|the question)|what did you (?:say|ask)|"
+                       r"i (?:didn't|did not|couldn't|can't) (?:hear|get|catch|understand)(?: (?:that|it|you|the question))?)(?: (?:please|again|thanks))*")
+LET_ME_THINK = re.compile(r"(?:(?:okay|please|wait|just) )*(?:let me (?:think|see|check|look)(?: (?:about|at) (?:it|that|this))?|i(?:'m| am) thinking|"
+                          r"(?:give me |i need )?(?:a|one) (?:second|2nd|sec|moment|minute))(?: please)?")
+
+def yes_or_no(text, word="", question="", so_far=False):
+    """The answer: "yes", "no", "again" (they didn't get the question), "wait" (they think about it), "moved" (it is about
+    something else, so it is a new request), or None: not clear, so Wilco asks for a yes or no once more. `so_far`: the
+    person may not be done, so a no counts only when nothing follows it yet."""
     if stop_phrase(text):                       # "Please stop.", "Okay, stop.", "Hold on.": it asked again after these (22 Dec)
         return "no"
     text = text.lower().replace("\u2019", "'")
-    words = [w for w in re.sub(r"[^\w' ]", " ", text).split() if w not in ("um", "uh", "erm")]
+    ws = re.sub(r"[^\w' ]", " ", text).split()
+    hesitates = bool(ws) and UMS.fullmatch(ws[-1]) is not None      # "Okay, hmm ..."
     # "Y-yes.", "Yes, yes, yes.", "Yep, yep.": a stutter's letter and a repeated word are not more words.
-    words = [w for i, w in enumerate(words) if not (len(w) == 1 and w not in ("i", "a"))]
-    words = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
-    if not words:
+    ws = fluent([w for w in ws if len(w) > 1 or w in ("i", "a")])
+    k = ws.index(word) + 1 if word in ws else 0        # "Yes, send Bob." to an assistant called Bob is not "Yes, send."
+    words = nameless(ws[:k]) + ws[k:k + 1] + nameless(ws[k + 1:]) if k else nameless(ws)
+    said = " ".join(words)
+    if not words or re.search(r"\buh\W?huh\b", text):
         return None
-    if not YES_NAMED and len(words) > 1 and words[0] in ("yes", "yeah", "yep", "yup", "sure", "okay", "ok") \
-            and " ".join(words[1:]) in YES and not any(w in NO_START for w in words[1:]):
-        return "yes"                                  # "Yeah, do it.", "Sure, go ahead."
+    if SAY_AGAIN.fullmatch(said):
+        return "again"
+    if LET_ME_THINK.fullmatch(said):
+        return "wait"
+    said = " ".join(re.sub(r"\bno (?:problem|worries)\b", " ", said).split())        # "No problem, go ahead."
+    doubts = hesitates or UNSURE.search(said) is not None
+    said = " ".join(UNSURE.sub(" ", said).split())
+    denied = re.compile(r"(?<![\w'])(?:(?:of course|absolutely|definitely|certainly) )?(?:don't|dont|do not|not|never)(?: (?:please|just|you|want|like|think|so|to|do|press|go ahead|it|that|this|them%s)(?![\w']))*"
+                        % ("|" + re.escape(word) if word else ""))
+    left = denied.sub(" ", said)                 # "Don't do it." has no "do it" in it
+    clear, small = CLEAR_YES.search(left), words[0] in ("yes", "yeah", "yep", "yup", "okay", "ok", "sure")
     # It names the action and says nothing more. 23 Dec: "Yes, but send it to Bob instead." pressed Send, and so did "Okay, who
     # do I send it to?". Those are new requests now: the question is closed, nothing is pressed, and the agent gets the sentence.
     asked = {word} | set(re.sub(r"[^\w' ]", " ", question.lower()).split()) - SMALL
-    named = word and words[0] in ("yes", "yeah", "yep", "yup", "okay", "ok", "sure") and word in words[1:] and \
-        not any(w in NO_START for w in words[1:]) and set(ALSO_YES.sub(" ", " ".join(words)).split()) <= asked
-    if named or (not YES_NAMED and " ".join(words) in YES):
-        return "yes"
-    if words[0] in NO_START or words[:2] == ["do", "not"]:
-        return "no"
-    return None
+    if not doubts and not any(w in NO_START for w in said.split()):
+        asks = text.rstrip().endswith("?")
+        if word and word in words and (small or (clear and not asks)) and set(ALSO_YES.sub(" ", said).split()) <= asked:
+            return "yes"
+        if not YES_NAMED and (said in YES or (small and " ".join(words[1:]) in YES) or
+                              (clear and not asks and not GOES_ON.fullmatch(said) and
+                               not BESIDE.sub(" ", CLEAR_YES.sub(" ", said)).split())):
+            return "yes"
+    more = set(ALSO_YES.sub(" ", NO_REST.sub(" ", BESIDE.sub(" ", CLEAR_YES.sub(" ", left)))).split()) - asked
+    if more and (so_far or len(words) >= 3):
+        return "moved"
+    return "no" if NO_SAID.match(said) and not clear else None
 
 def answer_confirm(ans, text):
     c = confirm[0]
@@ -1423,7 +1483,7 @@ def read_ears(proc):
             except OSError:
                 pass
             c = confirm[0]
-            yn = yes_or_no(text, c.get("word", ""), c.get("question", "")) if c is not None else None
+            yn = yes_or_no(text, so_far=True) if c is not None else None
             with held_lock:
                 holding = bool(held)
             # "Stop" at the first pause, while there is something to stop: half a second sooner (22 Dec). With nothing to
@@ -1532,6 +1592,13 @@ def read_ears(proc):
 
 in_hand = threading.Event()      # words taken from the queue and not yet dealt with: a test waits for them before it ends
 
+LISTEN_OFF = re.compile(r"(?:(?:please|okay|ok|now|just|and) )*(?:(?:stop|pause) listening|mute)(?: (?:please|now|to me|for now|thanks|thank you))*")
+HANG_UP = ("hang up", "goodbye", "end the call", "hang up now")
+
+def ends_listening(text):
+    """"Stop listening, please.", "Wilco, stop listening." """
+    return LISTEN_OFF.fullmatch(" ".join(nameless(fluent(re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower()))))) is not None
+
 def handle_words():
     while True:
         in_hand.clear()
@@ -1558,26 +1625,30 @@ def handle_words():
             wake("phrase")
         if rest is not None:                    # "Hey Wilco, open a new tab": the request is what follows the name
             text = rest
-            if not text or FILLER.match(text):
+            if confirm[0] is None and (not text or FILLER.match(text)):      # else it may be the answer: "Hey Wilco, okay."
                 speak("I'm listening.")
                 continue
         low = text.lower().strip(" .!?,")
         stops = means_stop(text)
         c = confirm[0]
-        if c and text:
+        if c and (ends_listening(text) or low in HANG_UP):        # a no to the question, and what they said happens all the same
+            answer_confirm("no", text); busy_now()
+            c = None
+        if c:
             ans = yes_or_no(text, c.get("word", ""), c.get("question", ""))
             if ans == "yes" and (getattr(text, "began", None) or confirm_at[0]) < confirm_at[0]:
                 log(event="before_question", text=text)       # held for the rest, and the question came meanwhile
                 continue
-            if ans:
+            if ans in ("yes", "no"):
                 answer_confirm(ans, text); busy_now()
                 if stop_phrase(text) == "stop":
                     stop_now("voice")
                 continue
-            log(event="confirm_unclear", text=text)
-            if len(low.split()) < 3:
+            log(event="confirm_unclear", text=text, means=ans)
+            if ans != "moved":
                 out("> " + text + "   (waiting for a yes or no)")
-                speak(c.get("hint") or "Say yes or no.")
+                if ans != "wait":                        # "Let me think.": it waits in silence
+                    speak((c.get("question", "") + " " if ans == "again" else "") + (c.get("hint") or "Say yes or no."))
                 continue
             # Not an answer but a new request ("Actually, change Thursday to Friday"): the question is closed (nothing
             # is done) as "moved", not as a no, and the request goes on, instead of being lost while the question waits.
@@ -1592,10 +1663,10 @@ def handle_words():
             out("> " + text)
             stop_now("voice")
             continue
-        if low in ("stop listening", "stop listening please", "mute", "pause listening"):
+        if ends_listening(text):
             set_listening(False)
             continue
-        if low in ("hang up", "goodbye", "end the call", "hang up now"):
+        if low in HANG_UP:
             out("Hanging up.")
             pill(state="ready", status="Ended")
             finish()
