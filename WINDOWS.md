@@ -304,8 +304,9 @@ unattended.
 - Choose Apps Wilco may use > Notepad (or keep Any app), then Start listening.
 - Say "Hey Wilco, type hello in Notepad."
 - Stop Wilco ends everything. Wilco.exe puts everything it starts in one job object, so quitting it ends all of it.
-- The log is in `%APPDATA%\Wilco\wilco.log` (menu: Show what it heard), the timing of each request in the folder `run`
-  beside it.
+- Menu, Show what it heard: the last 200 lines with their words (`%APPDATA%\Wilco\run\what-it-heard.log`). They are
+  deleted when Wilco quits. What stays are `%APPDATA%\Wilco\wilco.log`, which only counts words, and the timing of each
+  request in the folder `run` beside it.
 
 Typing instead of talking: `powershell -ExecutionPolicy Bypass -File talk.ps1 Notepad`
 

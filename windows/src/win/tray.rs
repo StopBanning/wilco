@@ -88,7 +88,7 @@ enum Act {
     Flag(&'static str),
     EditSettings,
     Check,
-    Log,
+    Heard,
     Quit,
 }
 
@@ -134,6 +134,15 @@ fn home() -> PathBuf {
     });
     let _ = std::fs::create_dir_all(&h);
     h
+}
+
+/// "Show what it heard": the last lines with their words, for the person, as long as Wilco is open. wilco.log, which stays,
+/// only counts words.
+fn heard_file() -> PathBuf {
+    home().join("run").join("what-it-heard.log")
+}
+fn forget_heard() {
+    let _ = std::fs::remove_file(heard_file());
 }
 
 fn on_path(names: &[&str]) -> Option<PathBuf> {
@@ -474,7 +483,7 @@ fn build_menu() -> HMENU {
         label(sm, "Changes apply the next time it starts listening; if it is listening now, it restarts.");
         sub(menu, "Settings", sm);
         item(menu, &mut acts, "Check setup\u{2026}", Act::Check, false, true, false);
-        item(menu, &mut acts, "Show what it heard (log)", Act::Log, false, true, false);
+        item(menu, &mut acts, "Show what it heard", Act::Heard, false, true, false);
         sep(menu);
         item(menu, &mut acts, "Quit Wilco", Act::Quit, false, true, false);
         TRAY.with(|t| t.borrow_mut().acts = acts);
@@ -596,9 +605,12 @@ fn run_act(a: Act) {
             let _ = Command::new("notepad.exe").arg(settings_path()).spawn();
         }
         Act::Check => welcome(),
-        Act::Log => {
-            let f = home().join("wilco.log");
-            let _ = OpenOptions::new().create(true).append(true).open(&f);
+        Act::Heard => {
+            let f = heard_file();
+            if !f.exists() {
+                let _ = std::fs::create_dir_all(home().join("run"));
+                let _ = std::fs::write(&f, "What Wilco hears is written here while it is open, and deleted when you quit it.\r\n");
+            }
             open(&f.to_string_lossy());
         }
         Act::Quit => quit(),
@@ -871,6 +883,7 @@ fn listen(back: Option<&'static str>) -> std::io::Result<()> {
     }
     cmd.env("VD_LISTEN", "1").env("VD_LISTEN_NOW", if back == Some("paused") { "0" } else { "1" });
     cmd.env("VD_HOME", &h).env("VD_ID", &id).env("VD_MODEL", model(&m)).env("VD_CAME_BACK", back.unwrap_or_default());
+    cmd.env("VD_HEARD", heard_file());
     let voice = get_str(&m, "voice");
     if voice == "-" {
         cmd.env("VD_SPEAK", "0");
@@ -898,13 +911,18 @@ fn listen(back: Option<&'static str>) -> std::io::Result<()> {
         cmd.env("VD_ANY", "1");
     }
     cmd.env_remove("CLAUDECODE");
-    let log = h.join("wilco.log");
-    let mut f = OpenOptions::new().create(true).append(true).open(&log)?;
-    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let why = back.map(|b| format!(" again, it ended by itself ({b})")).unwrap_or_default();
-    let _ = writeln!(f, "\n--- {when} start{why}: {} ({})", if any { "any app".to_string() } else { chosen.join(", ") }, model(&m));
-    let (out, err) = (f.try_clone()?, f.try_clone()?);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).creation_flags(CREATE_NO_WINDOW);
+    if std::env::var("VD_NO_LOG").is_ok_and(|v| v == "1") {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        let log = h.join("wilco.log");
+        let mut f = OpenOptions::new().create(true).append(true).open(&log)?;
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let why = back.map(|b| format!(" again, it ended by itself ({b})")).unwrap_or_default();
+        let _ = writeln!(f, "\n--- {when} start{why}: {} ({})", if any { "any app".to_string() } else { chosen.join(", ") }, model(&m));
+        let (out, err) = (f.try_clone()?, f.try_clone()?);
+        cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    }
+    cmd.stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
     let mut child: Child = cmd.spawn()?;
     let job = unsafe {
         let job = CreateJobObjectW(None, PCWSTR::null()).ok();
@@ -1053,6 +1071,7 @@ fn quit() {
         std::thread::sleep(Duration::from_millis(100));
     }
     kill_job();
+    forget_heard();
     let d = TRAY.with(|t| {
         let t = t.borrow();
         tip_data(t.hwnd, t.icon_off, "")
@@ -1195,6 +1214,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_ENDSESSION => {
+            // The PC is shut down or its person signs out: Windows ends this program after this, without another word.
+            if wp.0 != 0 {
+                kill_job();
+                forget_heard();
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -1234,6 +1261,7 @@ pub fn main() -> i32 {
     if !the_only_one() {
         return 0;
     }
+    forget_heard(); // left by a Wilco that was killed, or by a PC that was switched off
     let id = format!("wilco{}", std::process::id());
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -1269,5 +1297,7 @@ pub fn main() -> i32 {
             DispatchMessageW(&msg);
         }
     }
+    kill_job(); // closed, not quit: what it had started must not write another line
+    forget_heard();
     0
 }

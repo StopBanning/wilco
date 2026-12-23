@@ -401,6 +401,15 @@ impl<B: Backend> Session<B> {
         let Some(path) = &self.log_path else { return };
         d["tool"] = json!(tool);
         d["app"] = json!(self.app_name());
+        // Times and numbers. What is on the screen stays out of it (titles, labels, names, addresses): only how long it was.
+        // VD_LOG_WORDS=1 keeps it, for looking into a problem.
+        if std::env::var("VD_LOG_WORDS").map_or(true, |v| v != "1") {
+            for (k, v) in d.as_object_mut().into_iter().flatten() {
+                if !["tool", "how", "dir", "role", "answer"].contains(&k.as_str()) {
+                    if let Some(n) = v.as_str().map(|s| s.chars().count()) { *v = json!(n); }
+                }
+            }
+        }
         d["pid"] = json!(self.pid());
         d["ms"] = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(0));
         use std::io::Write;
@@ -912,11 +921,11 @@ impl<B: Backend> Session<B> {
         }
         let up = dir.eq_ignore_ascii_case("up");
         if let Some(p) = self.b.scroll(self.pid(), up) {
-            self.log("scroll", json!({"dir": dir, "how": "bar", "to": p / 100.0}));
+            self.log("scroll", json!({"dir": if up { "up" } else { "down" }, "how": "bar", "to": p / 100.0}));
             return (format!("scrolled {dir} (now {}% of the way down)", p.round() as i64), true);
         }
         let r = self.key(if up { "pageup" } else { "pagedown" });
-        self.log("scroll", json!({"dir": dir, "how": "page key"}));
+        self.log("scroll", json!({"dir": if up { "up" } else { "down" }, "how": "page key"}));
         if r.1 {
             (format!("scrolled {dir} one page"), true)
         } else {
@@ -1079,7 +1088,7 @@ impl<B: Backend> Session<B> {
                 (if ok { format!("moved the window ({h})") } else { format!("{} did not let its window move (an app run as administrator cannot be moved)", self.app_name()) }, ok)
             }
         };
-        self.log("window", json!({"how": how, "ok": r.1}));
+        self.log("window", json!({"how": format!("{place:?}"), "ok": r.1})); // never what else the AI wrote there
         r
     }
 

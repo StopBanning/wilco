@@ -162,6 +162,14 @@ func pictureScale(_ size: CGSize) -> CGFloat {
 }
 let jpegQuality = ProcessInfo.processInfo.environment["VD_JPEG_Q"].flatMap { Double($0) } ?? 0.85
 
+/// Each picture is deleted as soon as it was read. One stays only when this program was ended in that moment (log out).
+func clearLeftPictures() {
+    let dir = NSTemporaryDirectory()
+    for f in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where f.hasPrefix("vd-") && f.hasSuffix(".png") {
+        if let owner = pid_t(f.split(separator: "-")[1]), kill(owner, 0) != 0, errno == ESRCH { try? FileManager.default.removeItem(atPath: dir + f) }
+    }
+}
+
 func capture(windowID: CGWindowID, size: CGSize) -> Data? {
     let tmp = NSTemporaryDirectory() + "vd-\(getpid())-\(windowID).png"
     let p = Process()
@@ -288,16 +296,21 @@ final class Session {
     var pid: pid_t { shared.isEmpty ? -1 : shared[current].pid ?? -1 }
     var appName: String { shared.isEmpty ? "no app yet" : shared[current].name }
 
+    /// Times and numbers. What is on the screen stays out of it (titles, labels, names, addresses): only how long it was.
+    /// VD_LOG_WORDS=1 keeps it, for looking into a problem.
+    static let logWords = ProcessInfo.processInfo.environment["VD_LOG_WORDS"] == "1"
+    static let ownWords: Set<String> = ["tool", "how", "dir", "role", "answer"]
     func log(_ tool: String, _ detail: [String: Any]) {
         guard let path = logPath else { return }
         var d = detail
         d["tool"] = tool
         d["app"] = appName
+        if !Session.logWords { d = Dictionary(uniqueKeysWithValues: d.map { k, v in (k, Session.ownWords.contains(k) ? v : (v as? String)?.count ?? v) }) }
         d["pid"] = Int(pid)
         d["ms"] = Int(Date().timeIntervalSince1970 * 1000)
         if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
         guard let line = try? JSONSerialization.data(withJSONObject: d), let fh = FileHandle(forWritingAtPath: path) else { return }
-        fh.seekToEndOfFile(); fh.write(line); fh.write("\n".data(using: .utf8)!); fh.closeFile()
+        _ = try? fh.seekToEnd(); try? fh.write(contentsOf: line + Data("\n".utf8)); try? fh.close()      // a full disk ended the whole tool here
     }
     static func running(_ name: String) -> NSRunningApplication? {
         let n = name.lowercased()
@@ -828,12 +841,12 @@ final class Session {
         if let area = best, let bar = attr(area.0, kAXVerticalScrollBarAttribute), let v = attr(bar as! AXUIElement, kAXValueAttribute) as? NSNumber {
             let next = min(1, max(0, v.doubleValue + (up ? -0.25 : 0.25)))
             if AXUIElementSetAttributeValue(bar as! AXUIElement, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
-                log("scroll", ["dir": dir, "how": "bar", "to": next])
+                log("scroll", ["dir": up ? "up" : "down", "how": "bar", "to": next])
                 return ("scrolled \(dir) (now \(Int(next * 100))% of the way down)", true)
             }
         }
         let r = key(up ? "pageup" : "pagedown")
-        log("scroll", ["dir": dir, "how": "page key"])
+        log("scroll", ["dir": up ? "up" : "down", "how": "page key"])
         return ("scrolled \(dir) one page", r.1)
     }
     /// A click lands on the listed element under that point when there is one (pressed the reliable way, and held
@@ -936,15 +949,17 @@ final class Session {
     func window(_ how: String) -> (String, Bool) {
         guard let t = targetWindow(pid: pid) else { return ("\(appName) has no window open", false) }
         let h = how.lowercased()
+        // For the log: the one word it goes by, never what else the AI wrote there.
+        let by = ["exit full", "full screen", "fullscreen", "minim", "next", "other", "display", "monitor", "screen", "left", "right", "fill", "full", "max", "big", "cent"].first { h.contains($0) } ?? "?"
         if h.contains("full screen") || h.contains("fullscreen") || h.contains("exit full") {
             let on = !h.contains("exit")
             let ok = AXUIElementSetAttributeValue(t.ax, "AXFullScreen" as CFString, on ? kCFBooleanTrue : kCFBooleanFalse) == .success
-            log("window", ["how": h, "ok": ok]); live = []
+            log("window", ["how": by, "ok": ok]); live = []
             return (ok ? (on ? "made the window full screen" : "left full screen") : "\(appName) did not let its window go full screen", ok)
         }
         if h.contains("minim") {
             let ok = AXUIElementSetAttributeValue(t.ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
-            log("window", ["how": h, "ok": ok]); return (ok ? "minimized the window" : "could not minimize it", ok)
+            log("window", ["how": by, "ok": ok]); return (ok ? "minimized the window" : "could not minimize it", ok)
         }
         // Screens in the accessibility system's coordinates (top-left origin, y down).
         let primaryH = NSScreen.screens.first?.frame.height ?? 0
@@ -973,7 +988,7 @@ final class Session {
         let ok2 = AXUIElementSetAttributeValue(t.ax, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!) == .success
         // A second position set: some apps clamp the size to the old screen until the window has moved.
         _ = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &pos)!)
-        log("window", ["how": h, "ok": ok1 || ok2])
+        log("window", ["how": by, "ok": ok1 || ok2])
         live = []
         return (ok1 || ok2 ? "moved the window (\(h))" : "\(appName) did not let its window move", ok1 || ok2)
     }
@@ -1081,7 +1096,7 @@ final class Session {
         // down." in a test turned down the video somebody beside the Mac was falling asleep to.
         if let f = ProcessInfo.processInfo.environment["VD_VOLUME_WRITTEN_TO"], !f.isEmpty {
             if !FileManager.default.fileExists(atPath: f) { FileManager.default.createFile(atPath: f, contents: nil) }
-            let h = FileHandle(forWritingAtPath: f); h?.seekToEndOfFile(); h?.write(Data((script + "\n").utf8)); try? h?.close()
+            let h = FileHandle(forWritingAtPath: f); _ = try? h?.seekToEnd(); try? h?.write(contentsOf: Data((script + "\n").utf8)); try? h?.close()
             log("volume", ["to": l, "ok": h != nil, "only_written": true])
             return h != nil ? ("volume \(l)", true) : ("could not change the volume", false)
         }
@@ -2430,6 +2445,7 @@ case "own-click":
     exit(1)
 case "mcp":
     guard AXIsProcessTrusted() else { FileHandle.standardError.write("no Accessibility permission\n".data(using: .utf8)!); exit(3) }
+    clearLeftPictures()
     runMCP(Session(shared: sharedArgs(), logPath: opt("--log")))
 case "fixture":
     let app = NSApplication.shared

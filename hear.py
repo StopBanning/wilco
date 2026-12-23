@@ -13,7 +13,7 @@ installed app, read-only: no history, no dictionary changes) turns each into tex
 
 Test mode: --feed file.wav plays a recording in real time instead of the microphone, and --log f.jsonl records timings.
 """
-import argparse, json, os, re, socket, subprocess, sys, tempfile, threading, time, queue, wave
+import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time, queue, wave
 from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Python would leave a __pycache__ next to these files, which is inside Wilco.app: one run and the app's signature no
@@ -50,9 +50,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Where a run leaves its logs and sound pieces: next to the scripts, or VD_HOME (the Mac app sets it, since an app's
 # own folder is not for writing).
 RUN = os.path.join(os.environ["VD_HOME"], "run") if os.environ.get("VD_HOME") else os.path.join(HERE, "run")
-if not a.log and not a.feed and os.environ.get("VD_NO_LOG") != "1":
-    # Live runs are timed by default: run/hear-live.jsonl, on this Mac only (VD_NO_LOG=1 to skip).
+# Live runs are timed by default, on this Mac only: run/hear-live.jsonl, and what the hands did in talk.jsonl and instant.jsonl
+# (VD_NO_LOG=1: none of them). Times and numbers, no words. A test names its own log and gets the words too; VD_LOG_WORDS=1
+# keeps them in a live run, for looking into a problem.
+LIVE = not a.log and not a.feed
+KEEP_WORDS = not LIVE or os.environ.get("VD_LOG_WORDS") == "1"
+NO_LOG = os.environ.get("VD_NO_LOG") == "1"
+if LIVE and not NO_LOG:
     a.log = os.path.join(RUN, "hear-live.jsonl")
+HANDS_LOG = [] if NO_LOG else ["--log", os.path.join(RUN, "instant.jsonl")]
 LARYNX = os.environ.get("VD_LARYNX") or next((p for p in (os.path.expanduser("~/Applications/Larynx.app/Contents/MacOS/larynx"),
     "/Applications/Larynx.app/Contents/MacOS/larynx") if os.path.exists(p)), "larynx")
 SPOOL = os.path.join(RUN, "ears")
@@ -61,15 +67,117 @@ for f in os.listdir(SPOOL):                      # pieces left by a run that was
     if f.endswith(".wav"):
         os.remove(os.path.join(SPOOL, f))
 
-def out(s):
-    if not a.quiet:
-        print(s, flush=True)
+# What is printed is for somebody who looks at a Terminal. The app writes it into wilco.log, which stays: there the words are only
+# counted. With their words the last 200 lines are in VD_HEARD, "Show what it heard" in the app's menu; the app deletes that file
+# when it opens and when it quits.
+SHOWS_WORDS = KEEP_WORDS or sys.stdout.isatty()
+HEARD = None if NO_LOG else os.environ.get("VD_HEARD")
+NO_WORDS_HERE = "(this log counts words, it doesn't keep them)"
+out_lock = threading.Lock()
+
+def out(s, words="", end=""):
+    """A line to read. `words` is what somebody said, what the AI answered or what is on the screen; the rest is Wilco's own."""
+    if a.quiet:
+        return
+    with out_lock:
+        try:
+            print(s + (words if SHOWS_WORDS or not words else "(%d words)" % len(words.split())) + end, flush=True)
+        except OSError:                                      # a full disk
+            pass
+        to_the_menu(s + words + end)
+
+def to_the_menu(line):
+    if HEARD:
+        try:
+            with open(HEARD, "r+", encoding="utf-8", errors="replace") as fh:      # it never makes one: the app has deleted it when it quits
+                lines = (fh.read() + line + "\n").splitlines(True)[-200:]
+                fh.seek(0)
+                fh.writelines(lines)
+                fh.truncate()
+        except OSError:
+            pass
+
+OWN_WORDS = {"event", "source", "how", "by", "where", "was", "answer", "code", "usage", "tool", "dir", "role", "pause", "fault"}
+OWN_REASONS = {"stop", "quiet", "asleep", "awake", "mic_closed", "mic_reopened", "leads"}
+ERRORS = {"error", "speech_failed", "stop_key_gone"}         # of these the kind of error stays: "ValueError"
+ASLEEP_LINE = re.compile(r"\[asleep(, \d+ chars)?\]")         # Wilco's own words for what it heard while it slept
+
+def wordless(d):
+    """A line for the log without what somebody said, what the AI answered or what is on the screen: how long it was instead."""
+    own = OWN_WORDS | ({"why"} if d.get("event") in OWN_REASONS | ERRORS else set())
+    if d.get("event") in ERRORS and isinstance(d.get("why"), str):
+        d = dict(d, why=d["why"].split("(")[0][:40])
+    return {k: len(v) if isinstance(v, (str, list, dict)) and k not in own and not ASLEEP_LINE.fullmatch(str(v)) else v for k, v in d.items()}
 
 def log(**d):
     if a.log:
+        if not KEEP_WORDS:
+            d = wordless(d)
         d["t"] = time.time()
-        with open(a.log, "a") as fh:
-            fh.write(json.dumps(d) + "\n")
+        try:
+            with open(a.log, "a") as fh:
+                fh.write(json.dumps(d) + "\n")
+        except OSError:                                      # a full disk: that is no reason to stop listening
+            pass
+
+def rewrite(p, cleaned):
+    """A log as `cleaned` leaves it, in its place: the app and this program may have it open. When the disk is too full for that,
+    it goes altogether: rather no times than the words."""
+    try:
+        with open(p, "r+", encoding="utf-8", errors="replace") as fh:
+            s = cleaned(fh.read())
+            fh.seek(0)
+            fh.write(s)
+            fh.truncate()
+    except OSError:
+        try:
+            os.remove(p)
+        except OSError:                                      # there is none
+            pass
+
+def tidy_logs():
+    """What earlier runs left. Up to 0.1.9 the words were in there too: they come out. And a few weeks are enough."""
+    def times(s):
+        kept = []
+        for line in s.splitlines()[-20000:]:
+            try:
+                kept.append(json.dumps(wordless(json.loads(line)), separators=(",", ":")) + "\n")
+            except (ValueError, AttributeError, TypeError):  # half a line, from a run that was killed
+                pass
+        return "".join(kept)
+    for name in ("hear-live.jsonl", "talk.jsonl", "instant.jsonl"):
+        rewrite(os.path.join(RUN, name), times)
+
+def tidy_app_log():
+    """wilco.log, too: up to 0.1.9 all that was said and answered stayed in there. Of those runs only the line with the start is
+    kept."""
+    p, mine = os.path.join(os.path.dirname(RUN), "wilco.log"), False
+    def starts(s):
+        runs = re.split(r"(?m)^(?=--- (?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \+0000|\d{9,}) start)", s)[1:]
+        kept = "".join(r if NO_WORDS_HERE in r else r.split("\n")[0] + "\n\n" for r in runs).splitlines(True)[-5000:]
+        return "\n" + "".join(kept).rstrip("\n") + "\n"      # the last one is this very run, if the disk had room for its line
+    try:
+        mine = os.path.samestat(os.fstat(1), os.stat(p))
+    except OSError:                                          # there is none
+        pass
+    rewrite(p, starts)
+    if mine:                                                 # what is printed from here on goes to its new end
+        os.lseek(1, 0, os.SEEK_END)
+
+if LIVE and not KEEP_WORDS:
+    tidy_logs()
+    tidy_app_log()
+if not SHOWS_WORDS:
+    try:
+        print(NO_WORDS_HERE, flush=True)
+    except OSError:
+        pass
+if HEARD:
+    try:
+        open(HEARD, "a").close()
+    except OSError:
+        pass
+    to_the_menu(time.strftime("--- %Y-%m-%d %H:%M"))
 
 pill_q = queue.Queue()
 
@@ -116,8 +224,10 @@ def start_claude():
          "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
          "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-        # What a window shows may be longer than Claude Code hands on by itself (25,000 tokens with the picture); the rest was missing.
-        env=dict({k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, MAX_MCP_OUTPUT_TOKENS="60000"))
+        # By itself Claude Code keeps the whole talk on this computer, with a picture of every window it saw. And what a window
+        # shows may be longer than it hands on (25,000 tokens with the picture); the rest was missing.
+        env=dict({k: v for k, v in os.environ.items() if k != "CLAUDECODE"},
+                 CLAUDE_CODE_SKIP_PROMPT_HISTORY="1", MAX_MCP_OUTPUT_TOKENS="60000"))
 
 claude = None if a.dry else start_claude()
 claude_at = [time.time()]        # when it was started
@@ -403,7 +513,7 @@ def keep_going(fn):
                 return
             except Exception as e:
                 log(event="error", where=fn.__name__, why=repr(e)[:300])
-                out("  (" + fn.__name__ + ": " + repr(e)[:120] + "; carrying on)")
+                out("  (%s: %s: " % (fn.__name__, type(e).__name__), str(e)[:120], "; carrying on)")
                 time.sleep(0.2)
     return run
 
@@ -620,7 +730,7 @@ def answer_confirm(ans, text):
     plat.replace(tmp, ANSWER_FILE)
     confirm[0] = None
     log(event="confirm_answer", answer=ans, text=text)
-    out("> " + text + {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
+    out("> ", text, {"yes": "   (yes: doing it)", "moved": "   (a new request: not done)"}.get(ans, "   (no: not done)"))
 
 def button_pressed():
     """The pill's stop button writes "button" into the stop file, also when a stop of Wilco's own is in there already."""
@@ -668,7 +778,7 @@ def watch_stop():
                 earcon("needs")
                 if not has_filter[0] and noise_lately(60) >= 2:
                     name_the_action(c, aloud=False)             # a small "yes" won't do: said and shown from the start
-                out("  " + c.get("question", "") + " (" + (c.get("hint") or "Say yes or no.").lower().rstrip(".") + ")")
+                out("  ", c.get("question", "") + " (" + (c.get("hint") or "Say yes or no.").lower().rstrip(".") + ")")
                 speak(c.get("question", "") + " " + (c.get("hint") or "Say yes or no."))
         elif not c and confirm[0]:
             log(event="confirm_closed")                     # answered on screen, timed out, or stopped
@@ -693,7 +803,7 @@ def ask(text, source):
     sent_at[n] = time.time()
     log(event="sent", n=n, text=text, source=source, busy=busy.is_set())
     if claude is None:
-        out("> would send: " + text)
+        out("> would send: ", text)
         return
     if not send_ask(text, words):
         told_down[0] = True
@@ -735,7 +845,8 @@ def read_answers(proc):
             busy.clear()
             open_asks.clear()
             said = (m.get("result") or "").strip()
-            log(event="result", text=said, turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
+            log(event="result", text=said, error=bool(m.get("is_error")), status=m.get("api_error_status"), fault=m.get("api_error"),
+                turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
             if m.get("is_error") and not stop_seen[0]:
                 said = plain_error(m, said, asked, signed_out)
@@ -759,7 +870,7 @@ def read_answers(proc):
                 busy_now()
             if said and said not in ("-", "…", "..."):
                 agent_asked[0] = time.time() if said.rstrip().endswith("?") else 0.0
-                out("  " + said)
+                out("  ", said)
                 more_to_read[0] = reading[0] and said.rstrip().endswith("?")
                 if not stop_seen[0]:
                     speak(said, whole=reading[0])
@@ -1455,7 +1566,7 @@ def read_ears(proc):
         m = json.loads(line)
         ev = m.get("event")
         if ev == "ready" and m.get("source") == "microphone":
-            out("(microphone: %s)" % m.get("device", "?"))
+            out("(microphone: ", m.get("device", "?"), ")")          # often somebody's name: "Colin's AirPods"
             if ears_failed.is_set() and proc is ears:
                 ears_failed.clear()
                 pill(state="ready", status=ASLEEP if asleep.is_set() else "Listening")
@@ -1620,7 +1731,7 @@ def handle_words():
             if teach_left[0]:
                 speak("Again, please."); continue
             kept = save_heard_as(taught)
-            out("(learned how you say %s: %s)" % (NAME, ", ".join([NAME] + kept)))
+            out("(learned how you say %s: " % NAME, ", ".join([NAME] + kept), ")")
             speak("Thanks. Now I know how you say my name.")
             pill(state="ready", status="Listening")
             continue
@@ -1653,7 +1764,7 @@ def handle_words():
                 continue
             log(event="confirm_unclear", text=text, means=ans)
             if ans != "moved":
-                out("> " + text + "   (waiting for a yes or no)")
+                out("> ", text, "   (waiting for a yes or no)")
                 if ans != "wait":                        # "Let me think.": it waits in silence
                     speak((c.get("question", "") + " " if ans == "again" else "") + (c.get("hint") or "Say yes or no."))
                 continue
@@ -1667,7 +1778,7 @@ def handle_words():
                 pill(state="ready", status="Listening")
             continue
         if stops:
-            out("> " + text)
+            out("> ", text)
             stop_now("voice")
             continue
         if ends_listening(text):
@@ -1677,7 +1788,7 @@ def handle_words():
             out("Hanging up.")
             pill(state="ready", status="Ended")
             finish()
-        out("> " + text)
+        out("> ", text)
         own = OWN_CLICK.fullmatch(low)
         if own and HUMAN_CHECK.search(own.group(1)):
             run_own_click(own.group(1), text)
@@ -1745,7 +1856,7 @@ def run_own_click(label, text):
     vd = a.vd or os.path.join(HERE, "vd")
     t0 = time.time()
     try:
-        r = subprocess.run([vd, "own-click"] + VD_ARGS + ["--label", label, "--log", os.path.join(RUN, "instant.jsonl")],
+        r = subprocess.run([vd, "own-click"] + VD_ARGS + ["--label", label] + HANDS_LOG,
                            capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
         ok, said = r.returncode == 0, r.stdout.strip()[-200:]
     except (subprocess.SubprocessError, OSError) as e:
@@ -1757,7 +1868,7 @@ def run_own_click(label, text):
         speak("Clicked it.")
         pill(state="ready", status="Clicked it")
     else:
-        out("  " + said)
+        out("  ", said)
         speak("I couldn't find that box. Say the words on it, like: click I am human.")
         pill(state="ready", status="Box not found")
 
@@ -1770,7 +1881,7 @@ def run_instant(hit, text):
     quick = instant.answer(text) if said is None or app is None else None
     if quick is not None:
         log(event="instant_answer", text=text, said="It's " + quick, ms=round((time.time() - t0) * 1000))
-        out("  It's " + quick + "  (instant)")
+        out("  ", "It's " + quick, "  (instant)")
         speak("It's " + quick + ".")
         pill(state="ready", status="It's " + quick)
     if app is None:                                             # nothing shared to show it in: the answer is all
@@ -1778,8 +1889,8 @@ def run_instant(hit, text):
         return True
     vd = a.vd or plat.exe(HERE, "vd")
     try:
-        r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps),
-                            "--log", os.path.join(RUN, "instant.jsonl")] + (["--no-look"] if said else []),
+        r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps)] + HANDS_LOG
+                           + (["--no-look"] if said else []),
                            capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
         failed, why = r.returncode != 0, r.stdout[-200:]
     except (subprocess.SubprocessError, OSError) as e:
@@ -1796,12 +1907,12 @@ def run_instant(hit, text):
         said = ("It's " + m.group(1)) if m else "Done"
         if quick is not None and m and m.group(1) != quick:      # never expected; say so if it happens
             log(event="instant_mismatch", text=text, mine=quick, calculator=m.group(1))
-            out("  (Calculator shows " + m.group(1) + ")")
+            out("  (Calculator shows ", m.group(1), ")")
     done_here.append(f'{said.lower() if said[0].isupper() and not said.startswith("It") else said} in {app} ("{text}")')
     log(event="instant", text=text, app=app, said=said, ms=ms)
     last_instant[0] = (time.time(), hit)
     if quick is None:
-        out("  " + said + "  (instant)")
+        out("  ", said, "  (instant)")
         speak(said + ("" if said.endswith(".") else "."))
         pill(state="ready", status=said)
     return True
@@ -2022,10 +2133,33 @@ def finish(code=0):
     for f in os.listdir(SPOOL):
         if f.endswith(".wav"):
             os.remove(os.path.join(SPOOL, f))
+    forget_question()                            # its program may have been ended while it asked
     pill(quit="")
     if code == 0:
         keep_state(gone=True)
+    forget_heard()
     os._exit(code)
+
+def forget_heard():
+    """The app deletes "Show what it heard" when it quits. After a force quit or a crash nobody would."""
+    if HEARD and os.getppid() == 1:
+        try:
+            os.remove(HEARD)
+        except OSError:
+            pass
+
+def ended_from_outside(*_):
+    """The app ends all of it at once: at log out, and when closing took too long. No piece of a voice stays, and no question."""
+    forget_question()
+    for f in os.listdir(SPOOL):
+        if f.endswith(".wav"):
+            try:
+                os.remove(os.path.join(SPOOL, f))
+            except OSError:
+                pass
+    os._exit(143)
+
+signal.signal(signal.SIGTERM, ended_from_outside)
 
 ready = larynx_ready()
 if not ready or ready.get("event") != "ready":

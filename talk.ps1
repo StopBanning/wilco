@@ -39,8 +39,9 @@ if ($Any) { $VdArgs += '--any' }
 foreach ($a in $Rest) {
     if ($a.StartsWith('pid:')) { $VdArgs += @('--pid', $a.Substring(4)) } else { $VdArgs += @('--app', $a) }
 }
-$VdArgs += @('--log', (Join-Path $Run 'talk.jsonl'))
+if ($env:VD_NO_LOG -ne '1') { $VdArgs += @('--log', (Join-Path $Run 'talk.jsonl')) }
 $ServerEnv = @{ VD_RUNDIR = $env:VD_RUNDIR }
+if ($env:VD_LOG_WORDS -eq '1') { $ServerEnv.VD_LOG_WORDS = '1' }
 $Hooks = @{}
 if ($Pill -ne '0') {
     $ServerEnv.VD_OVERLAY = $Id
@@ -94,7 +95,10 @@ if ($env:VD_LISTEN -eq '1') {
     exit $LASTEXITCODE
 }
 
-# Typing (no microphone): Claude Code in this window.
+# Typing (no microphone): Claude Code in this window, with the two settings that hear.py gives it: no copy of the talk
+# stays, and long windows arrive whole.
+$env:CLAUDE_CODE_SKIP_PROMPT_HISTORY = '1'
+$env:MAX_MCP_OUTPUT_TOKENS = '60000'
 $PromptFile = Join-Path $Tmp 'prompt.txt'
 Write-Utf8 $PromptFile $Prompt
 $Claude = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
