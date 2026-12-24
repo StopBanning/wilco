@@ -353,8 +353,17 @@ func pickAI(_ id: String) { defaults.set(id == ai.id ? nil : id, forKey: "aiNext
 /// work anyway: right after an installation the first answer can take long. Only when a person starts Wilco, picks it or
 /// finishes its setup, and when Wilco opens.
 func takeOver() {
-    guard let n = nextAI, n.path() != nil, n.signedIn() ?? (ai.path() == nil || ai.signedIn() == false) else { return }
+    guard let n = nextAI, n.path() != nil else { return }
+    let yes = n.signedIn()
+    guard yes ?? (ai.path() == nil || ai.signedIn() == false) else { return }
+    if yes == true { worked(n) }
     defaults.set(n.id, forKey: "ai"); defaults.removeObject(forKey: "aiNext")
+}
+/// Somebody was signed in to this one, so Wilco goes on listening when that runs out (missing).
+func worked(_ b: Brain) { defaults.set(true, forKey: "worked." + b.id) }
+func hasWorked(_ b: Brain) -> Bool {
+    // Up to 0.1.9 nobody noted it. But those versions listened only with somebody signed in to Claude, and then there is a log.
+    defaults.bool(forKey: "worked." + b.id) || b.id == "claude" && ((try? fm.attributesOfItem(atPath: home + "/wilco.log")[.size] as? Int) ?? 0) > 0
 }
 var model: String {
     get { defaults.string(forKey: ai.modelKey) ?? ai.models[0].id }
@@ -384,6 +393,7 @@ final class Setup: ObservableObject {
     var signedInTo: String?, lastSignInCheck = Date.distantPast      // which AI's program somebody is signed in to: only its own yes counts
     var noAnswerFrom: String?                     // it said neither yes nor no
     var lastSignIn = Date.distantPast             // when a person pressed that step's button
+    var byHand = Date.distantPast                 // when a person opened the window, or picked an AI in it
     var toldNo = ""                               // the no from Google that was read aloud
     var openedPage = false                        // Google's page for checking the account; after it "Sign in" is there again, for another one
     var installing: Set<String> = []
@@ -446,7 +456,7 @@ final class Setup: ObservableObject {
     /// Another one: its steps take the place of the other's. It takes over when all of them are done.
     func pick(_ id: String) {
         pickAI(id)
-        lastSignInCheck = .distantPast
+        lastSignInCheck = .distantPast; byHand = Date()
         if waitingOn == "signin" { waitingOn = nil }
         refresh()
         if walking, !installed, !installing.contains(brain.id) { act("program") }
@@ -456,8 +466,10 @@ final class Setup: ObservableObject {
     func refresh(opening: Bool = false) {
         let b = brain, busy = installing.contains(b.id), there = !busy && b.path() != nil       // left alone until its installer is done with it
         // After a no from Google only a person can change something, so it is asked less often, unless somebody is at it. The same goes
-        // for "Set up everything" with its window closed.
-        let pause = (b.id == "gemini" && googleSaysNo != nil || !seen()) && Date().timeIntervalSince(lastSignIn) > 180 ? 20.0 : 3
+        // for "Set up everything" with its window closed, and for a window that opened by itself while Wilco listens: there may be
+        // nobody who can close it.
+        let atIt = { Date().timeIntervalSince($0) < 180 }
+        let pause = (b.id == "gemini" && googleSaysNo != nil || !seen() || listening() && !atIt(byHand)) && !atIt(lastSignIn) ? 20.0 : 3
         if !busy, signedInTo != b.id, opening || walking || seen(), Date().timeIntervalSince(lastSignInCheck) > pause {
             lastSignInCheck = Date()
             let yes = b.signedIn()
@@ -995,19 +1007,21 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let needs = missing()
         if translocated || !needs.isEmpty || !defaults.bool(forKey: "setUp") || defaults.bool(forKey: "setupWalking") {
             defaults.set(true, forKey: "setUp")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.welcome() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.welcome(); self.setupModel?.byHand = .distantPast }     // nobody has asked for it
         }
         let goOn = defaults.string(forKey: "goOn")                  // an older Wilco listened until this one took its place
         opener.wanted = { (listensWhenOpened || goOn != nil) && !translocated }      // that copy has to move to Applications first
         opener.alone = { NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").count < 2 }
         opener.missing = { [unowned self] in self.toListen(self.missing()) }
-        opener.start = { [unowned self] in self.setupWindow?.close(); takeOver(); return self.runner.start(goOn) == nil }
+        opener.start = { [unowned self] in if !self.somethingWaits { self.setupWindow?.close() }; takeOver(); return self.runner.start(goOn) == nil }
         opener.say = { if voice != "-" { sayAloud($0) } }
         opener.begin(toListen(needs))
     }
+    var somethingWaits = false                     // it listens, and the setup window stays open for what is still to do
     /// What it still needs before it can listen, in plain words.
     func toListen(_ needs: [Need]) -> [String] {
-        needs.map(\.what) + (!anyApp && chosenApps.isEmpty ? ["choose the apps it may use, in its menu"] : [])
+        somethingWaits = needs.contains(where: \.later)
+        return needs.filter { !$0.later }.map(\.what) + (!anyApp && chosenApps.isEmpty ? ["choose the apps it may use, in its menu"] : [])
     }
 
     func setStatus(_ s: String) {
@@ -1110,7 +1124,8 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // ---- setup: what is missing, in plain words
-    struct Need { let what: String; let fix: String; let act: () -> Void }
+    /// `later`: it listens all the same.
+    struct Need { let what: String; let fix: String; var later = false; let act: () -> Void }
     func missing() -> [Need] {
         var out: [Need] = []
         if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
@@ -1132,7 +1147,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             })
         }
         // What the AI needs. If it can't work and another one is picked, as in a first setup: what that one needs, if anything.
-        if let own = needs(of: ai), let n = nextAI.map(needs) ?? own { out.append(n) }
+        if let own = needs(of: ai), var n = nextAI.map(needs) ?? own { n.later = own.later; out.append(n) }
         if !pythonReady() {
             out.append(Need(what: "Apple's command line tools", fix: "Wilco's listening runs on them") {
                 let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["--install"]; try? p.run()
@@ -1142,11 +1157,14 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func needs(of b: Brain) -> Need? {
         if b.path() == nil { return Need(what: b.program, fix: "does the work; signs in with your \(b.account) account") { self.welcome() } }
-        if b.signedIn() ?? true { return nil }
+        let yes = b.signedIn()
+        if yes == true { worked(b) }
+        if yes ?? true { return nil }
         // Google turns away the account Wilco has worked with so far. It listens all the same: websites, tabs, scrolling and sums need no
         // AI, gemini.py says what is wrong at every request, and there may be nobody who can press anything.
         if b.id == ai.id, b.id == "gemini", googleSaysNo != nil { return nil }
-        return Need(what: "Sign in to \(b.account)", fix: "with your own \(b.account) account") { self.welcome() }
+        // The same when a sign-in has run out: "Change the AI to Gemini." needs none either. In a first setup there is nothing to go on with.
+        return Need(what: "Sign in to \(b.account)", fix: "with your own \(b.account) account", later: b.id == ai.id && hasWorked(b)) { self.welcome() }
     }
     func openSettings(_ pane: String) {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!)
@@ -1164,6 +1182,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
             setupWindow = w
         } else if !(setupModel?.seen() ?? true) { setupModel?.openAgain() } else { setupModel?.refresh() }
+        setupModel?.byHand = Date()
         NSApp.activate(ignoringOtherApps: true)
         setupWindow?.center(); setupWindow?.makeKeyAndOrderFront(nil)
     }
@@ -1271,7 +1290,8 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !runner.running else { return }
         takeOver()
         let needs = missing()
-        if !needs.isEmpty { welcome(); return }
+        if !needs.isEmpty { welcome() }
+        guard needs.allSatisfy(\.later) else { return }
         if !anyApp && chosenApps.isEmpty {
             let a = NSAlert(); a.messageText = "Choose an app first"
             a.informativeText = "Wilco is set to use only the apps you choose. Pick some under \u{201C}Apps Wilco may use\u{201D} in its menu, or turn on Any app."
@@ -1290,6 +1310,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let id = try? String(contentsOfFile: f, encoding: .utf8) else { return nil }
         try? fm.removeItem(atPath: f)
         guard let b = brains.first(where: { $0.id == id }), b.path() != nil else { return "kept" }
+        worked(b)                                  // hear.py has just asked: somebody is signed in
         defaults.set(b.id, forKey: "ai"); defaults.removeObject(forKey: "aiNext")
         return "changed"
     }
