@@ -9,11 +9,11 @@ Saying "stop listening" stops listening (Enter starts it again); "hang up" ends 
 
 Pieces: ./ears cuts the microphone at pauses into short WAV files; Larynx's own engine (`larynx serve`, from the
 installed app, read-only: no history, no dictionary changes) turns each into text; one open Claude Code session
-(stream-json) gets the text; the pill (`vd overlay`) shows the state. Each WAV is deleted as soon as it is read.
+(stream-json) gets the text, or gemini.py, which speaks the same lines, when the person chose Gemini (--ai); the pill (`vd overlay`) shows the state. Each WAV is deleted as soon as it is read.
 
 Test mode: --feed file.wav plays a recording in real time instead of the microphone, and --log f.jsonl records timings.
 """
-import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time, queue, wave
+import argparse, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, queue, wave
 from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Python would leave a __pycache__ next to these files, which is inside Wilco.app: one run and the app's signature no
@@ -26,7 +26,8 @@ import wake as wakeword
 ap = argparse.ArgumentParser()
 ap.add_argument("--mcp-config", required=True)
 ap.add_argument("--settings", required=True)
-ap.add_argument("--model", default="sonnet")
+ap.add_argument("--ai", default="claude", choices=("claude", "gemini", "chatgpt"), help="who does the work; only ever what the person chose")
+ap.add_argument("--model", default="", help="of that AI; its usual one when left out")
 ap.add_argument("--prompt", default="", help="the system prompt, as text")
 ap.add_argument("--prompt-file", default="", help="the system prompt, in a file (talk.ps1)")
 ap.add_argument("--overlay-id", default="")
@@ -45,6 +46,11 @@ if not a.prompt and a.prompt_file:
         a.prompt = fh.read()
 if not a.prompt:
     ap.error("--prompt or --prompt-file is needed")
+if a.ai != "claude" and not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), a.ai + ".py")):
+    ap.error("this Wilco can't use %s yet: %s.py isn't here" % (a.ai, a.ai))
+AI = {"claude": "Claude", "gemini": "Gemini", "chatgpt": "ChatGPT"}[a.ai]        # its name, aloud and on the pill. In this file "claude" is the program that runs, whichever it is
+if a.ai == "claude" and not a.model:
+    a.model = "sonnet"                           # gemini.py has its own
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Where a run leaves its logs and sound pieces: next to the scripts, or VD_HOME (the Mac app sets it, since an app's
@@ -164,9 +170,26 @@ def tidy_app_log():
     if mine:                                                 # what is printed from here on goes to its new end
         os.lseek(1, 0, os.SEEK_END)
 
+def tidy_talks():
+    """While a talk with Gemini or ChatGPT lasts, their programs keep it in a folder of its own (as_claude.py), which goes at the
+    end. After a power cut it is still there, and would stay for good, if the person went back to Claude."""
+    for ai in ("gemini", "chatgpt"):
+        base = os.path.join(RUN, ai)
+        for name in os.listdir(base) if os.path.isdir(base) else []:
+            pid = re.match(r"(\d+)-", name)
+            try:
+                if pid:
+                    os.kill(int(pid.group(1)), 0)            # does it still run?
+            except ProcessLookupError:
+                shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+            except OSError:                                  # somebody else's program by now: at another start, then
+                pass
+
 if LIVE and not KEEP_WORDS:
     tidy_logs()
     tidy_app_log()
+    if not plat.WINDOWS:                                     # (os.kill would end it there; and Windows has only Claude so far)
+        tidy_talks()
 if not SHOWS_WORDS:
     try:
         print(NO_WORDS_HERE, flush=True)
@@ -183,7 +206,7 @@ pill_q = queue.Queue()
 
 ears_failed = threading.Event()  # the microphone would not start; it is tried again every so often (watch_ears)
 away = threading.Event()         # Claude can't be reached, and the person was promised to hear when it can again
-CANT_REACH = "Can't reach Claude"
+CANT_REACH = "Can't reach " + AI
 
 def pill(**d):
     """18 Dec: was a vd launch the caller waited for (about 40 ms each, several per request, one just before the
@@ -208,7 +231,7 @@ def pill_worker():
 
 threading.Thread(target=pill_worker, daemon=True).start()
 
-# ---- the agent: one open Claude Code session
+# ---- the agent: one open Claude Code session, or gemini.py, which takes the same arguments and speaks the same lines
 # Its two settings files are temporary, macOS clears those after 3 days, and without them no new program starts.
 KEPT = {} if a.dry else {f: open(f, "rb").read() for f in (a.mcp_config, a.settings)}
 
@@ -218,8 +241,9 @@ def start_claude():
             os.makedirs(os.path.dirname(f) or ".", exist_ok=True)
             with open(f, "wb") as o:
                 o.write(text)
-    return subprocess.Popen(
-        [plat.claude(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-chrome",
+    program = [plat.claude()] if a.ai == "claude" else [sys.executable, "-I", os.path.join(HERE, a.ai + ".py")]
+    return subprocess.Popen(program +
+        ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-chrome",
          "--mcp-config", a.mcp_config, "--strict-mcp-config", "--tools", "",
          "--allowedTools", "mcp__screen__look,mcp__screen__do,mcp__screen__use_app",
          "--setting-sources", "project", "--settings", a.settings, "--model", a.model] + plat.prompt_args(a.prompt, RUN),
@@ -808,10 +832,10 @@ def ask(text, source):
     if not send_ask(text, words):
         told_down[0] = True
         pill(state="warn", status=KEEPS_STOPPING)
-        speak("Claude isn't running right now. I'll tell you when it's back.")
+        speak(AI + " isn't running right now. I'll tell you when it's back.")
     elif away.is_set() and seen_at[0] <= away_at[0]:
         told_at[0] = time.time()
-        speak("I still can't reach Claude. I'll keep trying.")
+        speak("I still can't reach " + AI + ". I'll keep trying.")
 
 def read_claude():
     while claude is not None:
@@ -888,7 +912,7 @@ def read_answers(proc):
 STOP_WAIT = float(os.environ.get("VD_STOP_WAIT", "20"))      # it answers a "stop" in 0.01 s, offline and in mid-action too: silent this long, it hangs
 SHORT_LIFE = float(os.environ.get("VD_SHORT_LIFE", "60"))    # seconds: one that ended sooner may well end again
 RETRY = float(os.environ.get("VD_RETRY", "5"))               # then the next ones start after 5, 15, 45, and every 60 s
-KEEPS_STOPPING = "Claude keeps stopping"
+KEEPS_STOPPING = AI + " keeps stopping"
 short_lives = [0]                # how many in a row ended that soon
 told_down = [False]              # the person knows it isn't running, so they are told when it is again
 
@@ -924,12 +948,12 @@ def claude_ended():
     reading[0] = more_to_read[0] = False; agent_asked[0] = 0.0
     short_lives[0] = short_lives[0] + 1 if lived < SHORT_LIFE else 0
     log(event="claude_ended", lived_s=round(lived, 1), code=code, short_lives=short_lives[0], cut=bool(cut))
-    out("(Claude's program ended by itself: starting it again)")
+    out("(" + AI + "'s program ended by itself: starting it again)")
     close_question()
     if cut:
         halt("claude ended")                     # its screen tool may still be in the middle of something
         if not told_to_stop and short_lives[0] < 2:
-            speak("Claude stopped in the middle of that, so I'm starting it again. Please say it once more.")
+            speak(AI + " stopped in the middle of that, so I'm starting it again. Please say it once more.")
     fresh = None
     while fresh is None:
         if short_lives[0] >= 2:
@@ -937,7 +961,7 @@ def claude_ended():
             pill(state="warn", status=KEEPS_STOPPING)
             if not told_down[0] and not asleep.is_set():
                 told_down[0] = True
-                speak("Claude keeps stopping. I'll keep trying, and tell you when it's back.")
+                speak(KEEPS_STOPPING + ". I'll keep trying, and tell you when it's back.")
             ending.wait(min(RETRY * 3 ** min(short_lives[0] - 2, 3), 60))
         if ending.is_set():
             return
@@ -965,7 +989,7 @@ def claude_stays(proc):
     if proc is not claude or proc.poll() is not None or ending.is_set():
         return
     if told_down[0] and not asleep.is_set():
-        speak("Claude is running again.")
+        speak(AI + " is running again.")
     told_down[0] = False
     if not busy.is_set():
         pill_idle()
@@ -1078,10 +1102,13 @@ stepped = [False]                # something was already done for the request at
 away_at = [0.0]
 
 def claude_address():
-    """Where Claude Code connects to. None when that can't be told: through a proxy, or in another company's cloud."""
+    """Where the AI's program connects to. None when that can't be told: through a proxy, or in another company's cloud."""
     env = os.environ.get
-    if any(env(k) or env(k.lower()) for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")) or \
-       any(env("CLAUDE_CODE_USE_" + k) for k in ("BEDROCK", "VERTEX", "FOUNDRY")):
+    if any(env(k) or env(k.lower()) for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")):
+        return None
+    if a.ai != "claude":                         # agy 1.6.3's own default (agy acp --help), and the one codex 0.179.0 names
+        return {"gemini": "daily-cloudcode-pa.googleapis.com", "chatgpt": "chatgpt.com"}[a.ai], 443
+    if any(env("CLAUDE_CODE_USE_" + k) for k in ("BEDROCK", "VERTEX", "FOUNDRY")):
         return None
     try:
         u = urlsplit(env("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
@@ -1148,9 +1175,9 @@ def give_up():
     later(0.5, lambda: busy.is_set() or pill_idle())       # not "Stopped": that is for the person's own stop
     did = "stopped in the middle of that." if stepped[0] else "dropped that."
     if back:
-        speak("Claude is back, but I " + did + " Please say it again.")
+        speak(AI + " is back, but I " + did + " Please say it again.")
     else:                                        # never promised where Wilco can't see for itself that it is back
-        speak("I still can't reach Claude, so I " + did + (" I'll tell you when it's back." if dead else
+        speak("I still can't reach " + AI + ", so I " + did + (" I'll tell you when it's back." if dead else
               " Please say it again in a minute."))
 
 def claude_is_back(answered=False):
@@ -1160,10 +1187,10 @@ def claude_is_back(answered=False):
         pill_busy()
     elif not answered:
         if asleep.is_set() and time.time() - away_at[0] < BACK_NEWS:
-            wake("Claude is back")               # it asks them to say it again, so it has to listen
+            wake(AI + " is back")                # it asks them to say it again, so it has to listen
         pill_idle()
         if not asleep.is_set():
-            speak("Claude is back. Please say that again.")
+            speak(AI + " is back. Please say that again.")
 
 def dropped_note():
     if not dropped[0]:
@@ -1181,10 +1208,10 @@ def plain_error(m, said, asked, signed_out):
         return said
     dropped[0] = asked
     if signed_out or m.get("api_error_status") in (401, 403):
-        return "Claude wants you to sign in again, so that isn't finished."
+        return AI + " wants you to sign in again, so that isn't finished."
     if m.get("api_error") == "connection_failed":
-        return "I couldn't reach Claude, so that isn't finished. Please say it again in a minute."
-    return "Claude had a problem just now, so that may not be finished. Please say it again in a minute."
+        return "I couldn't reach " + AI + ", so that isn't finished. Please say it again in a minute."
+    return AI + " had a problem just now, so that may not be finished. Please say it again in a minute."
 
 # ---- the ears and the words
 # Speech to text: Larynx when it is installed (VD_SPEECH=larynx), else the Mac's own recognizer inside ears
@@ -2105,7 +2132,7 @@ def watch_slow():
             told_at[0] = time.time()
             log(event="cant_reach", quiet_s=round(quiet, 1))
             pill(state="warn", status=CANT_REACH)
-            speak("I can't reach Claude right now. I'll keep trying.")
+            speak("I can't reach " + AI + " right now. I'll keep trying.")
             continue
         if not quiet or SLOW_NOTICE <= 0 or (line_known[0] and noes[0]):       # one "no": the second try comes at once
             continue
@@ -2176,7 +2203,7 @@ if CAME_BACK == "asleep":
 if a.feed or (os.environ.get("VD_LISTEN_NOW") == "1" and CAME_BACK != "paused"):
     set_listening(True)
     if not a.feed:
-        out("Listening now, on %s: just talk, then pause. Enter in this window stops it (and starts it again)." % a.model)
+        out("Listening now, on %s: just talk, then pause. Enter in this window stops it (and starts it again)." % (a.model or AI))
         out('It falls asleep after %d min with no request, or %d things in a row not meant for it: then say "Hey %s" or press Enter.' % (SLEEP_IDLE_S // 60, SLEEP_IGNORED, NAME))
     if CAME_BACK:
         come_back()

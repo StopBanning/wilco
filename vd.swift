@@ -45,12 +45,55 @@ struct Item {
     let secure: Bool
     var sig: String { "\(role)|\(label)|\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))" }
     /// Ids are shown only where a label cannot name the element by itself (two "Save" buttons, an unlabelled field).
-    func line(showId: Bool) -> String {
-        var s = "\(role) \"\(label)\""
-        if showId { s += " [id e\(n)]" }
-        if let v = value, !v.isEmpty || role == "field" { s += " value \"\(v.prefix(120))\"" }
-        return s + " at (\(Int(rect.midX)), \(Int(rect.midY)))"
+    /// most: how many letters of a name there is room for; what is cut short ends in "\u{2026}", and a button then has its id.
+    func line(showId: Bool, most: Int = .max, at: Bool = true) -> String {
+        let cut = label.count > most
+        var s = "\(role) \"\(cut ? label.prefix(most) + "\u{2026}" : label[...])\""
+        if showId || (cut && role != "text") { s += " [id e\(n)]" }
+        if let v = value, !v.isEmpty || role == "field" { s += " value \"\(v.prefix(role == "field" ? 120 : min(120, most)))\"" }
+        return at ? s + " at (\(Int(rect.midX)), \(Int(rect.midY)))" : s
     }
+    /// The name as an agent gives it: whole, or as it was shown, cut short (some write "..." for the "\u{2026}", or leave it out).
+    /// Never by a shorter beginning: "Print\u{2026}" is a name of its own, not "Print preview".
+    func isCalled(_ said: String, cut: Bool) -> Bool {
+        if label.lowercased() == said.lowercased() { return true }
+        let bare = { (s: String) in s.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "\u{2026}. ")) }
+        return cut && label.count > shortName && !bare(said).isEmpty && bare(said) == bare(String(label.prefix(shortName)))
+    }
+}
+/// How many letters of a button's name are kept when there is little room.
+let shortName = 50
+/// How many bytes of an answer the program that asks can take, when it says so. Google's gives Gemini 10,240 of them, the beginning and the end
+/// (measured 23 Dec 2026): what stood in the middle, buttons and all, was gone without a word. So the list is shortened here, where it is known what matters.
+let maxBytes = ProcessInfo.processInfo.environment["VD_MAX_BYTES"].flatMap { Int($0) }
+/// The list in so many bytes. First to go is the end of long texts and where they stand, then where the buttons stand (they are pressed by name), then the end of
+/// long names if the buttons alone would nearly fill it, then whole texts from the bottom up, and buttons only when there is nothing else left.
+/// A short text keeps its place longest: on many pages it is something to click, and its place is the only way to.
+func fitted(_ shown: [Item], id: (Item) -> Bool, room: Int, picture: Bool) -> String {
+    typealias Line = (item: Item, words: String)
+    let long = 60
+    func lines(text: Int = .max, name: Int = .max, nameAt: Bool = true, longAt: Bool = false, textAt: Bool = true) -> [Line] {
+        shown.map { i in (i, i.role == "text" ? i.line(showId: false, most: text, at: textAt && (longAt || i.label.count <= long)) : i.line(showId: id(i), most: name, at: nameAt || id(i))) }
+    }
+    func over(_ l: [Line]) -> Int { l.reduce(0) { $0 + $1.words.utf8.count + 1 } - room }
+    var l = lines(longAt: true), short = false
+    guard over(l) > 0 else { return l.map(\.words).joined(separator: "\n") }
+    let note = 230
+    func still() -> Bool { over(l) + note > 0 }
+    func leaveOut(_ which: (Item) -> Bool) -> Int {
+        var much = over(l) + note, keep: [Line] = []
+        for x in l.reversed() { if much > 0, which(x.item) { much -= x.words.utf8.count + 1 } else { keep.append(x) } }
+        let gone = l.count - keep.count; l = keep.reversed(); return gone
+    }
+    l = lines()
+    if still() { l = lines(text: long) }
+    if still() { l = lines(text: long, nameAt: false) }
+    if still(), over(l.filter { $0.item.role != "text" }) > -room / 4 { short = true; l = lines(text: long, name: shortName, nameAt: false) }
+    if still() { l = lines(text: long, name: short ? shortName : .max, nameAt: false, textAt: false) }
+    let texts = still() ? leaveOut { $0.role == "text" } : 0, rest = still() ? leaveOut { _ in true } : 0
+    let gone = [texts > 0 ? "\(texts) texts" : nil, rest > 0 ? "\(rest) buttons or links" : nil].compactMap { $0 }.joined(separator: " and ")
+    return l.map(\.words).joined(separator: "\n") + "\n(Shortened to fit" + (gone.isEmpty ? "." : ": \(gone) from further down are missing here; \(picture ? "the picture shows them, and " : "")after scrolling they are listed.")
+        + (short ? " A name that ends in \u{2026} goes by its id." : "") + ")"
 }
 
 let roleMap: [String: String] = [
@@ -420,7 +463,7 @@ final class Session {
         return keyboardHere()
     }
     /// (text, jpeg). The picture is that one window; nothing else on the screen is captured.
-    func look() -> (String, Data?)? {
+    func look(besides: Int = 0) -> (String, Data?)? {      // besides: bytes of the answer that are taken already
         if shared.isEmpty { return ("No app chosen yet: give look or do an app's name (any app on this Mac).", nil) }
         if shared[current].pid == nil { shared[current].pid = Session.running(appName)?.processIdentifier }
         guard pid > 0 else { return nil }
@@ -452,7 +495,9 @@ final class Session {
             let words = it.label.lowercased()
             return !controls.contains { $0.rect.insetBy(dx: -2, dy: -2).contains(c) && $0.label.lowercased().contains(words) }
         }
-        text += shown.map { $0.line(showId: $0.role != "text" && ($0.label.isEmpty || count[$0.label.lowercased(), default: 0] > 1)) }.joined(separator: "\n")
+        let id = { (i: Item) -> Bool in i.role != "text" && (i.label.isEmpty || count[i.label.lowercased(), default: 0] > 1) }
+        if let most = maxBytes { text += fitted(shown, id: id, room: max(2000, most - besides - text.utf8.count - 80), picture: jpeg != nil) }
+        else { text += shown.map { $0.line(showId: id($0)) }.joined(separator: "\n") }
         if items.count >= walkLimit || lastWalkCut { text += "\n(The list stops here; scroll to see more of the page.)" }
         log("look", ["elements": items.count, "picture_bytes": jpeg?.count ?? 0, "window": t.title,
                      "walk_ms": Int(t1.timeIntervalSince(t0) * 1000), "capture_ms": Int(t2.timeIntervalSince(t1) * 1000)])
@@ -514,7 +559,7 @@ final class Session {
         if let m = raw.range(of: #"\s*\[(id )?e\d+\]$"#, options: .regularExpression) {
             let said = String(raw[..<m.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
             let id = "e" + raw[m].filter(\.isNumber)
-            if !said.isEmpty, let n = Int(id.dropFirst()), let it = items.first(where: { $0.n == n }), it.label.lowercased() != said.lowercased() {
+            if !said.isEmpty, let n = Int(id.dropFirst()), let it = items.first(where: { $0.n == n }), !it.isCalled(said, cut: maxBytes != nil) {
                 return (nil, "\(id) is \"\(it.label)\", not \"\(said)\". Nothing was pressed; name it by its label or by its id alone.")
             }
             raw = id
@@ -531,6 +576,7 @@ final class Session {
             let boxes = hits.filter { $0.role == "field" || $0.role == "time field" }
             if typing && boxes.count == 1 { hits = boxes }
             if hits.isEmpty, attempt == 1, let known = byPlainName(raw) { hits = [known] }     // only after a fresh look
+            if hits.isEmpty, maxBytes != nil { hits = live.filter { $0.role != "text" && $0.isCalled(raw, cut: true) } }     // a name it was shown cut short
             if hits.count > 1 {
                 items = live
                 return (nil, "\(hits.count) elements are labelled \"\(raw)\": \(hits.map { "e\($0.n)" }.joined(separator: ", ")). Use the id of the one you mean (the picture and centre points tell them apart).")
@@ -1395,7 +1441,7 @@ func runMCP(_ s: Session) {
             var content: [[String: Any]] = []
             var isError = false
             func addLook(_ prefix: String) {
-                if let (text, jpeg) = s.look() {
+                if let (text, jpeg) = s.look(besides: prefix.utf8.count) {
                     if let j = jpeg { content.append(["type": "image", "data": j.base64EncodedString(), "mimeType": "image/jpeg"]) }
                     content.append(["type": "text", "text": prefix + text])
                 } else { content.append(["type": "text", "text": prefix + "The app \(s.appName) has no window open right now."]); isError = true }

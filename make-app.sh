@@ -11,7 +11,7 @@ swiftc -O -target x86_64-apple-macos14.0 menubar.swift -o Wilco.x86_64
 lipo -create Wilco.arm64 Wilco.x86_64 -output Wilco.new && rm -f Wilco.arm64 Wilco.x86_64
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/wilco"
 mv Wilco.new "$APP/Contents/MacOS/Wilco"
-cp vd ears hear.py wake.py instant.py plat.py talk.sh listen.sh prompt.txt LICENSE "$APP/Contents/Resources/wilco/"
+cp vd ears hear.py as_claude.py gemini.py wake.py instant.py plat.py talk.sh listen.sh prompt.txt LICENSE "$APP/Contents/Resources/wilco/"
 # The icon, from brand/icon.svg
 ICON="$(mktemp -d)/Wilco.iconset"; mkdir -p "$ICON"
 for s in 16 32 128 256 512; do

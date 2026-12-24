@@ -1,7 +1,7 @@
 // Wilco's menu-bar app: the icon in the menu bar, and everything a person needs without a terminal.
 //
 // It starts and stops listening (talk.sh in hands-free mode, which runs hear.py), keeps the list of apps Wilco may use,
-// the voice and the model, checks the Mac's permissions on first run, and can open at login. The pill at the top of the
+// the voice, the AI and its model, checks the Mac's permissions on first run, and can open at login. The pill at the top of the
 // screen still shows what Wilco hears and does; the menu-bar icon mirrors it (filled while listening, outlined when
 // off or asleep).
 //
@@ -52,6 +52,143 @@ func claudeSignedIn() -> Bool {
     do { try p.run() } catch { return false }
     let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
     return ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["loggedIn"] as? Bool ?? false
+}
+/// The PATH for an AI's program: its own folder first (npm's codex is a script that needs the node beside it), then the usual
+/// places, which an app opened from the Dock doesn't have.
+func searchPath(_ program: String?) -> String {
+    ([program.map { ($0 as NSString).deletingLastPathComponent }, "/opt/homebrew/bin", "/usr/local/bin",
+      ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"] as [String?]).compactMap { $0 }.joined(separator: ":")
+}
+/// Asks an AI's program who is signed in. What it says is only looked through; the account it may name is not kept.
+/// No answer within 2 seconds: nil. It goes on, for 30 seconds at most, and what it says then is the answer when it is asked
+/// again. Never cut off sooner: macOS looks through a new program before its first start (4 to 17 seconds here), and begins
+/// again when that is interrupted.
+var late: [String: (run: Process, out: Pipe, words: [String], since: Date)] = [:]
+func ask(_ program: String, _ words: [String]) -> (well: Bool, said: String)? {
+    if let l = late[program] {
+        if l.run.isRunning { return nil }
+        late[program] = nil
+        if l.words == words, Date().timeIntervalSince(l.since) < 60 { return answer(l.run, l.out) }
+    }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: program); p.arguments = words
+    p.environment = ProcessInfo.processInfo.environment.merging(["PATH": searchPath(program)]) { $1 }
+    let out = Pipe(), ended = DispatchSemaphore(value: 0)
+    p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = out
+    p.terminationHandler = { _ in ended.signal() }
+    do { try p.run() } catch { return (false, "") }
+    guard ended.wait(timeout: .now() + 2) == .success else {
+        late[program] = (p, out, words, Date())
+        DispatchQueue.global().asyncAfter(deadline: .now() + 28) { if p.isRunning { p.terminate() } }
+        return nil
+    }
+    return answer(p, out)
+}
+func answer(_ p: Process, _ out: Pipe) -> (well: Bool, said: String)? {
+    guard p.terminationReason == .exit else { return nil }
+    let fd = out.fileHandleForReading.fileDescriptor; var bytes = [UInt8](repeating: 0, count: 8192)
+    _ = fcntl(fd, F_SETFL, O_NONBLOCK)              // something it left running may hold the other end open for good
+    let n = read(fd, &bytes, bytes.count)
+    return (p.terminationStatus == 0, String(decoding: bytes.prefix(max(n, 0)), as: UTF8.self))
+}
+/// Google's program for Gemini: agy, the Antigravity CLI.
+func agyPath() -> String? { firstExisting([userHome + "/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]) }
+/// Empty, and there once Google has let in the account that is signed in. gemini.py keeps it too.
+let googleLetIn = home + "/run/gemini/admitted"
+/// The same, but it stays when something goes wrong: the person uses Gemini here. hear.py's way out goes by it. A new sign-in ends it.
+let googleUsed = home + "/run/gemini/used"
+/// Why Google doesn't let that account use Gemini, for the setup window, and the page where it wants to check who that is.
+var googleSaysNo: (why: String, page: URL?)?
+/// Signed in to Google there, with an account that may use Gemini? nil: it can't tell. "login --status" says "not signed in" at
+/// once. With a saved sign-in it asks Google first, and while the line is down that takes 16 seconds and ends in "could not verify
+/// saved credentials". But an account that never used agy has to be registered, and Google may not let it in: that comes only with
+/// a command like "models" (1.4 s; agy 1.6.3). Once is enough, and before that nobody is taken for signed in.
+func agySignedIn() -> Bool? {
+    guard let c = agyPath() else { return false }
+    let known = fm.fileExists(atPath: googleLetIn)
+    guard let (well, said) = ask(c, known ? ["login", "--status"] : ["models"]) else { return nil }
+    if known {
+        googleSaysNo = nil
+        return well ? true : said.contains("could not verify") && !said.contains("invalid_grant") ? nil : false
+    }
+    let no = well ? nil : googleNo(said)
+    guard well || no != nil || said.contains("sign in") || said.contains("invalid_grant") else { return nil }       // a no stays a no while the line is down
+    googleSaysNo = no
+    if well {
+        try? fm.createDirectory(atPath: (googleLetIn as NSString).deletingLastPathComponent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        fm.createFile(atPath: googleLetIn, contents: nil); fm.createFile(atPath: googleUsed, contents: nil)
+    }
+    return well
+}
+/// A no from Google in what agy says, as in as_claude.py (not_let_in). nil: it is something else, such as a dead line.
+func googleNo(_ said: String) -> (why: String, page: URL?)? {
+    let low = said.lowercased(), has = { (words: [String]) in words.contains { low.contains($0) } }
+    if low.contains("verify your account") {
+        let page = said.split(whereSeparator: \.isWhitespace).first { $0.hasPrefix("https://") }.flatMap { URL(string: String($0)) }
+        return ("Google wants you to verify your account before it can use Gemini.\(page == nil ? "" : " Choose Open the page.")", page)
+    }
+    // "Eligibility check failed" stands in front of everything that goes wrong in that check, a dead line too; and since 1.5.32 no
+    // longer in front of some real refusals.
+    guard has(["not eligible", "must be 18", "available in your", "permission_denied", "have permission", "sign in with another account", "terms of service",
+               "disabled in this account", "belongs to an organization", "belongs to an organisation"])
+        || low.contains("eligibility check failed") && has(["account", "location", "region", "country"])
+            && !has(["failed to", "dial tcp", "no such host", "connection", "broken pipe", "unreachable", "network", "timed out", "timeout", "deadline", "eof", "exhausted"]) else { return nil }
+    let because = has(["18 or older", "must be 18"]) ? ": you have to be 18 or older" : has(["location", "region", "country", "territory"]) ? ": it isn't offered where you are" : ""
+    return ("Google doesn't let this account use Gemini\(because). Sign in with another account, or pick another AI above.", nil)
+}
+/// May Google use what is sent to improve its products, and may people there look at it? That is "Enable Telemetry" in the person's
+/// Google account. Google's program asks it on first screens of its own, which nobody sees who comes to it through Wilco. Started
+/// with --disable-telemetry it switches it off (agy 1.6.3): for that whole account, and until they turn it on again. So a person has to
+/// press the button for it. It doesn't tell how it went: without models it never got through, and a refusal is only in its log.
+let turnsItOff = #"""
+d=$(mktemp -d) && cd "$d" || exit 1
+tell() { printf '{"jsonrpc":"2.0","id":%s,"method":"%s","params":{%s}}\n' "$@"; }
+{ tell 1 initialize '"protocolVersion":1,"clientInfo":{"name":"wilco","version":"1"},"clientCapabilities":{}'
+  tell 2 session/new '"cwd":"'"$d"'","mcpServers":[]'
+  for i in {1..60}; do sleep .5; grep -q '"id": *2' out || [ -e ended ] && break; done; [ -e ended ] || sleep 4; } |
+{ exec 3<&0; "$1" acp --disable-telemetry --include-default-customizations=false --gemini-dir "$d/google" --app-data-dir wilco <&3 > out & agy=$!
+  for i in $(seq ${VD_GOOGLE_WAIT:-80}); do sleep .5; kill -0 $agy || break; done       # it hangs: 40 s, and it is ended
+  kill -9 $agy && touch hung; touch ended; } 2> /dev/null
+[ ! -e hung ] && grep -q modelId out && ! grep -rqs 'persist disabled telemetry' google; well=$?
+cd /; rm -rf "$d"; exit $well
+"""#
+/// What the button is at. (Not @State: with the 27.3 SDK that needs a part of Xcode that Apple's command line tools don't have.)
+final class AtGoogle: ObservableObject {
+    @Published var asking = false
+    @Published var off: Bool?                     // how it went, said once: whoever turned it on again since then knows better
+    func turnOff() {
+        asking = true; off = nil
+        turnOffAtGoogle { self.off = $0; self.asking = false }
+    }
+}
+let atGoogle = AtGoogle()
+func turnOffAtGoogle(_ then: @escaping (Bool) -> Void) {
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/bash"); p.arguments = ["-c", turnsItOff, "wilco", agyPath() ?? "agy"]
+    p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+    p.terminationHandler = { q in DispatchQueue.main.async { then(q.terminationStatus == 0) } }
+    do { try p.run() } catch { then(false) }
+}
+/// OpenAI's program for ChatGPT: codex, the Codex CLI. One from before 0.179 (17 Dec 2026) can't keep its own tools out of a
+/// talk with Wilco, so it counts as not there. Setup then puts a new one in ~/.local/bin, where Wilco looks first.
+func codexPath() -> String? {
+    [userHome + "/.local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex", userHome + "/.npm-global/bin/codex",
+     userHome + "/.bun/bin/codex"].first { fm.isExecutableFile(atPath: $0) && newEnough(codex: $0) }
+}
+var codexSeen: [String: (enough: Bool, at: Date)] = [:]
+func newEnough(codex: String) -> Bool {
+    if let s = codexSeen[codex], s.enough || Date().timeIntervalSince(s.at) < 3 { return s.enough }
+    var enough = ai.id == "chatgpt"                  // no answer in time: the one in use goes on, and chatgpt.py says if it is too old
+    if let answer = ask(codex, ["--version"]) {      // "codex-cli 0.179.0"
+        let v = answer.said.split { !$0.isNumber }.compactMap { Int($0) }
+        enough = answer.well && (v.count < 2 || v[0] > 0 || v[1] >= 179)
+    }
+    codexSeen[codex] = (enough, Date())
+    return enough
+}
+/// Signed in with ChatGPT there? nil: no answer. It can also be signed in with an API key, which costs money for every request:
+/// that doesn't count. It answers from this Mac alone, so a dead line changes nothing (codex 0.179.0).
+func codexSignedIn() -> Bool? {
+    guard let c = codexPath() else { return false }
+    return ask(c, ["login", "status"]).map { $0.well && $0.said.contains("using ChatGPT") }
 }
 var translocated: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
 /// What was heard lies in there while Wilco is open. A backup (Time Machine) would keep it for years.
@@ -172,9 +309,54 @@ var voice: String? {
     get { let v = defaults.string(forKey: "voice"); return v?.isEmpty == false ? v : nil }
     set { defaults.set(newValue ?? "", forKey: "voice") }
 }
+/// An AI that can do the thinking. It works in its maker's own program, which the person installs and signs in to once, and
+/// which their own account pays for.
+struct Brain {
+    let id: String, name: String, maker: String              // what talk.sh calls it (VD_AI), what people do, whose it is
+    let program: String, about: String, account: String      // the program, what it is, and which account signs in
+    let path: () -> String?, signedIn: () -> Bool?          // nil: its program gave no answer
+    let installer: String, command: String, login: String    // the maker's own installer, what it puts in ~/.local/bin, and the words that sign in
+    let modelKey: String, models: [(id: String, label: String)]     // the first one, unless a person picks another
+    let words: String, page: String                          // what it takes, where what Wilco sends goes, and where to read more
+}
+let everyBrain = [
+    Brain(id: "claude", name: "Claude", maker: "Anthropic", program: "Claude Code",
+          about: "The free app from Anthropic that does the work. Your Claude plan pays for it.", account: "Claude",
+          path: claudePath, signedIn: claudeSignedIn, installer: "https://claude.ai/install.sh", command: "claude", login: "auth login",
+          modelKey: "model", models: [("sonnet", "Sonnet (fastest in our tests)"), ("haiku", "Haiku"), ("opus", "Opus")],
+          words: "Claude, by Anthropic, needs a Claude plan that includes Claude Code (Pro or higher). Your words, as text, and the window Wilco works in go to Anthropic. On a personal plan Anthropic may use that to train its models; you can turn that off.",
+          page: "https://code.claude.com/docs/en/data-usage"),
+    Brain(id: "gemini", name: "Gemini", maker: "Google", program: "Google's Antigravity CLI",
+          about: "The free program from Google that Gemini works in.", account: "Google",
+          path: agyPath, signedIn: agySignedIn, installer: "https://antigravity.google/cli/install.sh", command: "agy", login: "login",
+          modelKey: "geminiModel", models: [("gemini-4-hydrogen-low", "Hydrogen (fastest in our tests)"), ("gemini-helium-low", "Helium")],
+          words: "Gemini, by Google, starts with a free Google account; its limit renews every week. Your words, as text, and the window Wilco works in go to Google. On a personal account Google may use that to improve its products, and people there may look at it; you can turn that off.",
+          page: "https://antigravity.google/terms/"),
+    Brain(id: "chatgpt", name: "ChatGPT", maker: "OpenAI", program: "OpenAI's Codex CLI",
+          about: "The free program from OpenAI that ChatGPT works in. Your ChatGPT plan pays for it.", account: "ChatGPT",
+          path: codexPath, signedIn: codexSignedIn, installer: "https://chatgpt.com/codex/install.sh", command: "codex", login: "login",
+          modelKey: "chatgptModel", models: [("gpt-6.2-sol", "GPT-6.2 Sol (fastest in our tests)"), ("gpt-6.3-astra", "GPT-6.3 Astra")],
+          words: "ChatGPT, by OpenAI, needs a ChatGPT plan that includes the Codex CLI (Plus or higher). Your words, as text, and the window Wilco works in go to OpenAI. On a personal plan OpenAI may use that to train its models; you can turn that off.",
+          page: "https://help.openai.com/en/articles/7730893-data-controls-faq"),
+]
+/// The ones a person can pick: Claude, and each one whose own script is here (gemini.py, chatgpt.py).
+let brains = everyBrain.filter { $0.id == "claude" || fm.fileExists(atPath: helpers + "/" + $0.id + ".py") }
+/// The one that does the thinking now: Claude, unless a person picked another. Wilco never changes it by itself, because what
+/// it hears and sees would then go to another company.
+var ai: Brain { brains.first { $0.id == defaults.string(forKey: "ai") } ?? brains[0] }
+/// Picked, but not set up yet. Until it is, the one before goes on: nobody loses their voice control halfway.
+var nextAI: Brain? { brains.first { $0.id == defaults.string(forKey: "aiNext") && $0.id != ai.id } }
+func pickAI(_ id: String) { defaults.set(id == ai.id ? nil : id, forKey: "aiNext") }
+/// The picked one takes over, if it is there and somebody is signed in. Without an answer from it, only if the one before can't
+/// work anyway: right after an installation the first answer can take long. Only when a person starts Wilco, picks it or
+/// finishes its setup, and when Wilco opens.
+func takeOver() {
+    guard let n = nextAI, n.path() != nil, n.signedIn() ?? (ai.path() == nil || ai.signedIn() == false) else { return }
+    defaults.set(n.id, forKey: "ai"); defaults.removeObject(forKey: "aiNext")
+}
 var model: String {
-    get { defaults.string(forKey: "model") ?? "sonnet" }
-    set { defaults.set(newValue, forKey: "model") }
+    get { defaults.string(forKey: ai.modelKey) ?? ai.models[0].id }
+    set { defaults.set(newValue, forKey: ai.modelKey) }
 }
 /// Any app on the Mac (the default, 18 Dec: "most people let their agents use all apps"), or only the ones chosen.
 var anyApp: Bool {
@@ -192,21 +374,27 @@ let settingFlags: [(key: String, env: String)] = [("glow", "VD_GLOW"), ("sounds"
 
 // ---------------------------------------------------------------- the first-run window
 /// One window, every step on it, each turning green by itself (checked every second), so nobody has to come back to a
-/// menu after each one. Steps that download (Apple's tools, Claude Code) come first so they run while the rest is done.
+/// menu after each one. Steps that download (Apple's tools, the AI's program) come first so they run while the rest is done.
 final class Setup: ObservableObject {
     struct Step: Identifiable { let id: String; let title: String; let why: String; let button: String; var done: Bool; var busy = false }
     @Published var steps: [Step] = []
     var timer: Timer?
-    var signedIn = false, lastSignInCheck = Date.distantPast
-    var installing = false
+    var signedInTo: String?, lastSignInCheck = Date.distantPast      // which AI's program somebody is signed in to: only its own yes counts
+    var noAnswerFrom: String?                     // it said neither yes nor no
+    var lastSignIn = Date.distantPast             // when a person pressed that step's button
+    var toldNo = ""                               // the no from Google that was read aloud
+    var openedPage = false                        // Google's page for checking the account; after it "Sign in" is there again, for another one
+    var installing: Set<String> = []
+    var seen: () -> Bool = { true }               // the window is open. Behind a closed one nobody waits for a step to turn green
+    var listening: () -> Bool = { false }         // then nothing is read aloud: Wilco would take it for a request
     var allDone: Bool { steps.allSatisfy(\.done) }
+    var installed: Bool { steps.contains { $0.id == "program" && $0.done } }
     /// What setup says aloud as each step comes up: what to press, in the words on the screen.
     static let spoken: [String: String] = [
         "move": "First, Wilco needs to be in your Applications folder. Choose Move it.",
         "mic": "Wilco needs your microphone. In the box that appears, choose Allow.",
         "ax": "Next, Accessibility. In the box that appears, choose Open System Settings. Then turn on the switch next to Wilco.",
         "screen": "Last one: Screen Recording. In the box that appears, choose Open System Settings, and turn on the switch next to Wilco. Then choose Quit and Reopen. Setup carries on by itself.",
-        "signin": "Now sign in to Claude. Your browser opens. Sign in there, then come back.",
         "larynx": "Wilco needs Larynx to hear you on this Mac. Its download page is opening.",
     ]
     /// "Set up everything": macOS asks for each permission on its own, so the walk opens the next one by itself as soon
@@ -218,40 +406,76 @@ final class Setup: ObservableObject {
     func setUpEverything() {
         walking = true; defaults.set(true, forKey: "setupWalking"); waitingOn = nil
         // The two downloads start together and run while the permissions are done.
-        for id in ["tools", "claude"] where steps.first(where: { $0.id == id })?.done == false { act(id) }
+        for id in ["tools", "program"] where steps.first(where: { $0.id == id })?.done == false { act(id) }
         advance()
     }
     func advance() {
         guard walking else { return }
         if allDone {
             walking = false; defaults.set(false, forKey: "setupWalking"); waitingOn = nil
-            speakAloud("All set. Wilco is listening now. Just talk, then pause.")
+            if !listening() { speakAloud("All set. Wilco is listening now. Just talk, then pause.") }
             onAllDone?(); return
         }
         if let w = waitingOn, steps.first(where: { $0.id == w })?.done == false { return }   // still on this one
-        // Next: a permission, then the sign-in once Claude Code is there. Downloads are already running.
+        // Next: a permission, then the sign-in once the AI's program is there. Downloads are already running.
         let order = ["move", "mic", "ax", "screen", "signin", "larynx"]
         guard let next = order.first(where: { id in
             guard let st = steps.first(where: { $0.id == id }), !st.done else { return false }
-            return id != "signin" || claudePath() != nil
+            return id != "signin" || installed
         }) else { waitingOn = nil; return }
         waitingOn = next
-        if let line = Setup.spoken[next] { speakAloud(line) }
+        var line = Setup.spoken[next]
+        if next == "signin", let no {             // Google's reason in place of the usual words: said after it they would cut it off
+            line = no.why.replacingOccurrences(of: "Choose Open the page.", with: "Its page opens now."); toldNo = no.why
+        } else if next == "signin" {
+            line = "Now sign in to \(brain.account). Your browser opens. Sign in there, then come back."
+        }
+        if let line, !listening() { speakAloud(line) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.walking, self.waitingOn == next else { return }
             NSApp.activate(ignoringOtherApps: true)
             self.act(next)
         }
     }
-    func refresh() {
-        if !signedIn, Date().timeIntervalSince(lastSignInCheck) > 3 { lastSignInCheck = Date(); signedIn = claudeSignedIn() }
+    /// The AI this window sets up: the one just picked, or the one in use.
+    var brain: Brain { nextAI ?? ai }
+    /// What Google has against the account that is signed in for it.
+    var no: (why: String, page: URL?)? { brain.id == "gemini" && signedInTo != brain.id && !installing.contains(brain.id) && brain.path() != nil ? googleSaysNo : nil }
+    /// Another one: its steps take the place of the other's. It takes over when all of them are done.
+    func pick(_ id: String) {
+        pickAI(id)
+        lastSignInCheck = .distantPast
+        if waitingOn == "signin" { waitingOn = nil }
+        refresh()
+        if walking, !installed, !installing.contains(brain.id) { act("program") }
+    }
+    /// The window opens once more: somebody else may be signed in by now.
+    func openAgain() { signedInTo = nil; lastSignInCheck = .distantPast; openedPage = false; refresh(opening: true) }
+    func refresh(opening: Bool = false) {
+        let b = brain, busy = installing.contains(b.id), there = !busy && b.path() != nil       // left alone until its installer is done with it
+        // After a no from Google only a person can change something, so it is asked less often, unless somebody is at it. The same goes
+        // for "Set up everything" with its window closed.
+        let pause = (b.id == "gemini" && googleSaysNo != nil || !seen()) && Date().timeIntervalSince(lastSignIn) > 180 ? 20.0 : 3
+        if !busy, signedInTo != b.id, opening || walking || seen(), Date().timeIntervalSince(lastSignInCheck) > pause {
+            lastSignInCheck = Date()
+            let yes = b.signedIn()
+            signedInTo = yes == true ? b.id : nil; noAnswerFrom = yes == nil ? b.id : nil
+        }
+        let no = self.no, verify = no?.page != nil && !openedPage
+        // No answer is not a yes. But the one in use goes on, unless Google has said no before.
+        let signedIn = signedInTo == b.id || noAnswerFrom == b.id && b.id == ai.id && no == nil
+        if signedInTo == b.id { toldNo = "" }
+        if walking, waitingOn == "signin", let no, no.why != toldNo, !listening() { toldNo = no.why; speakAloud(no.why) }
         var s: [Step] = []
         if translocated {
             s.append(Step(id: "move", title: "Move Wilco to Applications", why: "macOS runs apps opened from Downloads in a locked copy, which forgets its permissions.", button: "Move it", done: false))
         }
         s.append(Step(id: "tools", title: "Apple's command line tools", why: "Free from Apple; Wilco's listening runs on them. The download takes a few minutes, so it goes first.", button: "Install", done: pythonReady()))
-        s.append(Step(id: "claude", title: "Claude Code", why: "The free app from Anthropic that does the work. Your Claude plan pays for it, not Wilco.", button: installing ? "Installing…" : "Install", done: claudePath() != nil, busy: installing))
-        s.append(Step(id: "signin", title: "Sign in to Claude", why: "Opens your browser to sign in with your own Claude account. Wilco never sees your password.", button: "Sign in", done: claudePath() != nil && signedIn))
+        s.append(Step(id: "program", title: b.program, why: b.about, button: "Install", done: there, busy: busy))
+        s.append(Step(id: "signin", title: verify ? "Verify your \(b.account) account" : "Sign in to \(b.account)",
+                      why: no?.page != nil && !verify ? "Once Google has verified your account, this turns green by itself. Or sign in with another account."
+                          : no?.why ?? "Opens your browser to sign in with your own \(b.account) account. Wilco never sees your password.",
+                      button: verify ? "Open the page" : "Sign in", done: there && signedIn))
         if !builtInSpeech {
             s.append(Step(id: "larynx", title: "Larynx", why: "Free; turns your speech into words on this Mac (macOS 26 has this built in).", button: "Get Larynx", done: larynxPath() != nil))
         }
@@ -266,28 +490,36 @@ final class Setup: ObservableObject {
         case "move": moveToApplications()
         case "tools":
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["--install"]; try? p.run()
-        case "claude":
-            // Anthropic's own installer (https://claude.ai/install.sh), run as the person, into ~/.local/bin.
-            installing = true; refresh()
+        case "program":
+            // The maker's own installer, run as the person, into ~/.local/bin.
+            let b = brain
+            installing.insert(b.id); refresh()
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/bash")
-            p.arguments = ["-c", "curl -fsSL https://claude.ai/install.sh | bash"]
-            let log = home + "/install-claude.log"; fm.createFile(atPath: log, contents: nil)
+            // Without pipefail, no internet looks like success. The first start is the slow one (see ask), so it belongs to this step.
+            p.arguments = ["-c", "set -o pipefail; curl -fsSL \(b.installer) | bash && { '\(userHome)/.local/bin/\(b.command)' --version; true; }"]
+            p.environment = ProcessInfo.processInfo.environment.merging(["CODEX_NON_INTERACTIVE": "1"]) { $1 }      // OpenAI's asks nothing then
+            let log = home + "/install-\(b.id).log"; fm.createFile(atPath: log, contents: nil)
             if let fh = FileHandle(forWritingAtPath: log) { p.standardOutput = fh; p.standardError = fh }
             p.terminationHandler = { [weak self] q in DispatchQueue.main.async {
-                self?.installing = false; self?.refresh()
+                self?.installing.remove(b.id); self?.refresh()
                 if q.terminationStatus != 0 {
-                    let a = NSAlert(); a.messageText = "Claude Code did not install"
+                    let a = NSAlert(); a.messageText = "\(b.program) did not install"
                     a.informativeText = "Check your internet connection and try again. Details are in \(log)."; a.runModal()
                 }
             } }
-            do { try p.run() } catch { installing = false }
+            do { try p.run() } catch { installing.remove(b.id) }
         case "signin":
-            // Claude's own sign-in, in Terminal so its browser step and messages show. Wilco reads only "signed in: yes or no".
-            let cmd = home + "/sign-in-to-claude.command"
-            try? "#!/bin/zsh\nclear\necho 'Signing in to Claude. Your browser will open: sign in there, then come back to Wilco.'\n\"\(claudePath() ?? "claude")\" auth login\necho\necho 'Done. You can close this window.'\n".write(toFile: cmd, atomically: true, encoding: .utf8)
+            // The program's own sign-in, in Terminal so its browser step and messages show. Wilco reads only "signed in: yes or no".
+            lastSignIn = Date(); lastSignInCheck = .distantPast
+            if brain.id == "gemini" {
+                if let page = googleSaysNo?.page, !openedPage { openedPage = true; NSWorkspace.shared.open(page); return }
+                openedPage = false
+                for f in [googleLetIn, googleUsed] { try? fm.removeItem(atPath: f) }; atGoogle.off = nil            // it may be another account from now on
+            }
+            let b = brain, cmd = home + "/sign-in-to-\(b.account.lowercased()).command"
+            try? "#!/bin/zsh\nexport PATH=\"\(searchPath(b.path()))\"\nclear\necho 'Signing in to \(b.account). Your browser will open: sign in there, then come back to Wilco.'\n\"\(b.path() ?? b.command)\" \(b.login)\necho\necho 'Done. You can close this window.'\n".write(toFile: cmd, atomically: true, encoding: .utf8)
             chmod(cmd, 0o755)
             NSWorkspace.shared.open(URL(fileURLWithPath: cmd))
-            lastSignInCheck = .distantPast
         case "larynx": NSWorkspace.shared.open(URL(string: "https://github.com/StopBanning/larynx#install")!)
         case "mic":
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
@@ -321,8 +553,30 @@ final class Setup: ObservableObject {
     }
 }
 
+/// What an AI takes and where what Wilco sends it goes, with the way to its maker's own page.
+struct AboutAI: View {
+    let brain: Brain
+    @ObservedObject var google = atGoogle
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(brain.words).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button("What \(brain.maker) does with it") { NSWorkspace.shared.open(URL(string: brain.page)!) }.buttonStyle(.link)
+            if brain.id == "gemini", fm.fileExists(atPath: googleUsed) || fm.fileExists(atPath: googleLetIn) {        // somebody is signed in
+                Button("Turn that off in my Google account") { google.turnOff() }.buttonStyle(.link).disabled(google.asking)
+                if google.asking || google.off != nil {
+                    Text(google.asking ? "One moment\u{2026}" : google.off == true
+                         ? "It's off now, for your whole Google account, so in Antigravity too. You can turn it on again in Antigravity's settings: Enable Telemetry."
+                         : "That didn't work. Check your internet connection and try again.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
 struct SetupView: View {
     @ObservedObject var setup: Setup
+    var tallest = (NSScreen.main?.visibleFrame.height ?? 800) - 32          // what the title bar leaves
     let start: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -346,7 +600,45 @@ struct SetupView: View {
                     }.buttonStyle(.link).font(.callout)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Which AI does the thinking?").font(.headline)
+                    Spacer()
+                    Picker("Which AI does the thinking?", selection: Binding(get: { setup.brain.id }, set: { setup.pick($0) })) {
+                        ForEach(brains, id: \.id) { Text($0.name).tag($0.id) }
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                }
+                AboutAI(brain: setup.brain).font(.callout)
+            }
+            ViewThatFits(in: .vertical) {
+                list
+                ScrollViewReader { to in ScrollView { list }.onChange(of: setup.waitingOn) { _, step in withAnimation { to.scrollTo(step, anchor: .center) } } }
+            }
+            Divider()
+            HStack {
+                Text(setup.allDone ? "All set. Wilco may use any app except terminals and password managers, and asks before it buys, sends or deletes."
+                     : setup.walking ? "Each step opens by itself when the one before is done. Turn Wilco on in each list that opens."
+                     : "One button does it all: each step opens by itself, one after another. Or press a step's own button.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if setup.allDone {
+                    Button("Start Wilco") { start() }.keyboardShortcut(.defaultAction).controlSize(.large)
+                } else {
+                    Button(setup.walking ? "Setting up…" : "Set up everything") { setup.setUpEverything() }
+                        .keyboardShortcut(.defaultAction).controlSize(.large).disabled(setup.walking)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 640)
+        .frame(maxHeight: tallest)
+    }
+    /// The steps. On a screen too small for all of them they scroll, to the one that is up by themselves, and the button that
+    /// starts it all stays in sight.
+    var list: some View {
+        VStack(alignment: .leading, spacing: 14) {
             ForEach(Array(setup.steps.enumerated()), id: \.element.id) { i, st in
                 HStack(alignment: .top, spacing: 12) {
                     ZStack {
@@ -365,30 +657,18 @@ struct SetupView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            Divider()
-            HStack {
-                Text(setup.allDone ? "All set. Wilco may use any app except terminals and password managers, and asks before it buys, sends or deletes."
-                     : setup.walking ? "Each step opens by itself when the one before is done. Turn Wilco on in each list that opens."
-                     : "One button does it all: each step opens by itself, one after another. Or press a step's own button.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                if setup.allDone {
-                    Button("Start Wilco") { start() }.keyboardShortcut(.defaultAction).controlSize(.large)
-                } else {
-                    Button(setup.walking ? "Setting up…" : "Set up everything") { setup.setUpEverything() }
-                        .keyboardShortcut(.defaultAction).controlSize(.large).disabled(setup.walking)
-                }
-            }
         }
-        .padding(22)
-        .frame(width: 560)
     }
 }
 
 // ---------------------------------------------------------------- the Settings window
 struct SettingsView: View {
     @AppStorage("anyApp") var anyApp = true
+    @AppStorage("ai") var aiNow = "claude"
+    @AppStorage("aiNext") var aiNext = ""
     @AppStorage("model") var model = "sonnet"
+    @AppStorage("geminiModel") var geminiModel = "gemini-4-hydrogen-low"
+    @AppStorage("chatgptModel") var chatgptModel = "gpt-6.2-sol"
     @AppStorage("voice") var voice = ""
     @AppStorage("rate") var rate = ""
     @AppStorage("name") var name = ""
@@ -406,6 +686,8 @@ struct SettingsView: View {
     @AppStorage("confirmS") var confirmS = "25"
     @AppStorage("stopKey") var stopKey = ""
     let voices: [String]
+    var pick: (String) -> Void = { _ in }         // another AI
+    var setUp: () -> Void = {}
     let changed: () -> Void
 
     var body: some View {
@@ -424,9 +706,20 @@ struct SettingsView: View {
                 }
             }
             Section("Brain") {
-                Picker("Claude model", selection: $model) {
-                    Text("Sonnet (fastest in our tests)").tag("sonnet"); Text("Haiku").tag("haiku"); Text("Opus").tag("opus")
+                Picker("AI", selection: Binding(get: { aiNext.isEmpty ? aiNow : aiNext }, set: { pick($0) })) {
+                    ForEach(brains, id: \.id) { Text($0.name).tag($0.id) }
                 }
+                if let next = nextAI {
+                    HStack {
+                        Text("\(next.name) isn't set up yet. Until it is, \(ai.name) goes on.")
+                        Spacer()
+                        Button("Set up \(next.name)…") { setUp() }
+                    }
+                }
+                Picker("\(ai.name) model", selection: ["gemini": $geminiModel, "chatgpt": $chatgptModel][ai.id] ?? $model) {
+                    ForEach(ai.models, id: \.id) { Text($0.label).tag($0.id) }
+                }
+                ForEach(brains, id: \.id) { AboutAI(brain: $0).font(.footnote) }
             }
             Section("Its name and voice") {
                 TextField("Its name (wakes to \u{201C}Hey ...\u{201D})", text: $name, prompt: Text("Wilco"))
@@ -480,7 +773,7 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 520, height: 640)
-        .onChange(of: [anyApp ? "1" : "0", model, voice, rate, name, theme, textScale, mark, glow ? "1" : "0", sounds ? "1" : "0",
+        .onChange(of: [anyApp ? "1" : "0", model, geminiModel, chatgptModel, voice, rate, name, theme, textScale, mark, glow ? "1" : "0", sounds ? "1" : "0",
                        patience, pause, sleepMin, closeMin, minLevel, yes, confirmS, stopKey]) { _, _ in changed() }
     }
 }
@@ -697,7 +990,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         opener.wanted = { (listensWhenOpened || goOn != nil) && !translocated }      // that copy has to move to Applications first
         opener.alone = { NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").count < 2 }
         opener.missing = { [unowned self] in self.toListen(self.missing()) }
-        opener.start = { [unowned self] in self.setupWindow?.close(); return self.runner.start(goOn) == nil }
+        opener.start = { [unowned self] in self.setupWindow?.close(); takeOver(); return self.runner.start(goOn) == nil }
         opener.say = { if voice != "-" { sayAloud($0) } }
         opener.begin(toListen(needs))
     }
@@ -776,13 +1069,15 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         voiceItem.submenu = vm
         menu.addItem(voiceItem)
 
-        let modelItem = NSMenuItem(title: "Claude model", action: nil, keyEquivalent: "")
+        let modelItem = NSMenuItem(title: "\(ai.name) model", action: nil, keyEquivalent: "")
         let mm = NSMenu()
-        for (m, label) in [("sonnet", "Sonnet (fastest in our tests)"), ("haiku", "Haiku"), ("opus", "Opus")] {
+        for (m, label) in ai.models {
             let it = NSMenuItem(title: label, action: #selector(pickModel(_:)), keyEquivalent: ""); it.target = self
             it.representedObject = m; it.state = model == m ? .on : .off
             mm.addItem(it)
         }
+        mm.addItem(.separator())
+        add(mm, "Use another AI…", #selector(showSettings))
         modelItem.submenu = mm
         menu.addItem(modelItem)
 
@@ -825,20 +1120,22 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSWorkspace.shared.open(URL(string: "https://github.com/StopBanning/larynx/releases/latest")!)
             })
         }
-        if claudePath() == nil {
-            out.append(Need(what: "Claude Code", fix: "does the work; signs in with your Claude account") {
-                NSWorkspace.shared.open(URL(string: "https://docs.claude.com/en/docs/claude-code/setup")!)
-            })
-        }
-        if claudePath() != nil && !claudeSignedIn() {
-            out.append(Need(what: "Sign in to Claude", fix: "with your own Claude account") { self.welcome() })
-        }
+        // What the AI needs. If it can't work and another one is picked, as in a first setup: what that one needs, if anything.
+        if let own = needs(of: ai), let n = nextAI.map(needs) ?? own { out.append(n) }
         if !pythonReady() {
             out.append(Need(what: "Apple's command line tools", fix: "Wilco's listening runs on them") {
                 let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["--install"]; try? p.run()
             })
         }
         return out
+    }
+    func needs(of b: Brain) -> Need? {
+        if b.path() == nil { return Need(what: b.program, fix: "does the work; signs in with your \(b.account) account") { self.welcome() } }
+        if b.signedIn() ?? true { return nil }
+        // Google turns away the account Wilco has worked with so far. It listens all the same: websites, tabs, scrolling and sums need no
+        // AI, gemini.py says what is wrong at every request, and there may be nobody who can press anything.
+        if b.id == ai.id, b.id == "gemini", googleSaysNo != nil { return nil }
+        return Need(what: "Sign in to \(b.account)", fix: "with your own \(b.account) account") { self.welcome() }
     }
     func openSettings(_ pane: String) {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!)
@@ -849,23 +1146,36 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func welcome() {
         if setupWindow == nil {
             let m = Setup(); setupModel = m
-            m.onAllDone = { [weak self] in self?.setupWindow?.close(); self?.start() }
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(setup: m) { [weak self] in
-                self?.setupWindow?.close(); self?.start()
-            }))
+            m.onAllDone = { [weak self] in self?.setUpDone() }
+            m.listening = { [weak self] in self?.runner.running ?? false }
+            m.seen = { [weak self] in self?.setupWindow?.isVisible ?? false }
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(setup: m) { [weak self] in self?.setUpDone() }))
             w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
             setupWindow = w
-        }
-        setupModel?.refresh()
+        } else if !(setupModel?.seen() ?? true) { setupModel?.openAgain() } else { setupModel?.refresh() }
         NSApp.activate(ignoringOtherApps: true)
         setupWindow?.center(); setupWindow?.makeKeyAndOrderFront(nil)
     }
 
+    /// Every step is done, and the person pressed "Start Wilco" or had asked for all of it.
+    func setUpDone() {
+        setupWindow?.close()
+        guard runner.running else { start(); return }
+        if nextAI != nil { takeOver(); restartIfRunning() }
+    }
+
     // ---- choices
+    /// Another AI. One that is set up takes over at once; for one that isn't, setup opens and the one before goes on.
+    func pick(_ id: String) {
+        let before = ai.id
+        pickAI(id); takeOver()
+        if nextAI != nil { welcome() } else if ai.id != before { settingsChanged() }
+    }
     var settingsWindow: NSWindow?
     @objc func showSettings() {
         if settingsWindow == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(voices: goodVoices()) { [weak self] in
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(
+                voices: goodVoices(), pick: { [weak self] in self?.pick($0) }, setUp: { [weak self] in self?.welcome() }) { [weak self] in
                 self?.settingsChanged()
             }))
             w.title = "Wilco Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
@@ -916,7 +1226,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?SpokenContent")!)
         }
     }
-    @objc func pickModel(_ s: NSMenuItem) { model = s.representedObject as? String ?? "sonnet"; restartIfRunning() }
+    @objc func pickModel(_ s: NSMenuItem) { model = s.representedObject as? String ?? ai.models[0].id; restartIfRunning() }
     @objc func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister(); return }
@@ -948,6 +1258,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // ---- listening
     @objc func start() {
         guard !runner.running else { return }
+        takeOver()
         let needs = missing()
         if !needs.isEmpty { welcome(); return }
         if !anyApp && chosenApps.isEmpty {
@@ -968,11 +1279,10 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = [helpers + "/talk.sh"] + (anyApp ? [] : chosenApps)
         var env = ProcessInfo.processInfo.environment
-        let extra = [claudePath().map { ($0 as NSString).deletingLastPathComponent }, "/opt/homebrew/bin", "/usr/local/bin"].compactMap { $0 }
-        env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        env["PATH"] = searchPath(ai.path())
         env["VD_LISTEN"] = "1"; env["VD_LISTEN_NOW"] = back == "paused" ? "0" : "1"; env["VD_HOME"] = home; env["VD_ID"] = overlayId
         env["VD_CAME_BACK"] = back; env["VD_HEARD"] = heardFile
-        env["VD_MODEL"] = model
+        env["VD_AI"] = ai.id; env["VD_MODEL"] = model
         if let v = voice { if v == "-" { env["VD_SPEAK"] = "0" } else { env["VD_VOICE"] = v } }
         for (k, e) in settingEnv { if let v = defaults.string(forKey: k), !v.isEmpty { env[e] = v } }
         for (k, e) in settingFlags where defaults.object(forKey: k) as? Bool == false { env[e] = "0" }
@@ -985,7 +1295,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // `write(contentsOf:)`, not `write`: on a full disk that one ended the app the moment it was told to listen.
             _ = try? fh.seekToEnd()
             let why = back.map { " again (\($0))" } ?? ""
-            try? fh.write(contentsOf: Data("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(model))\n".utf8))
+            try? fh.write(contentsOf: Data("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(ai.name), \(model))\n".utf8))
             p.standardOutput = fh; p.standardError = fh
         }
         p.environment = env
@@ -1047,20 +1357,20 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/" + file))
     }
     // The pictures show Wilco as it comes, not this Mac's own choices.
-    UserDefaults.standard.setVolatileDomain(["anyApp": true, "model": "sonnet", "voice": "", "rate": "", "name": "",
+    UserDefaults.standard.setVolatileDomain(["anyApp": true, "ai": "claude", "aiNext": "", "model": "sonnet", "voice": "", "rate": "", "name": "",
                                              "theme": "glass", "textScale": "1"], forName: UserDefaults.argumentDomain)
     let setup = Setup(); setup.timer?.invalidate()
-    // A first run part of the way through: the downloads and the microphone done, Claude Code installing.
+    // A first run part of the way through: Apple's tools and the microphone done, Claude Code installing.
     for (k, st) in setup.steps.enumerated() {
         setup.steps[k].done = ["tools", "mic"].contains(st.id)
-        setup.steps[k].busy = st.id == "claude"
+        setup.steps[k].busy = st.id == "program"
         if st.id == "move" { setup.steps[k].done = true }
     }
     setup.steps.removeAll { $0.id == "move" || $0.id == "larynx" }
     setup.walking = true
     for dark in [false, true] {
         shoot(SetupView(setup: setup) {}, title: "Wilco", dark: dark, file: "setup-\(dark ? "dark" : "light").png")
-        shoot(SettingsView(voices: goodVoices()) {}.frame(height: 492, alignment: .top).clipped(), title: "Wilco Settings", dark: dark, file: "settings-\(dark ? "dark" : "light").png")
+        shoot(SettingsView(voices: goodVoices()) {}.frame(height: 540, alignment: .top).clipped(), title: "Wilco Settings", dark: dark, file: "settings-\(dark ? "dark" : "light").png")
     }
     exit(0)
 }
@@ -1072,9 +1382,13 @@ if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("
     // Wilco --check: what is missing, in words, and nothing on screen (for tests and for help by email).
     print("helpers: \(helpers)")
     print("home: \(home)")
+    print("ai: \(ai.name)\(nextAI.map { ", then \($0.name) once it is set up" } ?? "")")
     print("claude: \(claudePath() ?? "missing")")
     print("speech: \(builtInSpeech ? "built into macOS" : larynxPath() ?? "missing: Larynx")")
     print("signed in to Claude: \(claudeSignedIn() ? "yes" : "no")")
+    for b in [ai, nextAI].compactMap({ $0 }) where b.id != "claude" {
+        print("\(b.id): \(b.path() ?? "missing")"); print("signed in to \(b.account): \(b.signedIn().map { $0 ? "yes" : "no" } ?? "no answer")")
+    }
     print("translocated: \(translocated ? "yes" : "no")")
     print("python: \(pythonReady() ? "ready" : "missing")")
     print("microphone: \(["not asked", "restricted", "denied", "allowed"][AVCaptureDevice.authorizationStatus(for: .audio).rawValue])")
