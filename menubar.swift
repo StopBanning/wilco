@@ -691,10 +691,15 @@ final class OwnCommands: ObservableObject {
     private var seen: Date?
     private var written: [[String: String]] = []
     private var onDisk: Date? { (try? fm.attributesOfItem(atPath: file))?[.modificationDate] as? Date }
+    private var others: [Any] = []          // lines this list has no use for: they stay in the file
     private func read() -> [[String: String]]? {
-        let raw = fm.contents(atPath: file).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]]
-        return raw.map { $0.map { $0.compactMapValues { $0 as? String } }.filter { $0["say"] != nil && $0["do"] != nil } }
+        guard let raw = fm.contents(atPath: file).flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [Any] else { return nil }
+        let good = raw.map { (($0 as? [String: Any]) ?? [:]).compactMapValues { $0 as? String } }
+        let usable = good.map { $0["say"] != nil && $0["do"] != nil }
+        others = zip(raw, usable).filter { !$0.1 }.map(\.0)
+        return zip(good, usable).filter(\.1).map(\.0)
     }
+    private func words(_ fields: [String: String]) -> String { (fields["say"] ?? "").lowercased().filter { $0.isLetter || $0.isNumber } }
     /// Words Wilco has a use for itself (hear.py's needed() knows all of them): a command by such a name would never run.
     static let taken: Set<String> = ["yes", "yeah", "yep", "yup", "ok", "okay", "sure", "sure thing", "confirm", "correct", "that's right", "do it", "go ahead", "go for it",
                                      "press it", "yes please", "yes do it", "yes go ahead", "yes okay", "yes confirm", "yes press it", "yes yes",
@@ -720,7 +725,8 @@ final class OwnCommands: ObservableObject {
         let disk = read()
         if let now = onDisk, now != seen || disk == nil {               // the voice has just written, too: neither loses the other's
             if let disk {
-                let new = disk.filter { !written.contains($0) && !whole.contains($0) }, gone = written.filter { !disk.contains($0) }
+                let typed = Set(whole.filter { !written.contains($0) }.map(words))          // changed on both sides: what they typed just now counts
+                let new = disk.filter { !written.contains($0) && !whole.contains($0) && !typed.contains(words($0)) }, gone = written.filter { !disk.contains($0) }
                 rows = rows.filter { !gone.contains($0.fields) } + new.map { Row(fields: $0) }
                 whole = rows.filter(\.whole).map(\.fields)
             } else {                                     // somebody wrote it by hand, and a comma is wrong: theirs is kept
@@ -728,7 +734,7 @@ final class OwnCommands: ObservableObject {
                 try? fm.removeItem(atPath: old); try? fm.copyItem(atPath: file, toPath: old)
             }
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: whole, options: [.prettyPrinted, .withoutEscapingSlashes]) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: others + whole, options: [.prettyPrinted, .withoutEscapingSlashes]) else { return }
         try? fm.createDirectory(atPath: home, withIntermediateDirectories: true)
         guard (try? data.write(to: URL(fileURLWithPath: file), options: .atomic)) != nil else { return }
         written = whole
