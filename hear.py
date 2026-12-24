@@ -388,9 +388,12 @@ def remove(f):
     except OSError:
         pass
 
+stop_lock = threading.RLock()    # looked at half cleared, Wilco's own stop was taken for the button (24 Dec): it fell asleep
+
 def clear_stop():
-    stop_seen[0] = said_stop[0] = False
-    remove(STOP_FILE)
+    with stop_lock:
+        stop_seen[0] = said_stop[0] = False
+        remove(STOP_FILE)
 
 def forget_stop():
     """Nothing is left behind, and nothing of an earlier Wilco counts."""
@@ -848,7 +851,7 @@ def button_pressed():
     if not STOP_FILE or (said_stop[0] and not unsent):       # unsent: a request said since then, which waits for the program
         return False
     try:
-        with open(STOP_FILE) as f:
+        with stop_lock, open(STOP_FILE) as f:
             return f.read() == "button" or not stop_seen[0]
     except OSError:
         return False
