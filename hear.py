@@ -444,6 +444,7 @@ def be_quiet(why):
     hush()
     agent_asked[0] = 0.0                    # a "Yeah." from the room is no answer to "Go on?" when nobody heard that
     if making[0] is not None:               # it was asking for a new command: what they say next is no answer to that
+        nobody_yet()
         talk_over()
     log(event="quiet", why=why)
     pill_idle()
@@ -457,7 +458,6 @@ atexit.register(forget_stop)         # leave no stop file behind
 # the person's own voice and speed. VD_SPEAK=0 turns it off (the speaker races set that); VD_VOICE / VD_RATE pick the
 # voice and words per minute for macOS's say (default: the voice chosen in System Settings, Spoken Content).
 SPEAK = os.environ.get("VD_SPEAK", "1") != "0"
-spoke_at = [0.0]                     # when it began to say something, last
 speak_q = queue.Queue()              # (how often it had been hushed by then, what to say)
 speaking = [None]
 saying = [False]                     # it says some words, or has them and waits for the person to finish talking
@@ -679,7 +679,6 @@ def speaker():
             if n == hushed[0]:                       # not stopped while it waited
                 speech_on.set()
                 ears_say("mute")
-                spoke_at[0] = time.time()
                 say_one(text, n)
         finally:
             saying[0] = False
@@ -1887,9 +1886,10 @@ def needed(text):
 mine = commands.Commands(os.path.join(os.path.dirname(RUN), "commands.json"), plain_words, needed)
 
 made = [None]                        # the last one that was made: (the words, what to do, when)
-refused = [""]                       # what they said when they didn't want a command made of it
+refused = ["", 0.0]                  # what they said when they didn't want a command made of it, and how long that counts
 SPEAK_LATER = re.compile(r"(?:(?:okay|please|just|oh|no) )*(?:(?:hold|hang) on|wait)(?: (?:(?:just )?(?:a|one) )?(?:second|2nd|sec|moment|minute|bit))?(?: please)?")
 KEEP_IT = set("yes yeah yep sure okay ok please do go ahead and save keep remember that that's it this command the my a new one right correct good perfect exactly thanks thank you".split())
+AND_ALSO = re.compile(r"\W*(?:(?:yes|yeah|yep|sure|okay|ok)\b\W*)?(?:and|also|then)\b\W*", re.I)
 NOT_THAT = re.compile(r"\W*(?:(?:no|nope|nah|sorry|wait|actually|i said|i meant|i mean)\b\W*)+(?=\w)", re.I)
 
 def ask_for(step, say="", do="", asked="", of=""):
@@ -1922,9 +1922,8 @@ def nobody_yet():
         threading.Thread(target=settle, args=(wishes[0],), daemon=True).start()
 
 def too_early(text, since):
-    """They had begun to say it before they could hear what Wilco asked or told them then."""
-    began = getattr(text, "began", None)
-    return began is not None and (began < max(since, spoke_at[0]) or saying[0])
+    """They had begun to say it before Wilco asked or told them that: its voice waits for them to finish, so it was still to come."""
+    return (getattr(text, "began", None) or since + 1) < since + 0.1
 
 def own_command_talk(own, text):
     """True: it was about their own commands, and has been dealt with. `text`: what an own command stands for ("Help." may be
@@ -1980,7 +1979,8 @@ def about_commands(text, was):
         elif step == "sure" and ws and ws[0] in ("yes", "yeah", "yep", "sure", "okay", "ok", "please", "save", "keep", "remember") and set(ws) <= KEEP_IT:      # "Yes, save it."
             meant = "yes"
         early = step == "sure" and too_early(text, since)
-        if early and meant == "yes":                         # whatever that was to, it wasn't to this
+        if early and meant == "yes":                         # whatever that was to, it wasn't to this: the question stays open
+            ask_for(step, say, do, asked, of)
             return True
         if meant in ("again", "wait") or (FILLER.match(text) and (step != "sure" or meant != "yes")):      # "Um.": they think about it
             if meant == "again":
@@ -1992,19 +1992,23 @@ def about_commands(text, was):
             ask_for(step, say, do, asked, of)
             return True
         if not both and meant == "no" and not (step == "do" and JUST_STOP.fullmatch(said)):
-            refused[0] = commands.letters(plain_words(of))
+            refused[:] = [commands.letters(plain_words(of)), time.time() + 120]
             return says("All right, no new command.")
         if step == "sure" and not both:
             if meant == "yes":
                 return keep(say, mine.find(do) or do)
             if early:                                        # "Pause the music." ... "And close every window."
                 return sure(say, do + " " + str(text))
+            more = AND_ALSO.match(text)
+            more = commands.does(text[more.end():]) if more else ""
+            if more:                                         # "Yes, and close every window."
+                return sure(say, do + " " + more)
             if meant is None:
                 return asks("Shall I remember it? Say yes or no.", "sure", say, do)
             other = NOT_THAT.match(text)
-            if other and ws[0] in ("no", "nope", "nah"):     # "No, pause the video.": that is what it should do
+            if other and ws[0] in ("no", "nope", "nah"):     # "No, pause the video.": that is what it should do. "No, lights off.": once more
                 other = commands.does(text[other.end():])
-                return sure(say, other) if other else what_to_do(say)
+                return sure(say, other) if other else asks("Let's do it again. Say the words you want to use.", "say")
             tell("I didn't keep the command.")
         if step == "sure":                                   # they say it again, or something else: then it isn't kept, and what they said happens
             step = ""
@@ -2030,9 +2034,10 @@ def about_commands(text, was):
         return keep(last[0], last[1] + " " + str(text))      # the rest of what it should do came while it was being kept
     if commands.new(ws):
         return asks("Say the words you want to use.", "say", of="")
-    if refused[0] and commands.letters(ws) == refused[0]:    # they have said no to a command, so it is for the AI
-        return False
     called = commands.new_called(text, plain_words)          # "New command, lights out.", "New command: when I say lights out, ..."
+    no, refused[0] = refused[0], ""
+    if no and not called and commands.letters(ws) == no and time.time() < refused[1]:      # they have just said no to a command, so it is for the AI
+        return False
     if called and yes_or_no(called, so_far=True) == "no":    # "New command. No, wait."
         return says("All right, no new command.")
     both = both or (called and commands.in_one(called, called=True))
