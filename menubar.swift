@@ -690,32 +690,49 @@ final class OwnCommands: ObservableObject {
     private let file = home + "/commands.json"
     private var seen: Date?
     private var written: [[String: String]] = []
+    private var onDisk: Date? { (try? fm.attributesOfItem(atPath: file))?[.modificationDate] as? Date }
+    private func read() -> [[String: String]]? {
+        let raw = fm.contents(atPath: file).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]]
+        return raw.map { $0.map { $0.compactMapValues { $0 as? String } }.filter { $0["say"] != nil && $0["do"] != nil } }
+    }
     /// Words Wilco has a use for itself (hear.py's needed() knows all of them): a command by such a name would never run.
     static let taken: Set<String> = ["yes", "yeah", "yep", "yup", "ok", "okay", "sure", "sure thing", "confirm", "correct", "that's right", "do it", "go ahead", "go for it",
                                      "press it", "yes please", "yes do it", "yes go ahead", "yes okay", "yes confirm", "yes press it", "yes yes",
                                      "no", "nope", "nah", "never", "not now", "don't", "stop", "stop it", "cancel", "wait", "hold on", "hang on", "never mind", "nevermind", "forget it",
-                                     "abort", "go to sleep", "stop listening", "new command", "change the ai", "switch the ai", "use another ai"]
+                                     "abort", "go to sleep", "stop listening", "new command", "change the ai", "switch the ai", "use another ai",
+                                     "hang up", "hang up now", "goodbye", "end the call", "mute", "wake up", "again", "repeat", "say that again"]
 
     init() { look() }
 
     /// Made by voice while the window is open: it shows up here, and what is half typed stays.
     func look() {
-        let now = (try? fm.attributesOfItem(atPath: file))?[.modificationDate] as? Date
+        let now = onDisk
         guard now != seen else { return }
         seen = now
-        let read = fm.contents(atPath: file).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]]
-        guard let raw = now == nil ? [] : read else { return }               // it can't be read: what was there stays
-        written = raw.map { $0.compactMapValues { $0 as? String } }.filter { $0["say"] != nil && $0["do"] != nil }
+        guard let read = now == nil ? [] : read() else { return }            // it can't be read: what was there stays
+        written = read
         guard written != rows.filter(\.whole).map(\.fields) else { return }
         rows = written.map { fields in rows.first { $0.fields == fields } ?? Row(fields: fields) } + rows.filter { !$0.whole }
     }
     func save() {
-        let whole = rows.filter(\.whole).map(\.fields)
-        guard whole != written, let data = try? JSONSerialization.data(withJSONObject: whole, options: [.prettyPrinted, .withoutEscapingSlashes]) else { return }
+        var whole = rows.filter(\.whole).map(\.fields)
+        guard whole != written else { return }
+        let disk = read()
+        if let now = onDisk, now != seen || disk == nil {               // the voice has just written, too: neither loses the other's
+            if let disk {
+                let new = disk.filter { !written.contains($0) && !whole.contains($0) }, gone = written.filter { !disk.contains($0) }
+                rows = rows.filter { !gone.contains($0.fields) } + new.map { Row(fields: $0) }
+                whole = rows.filter(\.whole).map(\.fields)
+            } else {                                     // somebody wrote it by hand, and a comma is wrong: theirs is kept
+                let old = home + "/commands (unreadable).json"
+                try? fm.removeItem(atPath: old); try? fm.copyItem(atPath: file, toPath: old)
+            }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: whole, options: [.prettyPrinted, .withoutEscapingSlashes]) else { return }
         try? fm.createDirectory(atPath: home, withIntermediateDirectories: true)
         guard (try? data.write(to: URL(fileURLWithPath: file), options: .atomic)) != nil else { return }
         written = whole
-        seen = (try? fm.attributesOfItem(atPath: file))?[.modificationDate] as? Date
+        seen = onDisk
     }
 }
 
