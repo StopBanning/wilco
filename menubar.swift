@@ -102,11 +102,13 @@ var googleSaysNo: (why: String, page: URL?)?
 /// once. With a saved sign-in it asks Google first, and while the line is down that takes 16 seconds and ends in "could not verify
 /// saved credentials". But an account that never used agy has to be registered, and Google may not let it in: that comes only with
 /// a command like "models" (1.4 s; agy 1.6.3). Once is enough, and before that nobody is taken for signed in.
-func agySignedIn() -> Bool? {
+func agySignedIn() -> Bool? { agySignedIn(onlyLook: false) }
+/// `onlyLook`: whether somebody is signed in to agy, without having the account registered.
+func agySignedIn(onlyLook: Bool) -> Bool? {
     guard let c = agyPath() else { return false }
     let known = fm.fileExists(atPath: googleLetIn)
-    guard let (well, said) = ask(c, known ? ["login", "--status"] : ["models"]) else { return nil }
-    if known {
+    guard let (well, said) = ask(c, known || onlyLook ? ["login", "--status"] : ["models"]) else { return nil }
+    if known || onlyLook {
         googleSaysNo = nil
         return well ? true : said.contains("could not verify") && !said.contains("invalid_grant") ? nil : false
     }
@@ -716,6 +718,9 @@ struct SettingsView: View {
                         Button("Set up \(next.name)…") { setUp() }
                     }
                 }
+                if let other = brains.first(where: { $0.id != ai.id }) {
+                    Text("Or say it: \u{201C}Change the AI to \(other.name).\u{201D} That works for one that is set up here already.").font(.footnote).foregroundStyle(.secondary)
+                }
                 Picker("\(ai.name) model", selection: ["gemini": $geminiModel, "chatgpt": $chatgptModel][ai.id] ?? $model) {
                     ForEach(ai.models, id: \.id) { Text($0.label).tag($0.id) }
                 }
@@ -828,9 +833,13 @@ final class Runner {
     var tell: (String) -> Void = { _ in }         // its status, for the menu
     var state: () -> String = { "" }              // the status the menu shows: the pill's news change it too
     var keepsEnding: () -> Void = {}              // four times in a row, each time soon after a start
+    /// It ended because it was asked to. Should another one start in its place? Then what it is told, as `back` in make.
+    var goesOn: () -> String? = { nil }
     var stopFile = ""                             // the screen tool looks for it between two steps
     var waits: [Double] = [1, 5, 15, 60, 300]
     var settled: Double = 120                     // it ran this long: earlier ends no longer count
+
+    enum By { case itself, hand }                 // who wants it to start: a word from a person counts like a hand
 
     private(set) var process: Process?
     private var input: FileHandle?, asked = false, changed = false
@@ -839,10 +848,10 @@ final class Runner {
     var waiting: Bool { again != nil }
 
     /// Nil, or why it could not start.
-    @discardableResult func start(_ back: String? = nil) -> Error? {
+    @discardableResult func start(_ back: String? = nil, by: By = .itself) -> Error? {
         guard process == nil else { return nil }
         again?.cancel(); again = nil
-        if back == nil { soon = 0; was = "listening" }
+        if back == nil || by == .hand { soon = 0; was = "listening" }
         let p = make(back), pipe = Pipe(), stop = stopFile
         p.standardInput = pipe
         p.terminationHandler = { [weak self] p in
@@ -870,7 +879,7 @@ final class Runner {
         guard process != nil else { return }
         close(); changed = true
     }
-    /// The app is closing: at most three seconds.
+    /// The app is closing: at most three seconds, and one or two more when something hangs.
     func quit(wait: Bool = true) {
         again?.cancel(); again = nil
         guard let p = process else { return }
@@ -878,7 +887,7 @@ final class Runner {
         try? input?.close()
         let deadline = Date().addingTimeInterval(wait ? 3 : 0)
         while p.isRunning && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
-        if p.isRunning { killpg(p.processIdentifier, SIGTERM) }                      // with all it had started
+        if p.isRunning { Runner.endRest(of: p.processIdentifier, stopFile: stopFile) }      // with all it had started
     }
 
     private func close() {
@@ -892,6 +901,7 @@ final class Runner {
         let last = state().lowercased(), wanted = asked, new = changed
         process = nil; input = nil; asked = false; changed = false
         tell("Off")
+        if new || !wanted, meant, let back = goesOn() { start(back, by: .hand); return }      // a yes counts, with a new setting too
         if new { start(); return }
         if wanted || meant { return }
         soon = Date().timeIntervalSince(startedAt) < settled ? soon + 1 : 1
@@ -913,7 +923,7 @@ final class Runner {
         guard group > 1, killpg(group, 0) == 0 else { return }
         if !stopFile.isEmpty { FileManager.default.createFile(atPath: stopFile, contents: nil) }
         usleep(400_000)
-        for (signal, tries) in [(SIGTERM, 25), (SIGKILL, 100)] {
+        for (signal, tries) in [(SIGTERM, 40), (SIGKILL, 100)] {
             killpg(group, signal)
             for _ in 0..<tries where killpg(group, 0) == 0 { usleep(20_000) }
         }
@@ -976,6 +986,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         runner.state = { [unowned self] in self.status }
         runner.stopFile = NSTemporaryDirectory() + "vd-stop-" + overlayId
         runner.keepsEnding = { if voice != "-" { sayAloud("Wilco keeps stopping. I'll keep trying, and tell you when it's back.") } }
+        runner.goesOn = { [unowned self] in self.anotherAI() }
         // The pill's news, mirrored here: what state it is in, in words.
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("vd.overlay." + overlayId), object: nil, queue: .main) { [weak self] note in
             guard let self, let s = note.object as? String, let d = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] else { return }
@@ -1272,6 +1283,16 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let a = NSAlert(); a.messageText = "Wilco could not start"; a.informativeText = error.localizedDescription; a.runModal()
         }
     }
+    /// "Change the AI to Gemini.", and a yes: hear.py (change_ai) has left the name in a file of this Wilco's own, and ended.
+    /// Nobody may be able to use their hands, so something starts in any case.
+    func anotherAI() -> String? {
+        let f = NSTemporaryDirectory() + "wilco-ai-" + overlayId
+        guard let id = try? String(contentsOfFile: f, encoding: .utf8) else { return nil }
+        try? fm.removeItem(atPath: f)
+        guard let b = brains.first(where: { $0.id == id }), b.path() != nil else { return "kept" }
+        defaults.set(b.id, forKey: "ai"); defaults.removeObject(forKey: "aiNext")
+        return "changed"
+    }
     /// Its program, with the settings as they are now. No window from here: when it starts again by itself, nobody may be
     /// able to close one.
     func listener(_ back: String?) -> Process {
@@ -1282,7 +1303,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         env["PATH"] = searchPath(ai.path())
         env["VD_LISTEN"] = "1"; env["VD_LISTEN_NOW"] = back == "paused" ? "0" : "1"; env["VD_HOME"] = home; env["VD_ID"] = overlayId
         env["VD_CAME_BACK"] = back; env["VD_HEARD"] = heardFile
-        env["VD_AI"] = ai.id; env["VD_MODEL"] = model
+        env["VD_AI"] = ai.id; env["VD_MODEL"] = model; env["VD_APP"] = Bundle.main.executablePath      // it asks this program which AIs are ready
         if let v = voice { if v == "-" { env["VD_SPEAK"] = "0" } else { env["VD_VOICE"] = v } }
         for (k, e) in settingEnv { if let v = defaults.string(forKey: k), !v.isEmpty { env[e] = v } }
         for (k, e) in settingFlags where defaults.object(forKey: k) as? Bool == false { env[e] = "0" }
@@ -1294,7 +1315,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !noLog, let fh = try? FileHandle(forWritingTo: logURL) {
             // `write(contentsOf:)`, not `write`: on a full disk that one ended the app the moment it was told to listen.
             _ = try? fh.seekToEnd()
-            let why = back.map { " again (\($0))" } ?? ""
+            let why = back.map { $0 == "changed" ? " with another AI" : $0 == "kept" ? " with the same AI" : " again (\($0))" } ?? ""
             try? fh.write(contentsOf: Data("\n--- \(Date()) start\(why): \(anyApp ? "any app" : chosenApps.joined(separator: ", ")) (\(ai.name), \(model))\n".utf8))
             p.standardOutput = fh; p.standardError = fh
         }
@@ -1377,6 +1398,25 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
 if let i = CommandLine.arguments.firstIndex(of: "--check-file"), i + 1 < CommandLine.arguments.count {
     // open Wilco.app --args --check-file f: the same report, written to a file, as the app (not the terminal) sees it.
     freopen(CommandLine.arguments[i + 1], "w", stdout)
+}
+if CommandLine.arguments.contains("--stay") {
+    // "Change the AI to Claude", while Claude does the thinking: one that was picked in Settings and isn't set up yet waits no longer.
+    defaults.removeObject(forKey: "aiNext"); defaults.synchronize()
+    exit(0)
+}
+if let i = CommandLine.arguments.firstIndex(of: "--ready"), i + 1 < CommandLine.arguments.count {
+    // Wilco --ready gemini: can that AI take over at once? "yes", "no" (nobody is signed in, or its maker says no) or
+    // "missing"; nothing when its program gives no answer. For hear.py, before it asks whether to change to it.
+    let b = brains.first { $0.id == CommandLine.arguments[i + 1] }, end = Date().addingTimeInterval(14)
+    // Its program is there and hasn't answered yet (codex is asked for its version): that isn't "missing".
+    while let b, b.path() == nil, !late.isEmpty, Date() < end { usleep(200_000) }
+    guard let b, b.path() != nil else { print(late.isEmpty ? "missing" : ""); exit(0) }
+    // --look: hear.py hasn't asked the person yet, so nobody's account is registered with Google for it.
+    let look = b.id == "gemini" && CommandLine.arguments.contains("--look") ? { agySignedIn(onlyLook: true) } : b.signedIn
+    var known = look()
+    while known == nil && Date() < end { usleep(200_000); known = look() }
+    print(known.map { $0 ? "yes" : "no" } ?? "")
+    exit(0)
 }
 if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("--check-file") {
     // Wilco --check: what is missing, in words, and nothing on screen (for tests and for help by email).

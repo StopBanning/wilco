@@ -70,8 +70,10 @@ LARYNX = os.environ.get("VD_LARYNX") or next((p for p in (os.path.expanduser("~/
 SPOOL = os.path.join(RUN, "ears")
 os.makedirs(SPOOL, exist_ok=True)
 for f in os.listdir(SPOOL):                      # pieces left by a run that was killed
-    if f.endswith(".wav"):
-        os.remove(os.path.join(SPOOL, f))
+    try:
+        f.endswith(".wav") and os.remove(os.path.join(SPOOL, f))
+    except OSError:                              # one that can't be deleted keeps nobody from starting
+        pass
 
 # What is printed is for somebody who looks at a Terminal. The app writes it into wilco.log, which stays: there the words are only
 # counted. With their words the last 200 lines are in VD_HEARD, "Show what it heard" in the app's menu; the app deletes that file
@@ -103,7 +105,7 @@ def to_the_menu(line):
         except OSError:
             pass
 
-OWN_WORDS = {"event", "source", "how", "by", "where", "was", "answer", "code", "usage", "tool", "dir", "role", "pause", "fault"}
+OWN_WORDS = {"event", "source", "how", "by", "where", "was", "answer", "means", "ai", "ready", "code", "usage", "tool", "dir", "role", "pause", "fault"}
 OWN_REASONS = {"stop", "quiet", "asleep", "awake", "mic_closed", "mic_reopened", "leads"}
 ERRORS = {"error", "speech_failed", "stop_key_gone"}         # of these the kind of error stays: "ValueError"
 ASLEEP_LINE = re.compile(r"\[asleep(, \d+ chars)?\]")         # Wilco's own words for what it heard while it slept
@@ -281,7 +283,9 @@ def send_ask(text, words):
             stepped[0] = False
         busy.set()
         pending[0] += 1
-        if tell_claude(type="user", message={"role": "user", "content": new_start_note() + dropped_note() + text}):
+        if swapping.is_set() and claude is swapped[0]:       # that one is being ended, and they have taken the change back: it is for the next one
+            unsent.append((text, words))
+        elif tell_claude(type="user", message={"role": "user", "content": new_start_note() + dropped_note() + unheard_note() + text}):
             open_asks.append(words)
             cut_off[0], dropped[0] = None, ""
         else:
@@ -302,6 +306,7 @@ STOP_FILE = os.path.join(plat.run_dir(), "vd-stop-" + a.overlay_id) if a.overlay
 STOP_MARK = os.path.join(plat.run_dir(), "vd-stopped-" + a.overlay_id) if a.overlay_id else None
 stop_seen = [False]
 said_stop = [False]              # the person has said it. stop_seen is also set by Wilco's own stops: Claude ended, or can't be reached
+stop_count, quiet_count = [0], [0]       # how often they have said stop, and how often they ended its voice, with or without the rest
 
 # 22 Dec: only "stop" and a few like it counted. "Please stop." and "Stop, stop, stop." went to the agent as something
 # said, and it worked on for seconds. Now the small words and repeats that people put around it don't matter. It is still
@@ -319,11 +324,15 @@ STOP_HOLD = re.compile("(?:%s(?:(?:wait|hold on|hang on)(?: (?:just )?(?:a|one) 
 STOP_OWN = re.compile(r"stop|cancel|never|mind|forget|abort|wait|hold|hang|not|.*n't")       # never taken for the name
 
 def nameless(ws):
-    """The words without the assistant's name ("Wilco, stop.", "Stop, Wilco."), which may be written as two ("will co")."""
+    """The words without the assistant's name ("Wilco, stop.", "Stop, Wilco."), which may be written as two ("will co").
+    "No, Claude." is a no and a name, not a name that sounds like "noclaude"."""
+    def close(w):
+        return max(wakeword.similar(w, n) for n in [NAME, *HEARD_AS])
     keep, i = [], 0
     while i < len(ws):
         k = next((k for k in (2, 1) if len(ws[i:i + k]) == k and not any(STOP_OWN.match(w) for w in ws[i:i + k])
-                  and max(wakeword.similar("".join(ws[i:i + k]), n) for n in [NAME, *HEARD_AS]) >= 0.75), 0)
+                  and close("".join(ws[i:i + k])) >= 0.75
+                  and (k == 1 or close("".join(ws[i:i + k])) > max(map(close, ws[i:i + k])))), 0)
         if not k:
             keep.append(ws[i])
         i += k or 1
@@ -362,7 +371,7 @@ def means_stop(text):
     return kind == "stop" or (kind == "wait" and busy.is_set())
 
 def anything_to_stop():
-    return busy.is_set() or confirm[0] is not None or talks()
+    return busy.is_set() or confirm[0] is not None or wishing[0] or talks()
 
 def remove(f):
     try:
@@ -392,12 +401,17 @@ def interrupt():
     later(STOP_WAIT, end_hung, claude, time.time())
     tell_claude(type="control_request", request_id="stop-%d" % int(time.time() * 1000), request={"subtype": "interrupt"})
 
-def stop_now(why):
+def stop_now(why, say="Stopped."):
     """Nothing more is pressed (the screen tool checks the stop file before every step) and the agent's turn is
     interrupted, the way Claude Code's own Esc does it."""
     said_stop[0] = True
+    stop_count[0] += 1; quiet_count[0] += 1
+    leaving[0] = 0.0                        # the AI in use stays, and what comes next is for it
+    with claude_lock:                       # what nobody has read yet is off, too
+        unsent.clear()
     halt(why)
     hush()
+    let_go(drop=True)
     agent_asked[0] = 0.0                    # an "Okay." to somebody in the room is no answer to what it had asked before
     while not words.empty():
         try:
@@ -411,11 +425,12 @@ def stop_now(why):
     log(event="stop", why=why, was_busy=was_busy)
     out("  Stopped.")
     pill(state="ready", status="Stopped")
-    speak("Stopped.")
+    speak(say) if say == "Stopped." else tell(say)
 
 def be_quiet(why):
     """Nothing runs, it only talks: its voice ends, and nothing else does. No "Stopped.", the silence says it. 22 Dec: the
     pill's stop button put it to sleep then, and the voice read on to the end of the letter."""
+    quiet_count[0] += 1
     hush()
     agent_asked[0] = 0.0                    # a "Yeah." from the room is no answer to "Go on?" when nobody heard that
     log(event="quiet", why=why)
@@ -476,9 +491,60 @@ def for_speech(text, whole=False):
         said += " There is more on the screen."
     return (said + " " + question).strip()
 
-def speak(text, whole=False):
-    if SPEAK and text:
+def speak(text, whole=False, answer=False, now=False):
+    """`answer`: it is what the agent has answered. `now`: it belongs to the question that is open."""
+    if not text:
+        return
+    with keep_lock:
+        if own_open[0] and not now:
+            unsaid.append((text, whole, answer))
+            return
+    if SPEAK:
         speak_q.put((hushed[0], for_speech(text, whole)))
+
+def tell(text, now=False):
+    """Something of Wilco's own that the person has to know. With its voice switched off the pill shows it (23 Dec: nothing did)."""
+    if SPEAK:
+        speak(text, now=now)
+    else:
+        pill(answer=text)
+
+# While a question of Wilco's own waits for its answer (ask_person), all else there is to say waits too. The agent goes on
+# meanwhile, and its answer was said over the question: "I found three flights. Shall I book the first one?" The "yes" to that
+# changed the AI (23 Dec).
+own_open = [False]
+unsaid = []
+keep_lock = threading.Lock()
+
+unheard = [False]                    # what they have just said was said before they heard the agent's last answer
+
+def answer_waits():
+    with keep_lock:
+        return own_open[0] and any(answer for _, _, answer in unsaid)
+
+def unheard_note():
+    """Said now, "Do the second one." is no reply to what the agent has just asked: nobody has heard that yet."""
+    return "(The person hasn't heard your last answer yet, so this is no reply to it.)\n" if unheard[0] or answer_waits() else ""
+
+def let_go(answers_only=False, drop=False):
+    """The question is answered: now the rest is said. True when there was something."""
+    with keep_lock:
+        own_open[0] = False
+        left = [k for k in unsaid if not drop and (k[2] or not answers_only)]
+        unsaid.clear()
+    for text, whole, answer in left:
+        speak(text, whole)
+        if answer:                               # the time for a "Yeah." to it begins now, unless the one who asked goes
+            agent_asked[0] = time.time() if text.rstrip().endswith("?") and not answers_only else 0.0
+    return bool(left)
+
+def until_silent(known, most=900):
+    """What is being said is said to its end. False: the person has said stop."""
+    end, still = time.time() + most, 0
+    while still < 2 and stop_count[0] == known and time.time() < end:
+        still = 0 if talks() else still + 1          # between two pieces it is silent for a moment
+        time.sleep(0.05)
+    return stop_count[0] == known
 
 # Sounds: a soft tick when it has your request, a chime when it needs
 # you, and a sound as it falls asleep and wakes, so a person who isn't looking at the pill still knows. Quiet, macOS's
@@ -581,6 +647,8 @@ def say_one(text, n):
     time.sleep(0.3)                                                  # the room's echo dies away
     log(event="speak_end", ms=round((time.time() - t0) * 1000))
 
+silent_from = [0.0]                  # when it last stopped talking
+
 def speaker():
     while True:
         n, text = speak_q.get()
@@ -601,6 +669,7 @@ def speaker():
             # microphone muted for good, with "Listening" still on the pill: nothing said could bring it back.
             if speak_q.empty() and speech_on.is_set():
                 speech_on.clear()
+                silent_from[0] = time.time()
                 if listening.is_set():
                     ears_say("unmute")
 
@@ -636,8 +705,8 @@ def read_stop_key(p):
 
 def key_pressed():
     """It may come just as the work ends: then there is nothing to do, and it does nothing."""
-    if busy.is_set() or confirm[0] is not None:
-        if not said_stop[0]:                    # pressed again while it is stopping
+    if busy.is_set() or confirm[0] is not None or wishing[0]:
+        if not said_stop[0] or unsent:          # else: pressed again while it is stopping
             stop_now("key")
     elif talks():
         be_quiet("key")
@@ -700,10 +769,10 @@ SAY_AGAIN = re.compile(r"(?:(?:sorry|wait|okay|please|can you|could you|would yo
 LET_ME_THINK = re.compile(r"(?:(?:okay|please|wait|just) )*(?:let me (?:think|see|check|look)(?: (?:about|at) (?:it|that|this))?|i(?:'m| am) thinking|"
                           r"(?:give me |i need )?(?:a|one) (?:second|2nd|sec|moment|minute))(?: please)?")
 
-def yes_or_no(text, word="", question="", so_far=False):
+def yes_or_no(text, word="", question="", so_far=False, named=False):
     """The answer: "yes", "no", "again" (they didn't get the question), "wait" (they think about it), "moved" (it is about
     something else, so it is a new request), or None: not clear, so Wilco asks for a yes or no once more. `so_far`: the
-    person may not be done, so a no counts only when nothing follows it yet."""
+    person may not be done, so a no counts only when nothing follows it yet. `named`: it does name the action."""
     if stop_phrase(text):                       # "Please stop.", "Okay, stop.", "Hold on.": it asked again after these (22 Dec)
         return "no"
     text = text.lower().replace("\u2019", "'")
@@ -734,7 +803,7 @@ def yes_or_no(text, word="", question="", so_far=False):
         asks = text.rstrip().endswith("?")
         if word and word in words and (small or (clear and not asks)) and set(ALSO_YES.sub(" ", said).split()) <= asked:
             return "yes"
-        if not YES_NAMED and (said in YES or (small and " ".join(words[1:]) in YES) or
+        if (named or not YES_NAMED) and (said in YES or (small and " ".join(words[1:]) in YES) or
                               (clear and not asks and not GOES_ON.fullmatch(said) and
                                not BESIDE.sub(" ", CLEAR_YES.sub(" ", said)).split())):
             return "yes"
@@ -758,7 +827,7 @@ def answer_confirm(ans, text):
 
 def button_pressed():
     """The pill's stop button writes "button" into the stop file, also when a stop of Wilco's own is in there already."""
-    if not STOP_FILE or said_stop[0]:
+    if not STOP_FILE or (said_stop[0] and not unsent):       # unsent: a request said since then, which waits for the program
         return False
     try:
         with open(STOP_FILE) as f:
@@ -778,7 +847,7 @@ def watch_stop():
         time.sleep(0.1)
         arm_stop_key()
         if button_pressed():
-            if busy.is_set() or confirm[0]:
+            if busy.is_set() or confirm[0] or wishing[0]:
                 stop_now("button")
             elif talks():
                 button_done()
@@ -803,7 +872,7 @@ def watch_stop():
                 if not has_filter[0] and noise_lately(60) >= 2:
                     name_the_action(c, aloud=False)             # a small "yes" won't do: said and shown from the start
                 out("  ", c.get("question", "") + " (" + (c.get("hint") or "Say yes or no.").lower().rstrip(".") + ")")
-                speak(c.get("question", "") + " " + (c.get("hint") or "Say yes or no."))
+                speak(c.get("question", "") + " " + (c.get("hint") or "Say yes or no."), now=True)
         elif not c and confirm[0]:
             log(event="confirm_closed")                     # answered on screen, timed out, or stopped
             confirm[0] = None
@@ -813,7 +882,8 @@ asked_nonces = []
 confirm_at = [0.0]
 
 def ask(text, source):
-    clear_stop()
+    if not (swapping.is_set() and claude is swapped[0]):     # the hands of the one that is being ended stay stopped until it is gone (claude_ended)
+        clear_stop()
     agent_asked[0] = 0.0                    # whatever it asked has its answer now
     # "Go on?" is answered in many ways: "Yes, please.", "Continue.", "More." Miss one and the next part of a letter is
     # cut short without a word (21 Dec), so after that question anything counts. An answer that isn't a reading is
@@ -840,9 +910,12 @@ def ask(text, source):
 def read_claude():
     while claude is not None:
         read_answers(claude)
+        ours = claude is swapped[0]
+        while swapping.is_set() and not ending.is_set():     # change_ai has ended it. Another one only starts when that is taken back
+            time.sleep(0.05)
         if ending.wait(0.5):                 # Ctrl-C, for one, ends Wilco and Claude's program together
             return
-        claude_ended()
+        claude_ended(ours)
 
 def read_answers(proc):
     signed_out = False
@@ -876,6 +949,7 @@ def read_answers(proc):
                 said = plain_error(m, said, asked, signed_out)
             elif not m.get("is_error"):
                 answered_once[0] = True
+                goes_on(True)
                 if away.is_set():
                     claude_is_back(answered=True)
             signed_out = False
@@ -897,7 +971,12 @@ def read_answers(proc):
                 out("  ", said)
                 more_to_read[0] = reading[0] and said.rstrip().endswith("?")
                 if not stop_seen[0]:
-                    speak(said, whole=reading[0])
+                    speak(said, whole=reading[0], answer=not m.get("is_error"))
+                    if m.get("is_error") and not SPEAK:      # its answers are on the pill anyway (vd show --hook)
+                        pill(answer=said)
+                    if m.get("is_error") and NO_USE.search(said):
+                        goes_on(False)
+                        way_out()
             if away.is_set():
                 pill_idle()
             elif stop_seen[0]:
@@ -927,7 +1006,7 @@ def end_hung(proc, since):
         log(event="claude_hung")
         proc.kill()
 
-def claude_ended():
+def claude_ended(ours=False):
     global claude
     lived, told_to_stop = time.time() - claude_at[0], stop_seen[0]
     try:
@@ -940,19 +1019,20 @@ def claude_ended():
     except OSError:                              # it never read the last line
         pass
     with claude_lock:
-        cut = " ".join(open_asks + [words for text, words in unsent]) if open_asks else ""
+        # Said after they had taken the change of AI back (ours): that is for the next program, and nothing of it was cut off.
+        cut = " ".join(open_asks + ([] if ours else [words for text, words in unsent])) if open_asks else ""
         cut_off[0] = cut or cut_off[0] or ""
         open_asks.clear(); pending[0] = 0; busy.clear()
-        if cut:
+        if cut and not ours:
             unsent.clear()
     reading[0] = more_to_read[0] = False; agent_asked[0] = 0.0
-    short_lives[0] = short_lives[0] + 1 if lived < SHORT_LIFE else 0
+    short_lives[0] = 0 if ours or lived >= SHORT_LIFE else short_lives[0] + 1
     log(event="claude_ended", lived_s=round(lived, 1), code=code, short_lives=short_lives[0], cut=bool(cut))
-    out("(" + AI + "'s program ended by itself: starting it again)")
+    out("(" + AI + "'s program " + ("was ended" if ours else "ended by itself") + ": starting it again)")
     close_question()
     if cut:
         halt("claude ended")                     # its screen tool may still be in the middle of something
-        if not told_to_stop and short_lives[0] < 2:
+        if not told_to_stop and not ours and short_lives[0] < 2:
             speak(AI + " stopped in the middle of that, so I'm starting it again. Please say it once more.")
     fresh = None
     while fresh is None:
@@ -962,6 +1042,8 @@ def claude_ended():
             if not told_down[0] and not asleep.is_set():
                 told_down[0] = True
                 speak(KEEPS_STOPPING + ". I'll keep trying, and tell you when it's back.")
+                goes_on(False)
+                way_out()
             ending.wait(min(RETRY * 3 ** min(short_lives[0] - 2, 3), 60))
         if ending.is_set():
             return
@@ -976,6 +1058,8 @@ def claude_ended():
         # Said when it had just ended, with nothing cut off: nobody has read it, so it goes out now.
         waiting = [] if down.is_set() else unsent[:]
         unsent.clear(); pending[0] = 0; busy.clear(); down.clear()
+        if waiting and ours:
+            clear_stop()
         for text, words in waiting:
             send_ask(text, words)
     log(event="claude_started", waiting=len(waiting))
@@ -1008,7 +1092,8 @@ def new_start_note():
     if cut_off[0] is None:
         return ""
     was, came_back = cut_off[0][-300:], CAME_BACK and not answered_once[0]
-    note = "Wilco ended by itself and was started again just now, so you" if came_back else "You were started again just now and"
+    note = ("The person has just chosen you in place of another AI, so you" if came_back and CAME_BACK == "changed" else
+            "Wilco ended by itself and was started again just now, so you" if came_back else "You were started again just now and")
     note += " don't remember what was said before."
     if was:
         note += " The person's last request, \u201c" + was + "\u201d, was cut off, and may be done already, or half done."
@@ -1023,6 +1108,7 @@ def new_start_note():
 # "quiet" (the same, but it keeps ending: not a word until it has stayed a while), "asleep" or "paused" (the microphone
 # was turned off, and stays off). The app only has the pill's words for that, and those are often about the work instead
 # ("Working", or a step's name). So how it really is gets kept in a file, and there "asleep" and "paused" count for more.
+# After change_ai it is "changed", or "kept" when the other AI could not be started.
 CAME_BACK = os.environ.get("VD_CAME_BACK", "")
 STAYS = float(os.environ.get("VD_STAYS", "15"))
 STATE_FILE = os.path.join(plat.run_dir(), "wilco-state-" + a.overlay_id) if a.overlay_id else None
@@ -1060,12 +1146,16 @@ def come_back():
         pill_idle()
     elif CAME_BACK == "listening":
         speak("I stopped for a moment, but I'm back. If you just asked me for something, please say it again.")
+    elif CAME_BACK == "changed":
+        tell(AI + " does the thinking now. If you just asked me for something, please say it again.")
+    elif CAME_BACK == "kept":
+        tell("I couldn't change to another AI, so " + AI + " goes on.")
     elif CAME_BACK == "quiet":
         later(STAYS, lambda: listening.is_set() and not asleep.is_set() and speak("I'm back, and I'm listening."))
 
 def close_question():
     """The screen tool that asked it belonged to the program that ended: a yes said now must not answer it."""
-    if confirm[0] is None:
+    if confirm[0] is None or confirm[0].get("own"):          # Wilco's own question (ask_person) has nothing to do with it
         return
     confirm[0] = None
     forget_question()
@@ -1101,13 +1191,13 @@ told_at = [0.0]                  # when the person was told, for the request at 
 stepped = [False]                # something was already done for the request at hand
 away_at = [0.0]
 
-def claude_address():
+def claude_address(ai=None):
     """Where the AI's program connects to. None when that can't be told: through a proxy, or in another company's cloud."""
-    env = os.environ.get
+    env, ai = os.environ.get, ai or a.ai
     if any(env(k) or env(k.lower()) for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")):
         return None
-    if a.ai != "claude":                         # agy 1.6.3's own default (agy acp --help), and the one codex 0.179.0 names
-        return {"gemini": "daily-cloudcode-pa.googleapis.com", "chatgpt": "chatgpt.com"}[a.ai], 443
+    if ai != "claude":                           # agy 1.6.3's own default (agy acp --help), and the one codex 0.179.0 names
+        return {"gemini": "daily-cloudcode-pa.googleapis.com", "chatgpt": "chatgpt.com"}[ai], 443
     if any(env("CLAUDE_CODE_USE_" + k) for k in ("BEDROCK", "VERTEX", "FOUNDRY")):
         return None
     try:
@@ -1179,6 +1269,8 @@ def give_up():
     else:                                        # never promised where Wilco can't see for itself that it is back
         speak("I still can't reach " + AI + ", so I " + did + (" I'll tell you when it's back." if dead else
               " Please say it again in a minute."))
+        if dead:
+            way_out()
 
 def claude_is_back(answered=False):
     away.clear()
@@ -1275,6 +1367,8 @@ def names_a_field(text):
     return word_count(last) <= 3 and FIELD_NAME.fullmatch(last.strip()) is not None
 
 def finished(text):
+    if names_no_ai(text):                         # "Change the AI ..." "to Gemini."
+        return False
     t = text.strip()
     if not t or FILLER.match(t) or t[-1] not in ".?!" or names_a_field(t):
         return False
@@ -1307,6 +1401,8 @@ def transcribe(path, n):
     with larynx_lock:
         for again in (False, True):
             try:
+                if again and ending.is_set():            # it was told to end, and so is Wilco
+                    return ""
                 if again:
                     log(event="speech_restarted", code=larynx.poll())
                     larynx.kill()
@@ -1383,7 +1479,7 @@ agent_asked = [0.0]           # when the agent last ended what it said with a qu
 
 def sure_done(text):
     """Finished, and long enough (or a known instant command) that more is unlikely to follow."""
-    if choppy(text) or names_a_field(text):
+    if choppy(text) or names_a_field(text) or names_no_ai(text):
         return False
     # Just after the agent asked something, a short answer is the whole answer: "Yes.", "Do it.", "The second one."
     if time.time() - agent_asked[0] < 60 and text.rstrip()[-1:] in ".!?" and not FILLER.match(text):
@@ -1513,7 +1609,7 @@ def name_the_action(c, aloud=True):
     elif not aloud:
         return
     if aloud:
-        speak(hint)
+        speak(hint, now=True)
 
 def back_to_listening():
     """The pill said "Hearing you" for a sound that was nothing: back to what it said before."""
@@ -1546,7 +1642,7 @@ def take_piece(path, text, began=None):
         holding = bool(held)
     asleep_other = asleep.is_set() and not holding and woke(text) is None
     stops = means_stop(text)
-    if asleep_other or teach_left[0] > 0 or confirm[0] is not None or stops:
+    if asleep_other or teach_left[0] > 0 or confirm[0] is not None or stops or time.time() < leaving[0]:
         if stops:
             drop_held()
         else:
@@ -1628,14 +1724,16 @@ def read_ears(proc):
             except OSError:
                 pass
             c = confirm[0]
-            yn = yes_or_no(text, so_far=True) if c is not None else None
+            # Without the action's name: "No, send" is no answer yet, "it to Bob instead" may follow. Wilco's own: "No ... ChatGPT."
+            yn = yes_or_no(text, so_far=True) if c is not None and not c.get("own") else None
             with held_lock:
                 holding = bool(held)
             # "Stop" at the first pause, while there is something to stop: half a second sooner (22 Dec). With nothing to
             # stop it waits for the whole pause, for people who say "Stop ... the video".
             stops = stop_phrase(text) == "stop" and anything_to_stop() and not asleep.is_set()
             # A yes is never taken early: "Yes, ... no, wait!" must not place the order (18 Dec). A no can be.
-            go = (sure_done(text) and not holding and not asleep.is_set() and c is None) or yn == "no" or stops
+            back = time.time() < leaving[0] and takes_back(text, leaving_to[0], so_far=True)
+            go = (sure_done(text) and not holding and not asleep.is_set() and c is None) or yn == "no" or stops or back
             early_text[0] = None if go else text
             early_stop[0] = stops
             if stops:
@@ -1711,7 +1809,7 @@ def read_ears(proc):
             meant = text
             if machine(voice, text):
                 noises.append(time.time()); text = ""
-            if c is not None and meant and yes_or_no(meant, c.get("word", ""), c.get("question", "")) == "yes" and (not text or unsure_yes(voice, meant, c.get("word", ""))):
+            if c is not None and meant and answer_to(c, meant)[0] == "yes" and (not text or unsure_yes(voice, meant, c.get("word", ""))):
                 log(event="confirm_unsure", text=meant, voice=voice)
                 name_the_action(c, aloud=bool(text) or c.get("hint", "").count("\u201c") == 0)
                 text = ""
@@ -1749,6 +1847,7 @@ def handle_words():
         in_hand.clear()
         text = words.get()
         in_hand.set()
+        unheard[0] = False
         if teach_left[0] > 0:
             heard = wakeword.name_part(text)
             if not heard:
@@ -1780,25 +1879,38 @@ def handle_words():
             answer_confirm("no", text); busy_now()
             c = None
         if c:
-            ans = yes_or_no(text, c.get("word", ""), c.get("question", ""))
-            if ans == "yes" and (getattr(text, "began", None) or confirm_at[0]) < confirm_at[0]:
-                log(event="before_question", text=text)       # held for the rest, and the question came meanwhile
+            answers[0] += 1
+            ans, ai = answer_to(c, text)
+            # Held for the rest, and the question came meanwhile. To Wilco's own question only a no counts then.
+            if (getattr(text, "began", None) or confirm_at[0]) < confirm_at[0] and (ans == "yes" or (c.get("own") and ans != "no")):
+                log(event="before_question", text=text)
                 continue
             if ans in ("yes", "no"):
+                if ans == "yes" and c.get("own"):
+                    leaving_to[0], leaving[0] = c["to"], time.time() + 2     # change_ai has it from here
                 answer_confirm(ans, text); busy_now()
                 if stop_phrase(text) == "stop":
                     stop_now("voice")
                 continue
             log(event="confirm_unclear", text=text, means=ans)
-            if ans != "moved":
+            if ai == c.get("to") if ai else ans != "moved":
                 out("> ", text, "   (waiting for a yes or no)")
-                if ans != "wait":                        # "Let me think.": it waits in silence
-                    speak((c.get("question", "") + " " if ans == "again" else "") + (c.get("hint") or "Say yes or no."))
+                if c.get("own"):
+                    more_time()
+                if ans == "more":                        # "Yes, let's": they go on, or they think they have said it
+                    later(3, no_more_came, c["nonce"], answers[0])
+                elif ans != "wait":                      # "Let me think.": it waits in silence
+                    speak((c.get("question", "") + " " if ans == "again" else "") + (c.get("hint") or "Say yes or no."), now=True)
                 continue
             # Not an answer but a new request ("Actually, change Thursday to Friday"): the question is closed (nothing
             # is done) as "moved", not as a no, and the request goes on, instead of being lost while the question waits.
+            unheard[0] = answer_waits()                      # it is read out as soon as the question is closed
             answer_confirm("moved", text); busy_now()
             log(event="confirm_superseded", text=text)
+            if ai:                                           # "No, ChatGPT."
+                out("> ", text)
+                wish_for(ai)
+                continue
         # "Yeah." and "Okay." are filler, except as the answer to a question the agent just asked.
         if not text or (FILLER.match(text) and not (time.time() - agent_asked[0] < 60 and low in ("yeah", "okay", "ok"))):
             if not busy.is_set():
@@ -1814,8 +1926,32 @@ def handle_words():
         if low in HANG_UP:
             out("Hanging up.")
             pill(state="ready", status="Ended")
+            wishes[0] += 1; going[0] = None          # another AI is not wanted any more either
             finish()
+        if time.time() < leaving[0]:                 # after the yes the old one gets nothing more: the new one asks for it again
+            other = named_ai(text)
+            if other and other not in (a.ai, leaving_to[0]):         # "No, ChatGPT!"
+                out("> ", text)
+                wish_for(other)
+            elif takes_back(text, leaving_to[0]):
+                out("> ", text)
+                stop_now("taken back", "Okay, %s goes on.%s" % (AI, " Please say again what it was doing." if busy.is_set() else ""))
+                naming[0] = time.time() + 10             # "No ... ChatGPT!"
+            else:
+                log(event="too_late", text=text)
+            continue
+        began = getattr(text, "began", None) or time.time()
+        if began < yes_from[0] and (only_yes(text) or only_no(text)) and not to_the_ai(began):
+            log(event="yes_to_nobody", text=text)
+            back_to_listening()
+            continue
         out("> ", text)
+        to = wants_ai(text) if APP else None
+        if to is None and time.time() < naming[0]:   # "Which one?" "Gemini.", or "No." ... "ChatGPT."
+            to = named_ai(text)
+        if to is not None:
+            wish_for(to)
+            continue
         own = OWN_CLICK.fullmatch(low)
         if own and HUMAN_CHECK.search(own.group(1)):
             run_own_click(own.group(1), text)
@@ -1839,6 +1975,517 @@ def handle_words():
         pill(state="busy", status=text[:60])
         earcon("heard")
         ask(text, "voice")
+
+# ---- another AI, by voice (23 Dec). When the AI in use can't go on (its plan is used up, nobody is signed in, its program
+# hangs), it can't help with that either, and somebody who can't use their hands can't open Wilco's Settings. So this needs no
+# AI. Only sentences that say "AI": "Switch to ChatGPT" and "Open Claude" are about those apps. The Mac app (VD_APP is its own
+# program) knows which ones are set up here. When the person has said yes, it gets the name in a file, and once this Wilco has
+# ended, it starts one with the other AI.
+APP = os.environ.get("VD_APP", "") if a.overlay_id else ""
+WISH_FILE = os.path.join(plat.run_dir(), "wilco-ai-" + a.overlay_id) if a.overlay_id else None
+AIS = {"claude": ("Claude", "Anthropic"), "gemini": ("Gemini", "Google"), "chatgpt": ("ChatGPT", "OpenAI")}
+HAVE = [ai for ai in AIS if ai == "claude" or os.path.exists(os.path.join(HERE, ai + ".py"))]       # the ones a person can pick: its own script is here
+AI_SOUNDS = {"claude": r"(?:anthropic'?s? )?(?:claude|claud|cloud|clawed|clod|clot)|anthropic",
+             "gemini": r"(?:google'?s? )?(?:geminis?|jiminy|(?:jim|gem) (?:and|in) i)|google",
+             "chatgpt": r"(?:open ?ai'?s? )?(?:(?:chat ?)?(?:gpt|gbt|gtp|g p t|g b t|g t p)|chachi ?p ?t)|open ?ai"}
+# What the Mac wrote for "the AI" when six voices said it: also "VAI", "DI", "the I", "the R", "the uh", or "the" alone, and "2"
+# for "to". A question comes before anything changes, so a loose ear costs one question.
+_LEAD = (r"(?:(?:please|okay|ok|hey|now|so|and|then|just|yes|yeah|yep|sure|no|oh|well|actually|right|al(?:l ?)?right|sorry|let's|go ahead and"
+         r"|(?:can|could|shall|may|would|will) (?:you|we|i)|i (?:want|need)(?: you)? to|(?:i'd|i would) like(?: you)? to) )*")
+_TAIL = (r"(?: (?:please|(?:right )?now|(?:right|straight) away|immediately|already|instead|again|for now|from now on|for me|thanks|thank you|okay|ok|al(?:l ?)?right|yes|yeah"
+         r"|(?:would|will|could|can) you|if you (?:can|could|would)))*")
+# "Claude isn't working, change the AI to Gemini."
+_WHY = (r"(?:(?:%s|it|this|that|the ai|you) (?:(?:isn't|is not|doesn't|does not|won't|can't|cannot|has stopped|stopped|aren't|don't) (?:work|answer|respond|help|listen|go)(?:ing)?(?: (?:any ?more|again|on|at all))?"
+        r"|(?:is|are) (?:broken|down|stuck|dead|used up|too slow|slow)) (?:so )?"
+        r"|(?:it's|that's|this is) (?:not (?:work|answer|respond|help|listen)ing|broken|down|stuck|dead|used up|too slow|slow) (?:so )?)?" % "|".join(AI_SOUNDS.values()))
+_THE_AI = r"(?:(?:the |your |my |its )?(?:ais?|a i|vai|brain)|the(?: (?:i|r|uh|eye))?)"
+_ONE = r"(?:%s)(?: (?:ai|pro|code|plus))?" % "|".join(r"(?P<%s>%s)" % kv for kv in AI_SOUNDS.items())
+_OTHER = (r"(?:(?:change|switch|swap)(?: (?:the|my|your))? ais?(?: back)?|(?:use|try|take|pick|choose|i want|(?:i'd|i would) like|(?:change|switch) to)"
+          r" (?:another|a different|some other|the other) ai)")
+AI_WISH = [re.compile(_WHY + _LEAD + form + _TAIL) for form in (
+    r"(?:changed?|switch(?:ed)?|set|swap|move|turn)(?: over)? %s(?: from \S+(?: gpt)?)?(?: back| over)? (?:to|2|two|too|into) %s" % (_THE_AI, _ONE),
+    r"(?:use|make|have|take|pick|choose|he is|let) %s (?:as |for |do )?(?:the |my |your )?(?:ai|a i|di|vai|brain|thinking)" % _ONE,
+    _OTHER + r" (?:to |with |like )?" + _ONE)]
+AI_OTHER = re.compile(_LEAD + _OTHER + _TAIL)
+
+# "Change the AI to Claude, no, to Gemini.": the last one counts.
+_NAMES = "|".join(AI_SOUNDS.values())
+AI_MENDED = re.compile(r"\b(?:%s)(?: (?:no|sorry|wait|actually|i mean|or rather|rather))+(?: (?:to|make (?:it|that)|change (?:it|that) to))? (?=(?:%s)\b)" % (_NAMES, _NAMES))
+# "Not Gemini, ChatGPT." and "ChatGPT, not Gemini."
+AI_BUT = re.compile(r"\bnot (?:to |with |on )?(?:%s) (?:but )?(?=(?:(?:to|with|on) )?(?:%s)\b)" % (_NAMES, _NAMES))
+AI_NOT = re.compile(r"\b(%s)(?: and| but)? not (?:to |with |on )?(?:%s)\b" % (_NAMES, _NAMES))
+# While Wilco's own question is open, "it" is the AI: "Yes, change it to ChatGPT.", "No, ChatGPT."
+AI_NAMED = re.compile(_LEAD + r"(?:but )?(?:i (?:want|need|prefer|mean|meant|said) )?(?:(?:change|switch|set|swap|move|turn|use|try|take|pick|choose|keep|stay|stick|leave|back|go (?:back|on|with))"
+                      r"(?: (?:it|that|this|over|back|on|with|to|2|two|too|into|%s))* )?(?:(?:to|with|on) )?%s" % (_THE_AI, _ONE) + _TAIL)       # not "Go to Google."
+
+MAKER = re.compile(r"google|anthropic|open ?ai")
+
+def ai_words(text, called=False):
+    """The words of it, without the assistant's name. `called`: with it, for one that is called Claude."""
+    said = re.sub(r"\ba\. ?i\b\.?", "ai", text.lower().replace("\u2019", "'"))
+    said = re.sub(r"\bg\. ?(?:p\. ?t|t\. ?p)\b\.?", "gpt", said)
+    ws = re.findall(r"[^\W_]+(?:'[^\W_]+)?", said)
+    ws = fluent(ws) if len(ws) <= 40 else []                  # "We'll go, change VAI to Claude."
+    return AI_MENDED.sub("", AI_NOT.sub(r"\1", AI_BUT.sub("", " ".join(ws if called else nameless(ws)))))
+
+def wants_ai(text):
+    """The AI that is asked for: its id, "" when they only say "another one", None when it is about something else."""
+    for said in (ai_words(text, called=True), ai_words(text)):
+        if re.search(r"\b(?:jim|gem) (?:and|in) i\b", said) and not re.search(r"\b(?:ais?|a i|vai|brain)\b", said):
+            return None                          # "Change the I to Jim and I.": that is about a text
+        for form in AI_WISH:
+            m = form.fullmatch(said)
+            if m:
+                return next(k for k in AIS if m.group(k))
+        if AI_OTHER.fullmatch(said):
+            return ""
+    return None
+
+def names_no_ai(text):
+    """"Change the AI ...": which one is still to come."""
+    return bool(APP) and wants_ai(text) == ""
+
+def named_ai(text, called=False):
+    """The AI that is named, while it is clear that one is meant: "No, ChatGPT.", "Use Gemini." Not its maker alone: "Okay,
+    Google." is said to a phone."""
+    m = AI_NAMED.fullmatch(ai_words(text, called))
+    ai = next(k for k in AIS if m.group(k)) if m else None
+    if ai and MAKER.fullmatch(m.group(ai)) and not re.search(r"\b(?:to|2|two|too|into|use|with|on|take|pick|choose|want)\b", m.string[:m.start(ai)]):
+        return None
+    return ai
+
+YES_FIRST = re.compile(r"(?:(?:oh|well|so|and|okay|ok|al(?:l ?)?right|right|fine|i said|i mean) )*(?:yes|yeah|yep|yup|sure|correct|confirm(?:ed)?|go ahead|go for it|do it|absolutely|definitely|certainly|of course)\b")
+YES_LAST = re.compile(r".*\b(?:yes|yeah|yep|yup)")
+# "Okay, change it." is a yes. "Change that right now." and "Change that, okay?" may be for a carer.
+AGREED = re.compile(r"(?:(?:oh|well|so) )*(?:okay|ok|al(?:l ?)?right|fine)\b|.*\b(?:yes|yeah|yep|yup|sure|correct|confirm(?:ed)?|go ahead|go for it|please do|of course|absolutely|definitely|certainly|(?:make|do) (?:the|that|this) (?:change|switch))\b")
+# Words that name nothing: "Okay, let's try it.", "Switch me over.", and to a carer "Move it, please." No request for the AI in use.
+VAGUE = re.compile(r"(?:(?:oh|well|so|and|but|then|now|just|please|yes|yeah|yep|yup|sure|okay|ok|all|al(?:l ?)?right|right|fine|good|great|perfect|cool|nice|sounds?|works?|why not|let's|let|i|i'd|i'll|me|my|we|we'll|us|you|your|he|she|it|it's|its|that|that's|this|them|those"
+                   r"|one|ones|the|a|other|new|to|2|two|too|into|on|over|with|for|around|by|at|is|be|do|go|make|have|give|get|got|try|see|look|help|use|take|pick|choose|say|said|told|ask|asked|mean|means|change|switch|swap|turn|move|start|want|need|like|love|would|will|can|could|should|shot"
+                   r"|way|what|time|idea|mind|again|later|alone|away|ahead|already|immediately|soon|quick|quickly|fast|snappy|sir|ma'am|hell|exactly|indeed|correct|very)(?: |$))+")
+# "Change it to": the name is still to come. (Not "I'd love to.", and "The one I want" is all there is.)
+UNDONE = re.compile(r"(?!.*\b(?:(?:want|like|love|have) to(?: try)?|(?:what|one) i (?:want|mean|say)|me too|it try|a try)$).*\b(?:to|2|two|too|into|with|the|let's|use|try|want|take|pick|choose|say|mean)")
+
+# To Wilco's own question, and right after the yes to it: what begins like this is a request or a question of its own. All else
+# is about the change. The AI in use never gets that: it would be the answer to what it had asked ("Good idea.", 23 Dec).
+_VERBS = ("open close read write show tell send call phone ring text message email mail reply respond answer forward play resume search find google(?!\\s(?:is|was|has|had|can|will|would|gets|knows|does|sucks)\\b) book order buy pay add remove delete erase create save print copy paste cut select click tap press push "
+          "type enter scroll zoom minimize maximize hide remind schedule join record translate summarize summarise explain describe check compare calculate count sort rename fill sign log shut restart reboot wake lock unlock navigate draw paint compose finish "
+          "edit fix correct clear empty mute unmute attach share post draft dictate spell watch listen download upload install uninstall update connect disconnect launch run plan gather collect list name convert follow unfollow subscribe unsubscribe comment rate review "
+          "submit request invite archive refresh reload mark flag highlight underline insert replace combine merge split crop rotate resize shrink enlarge increase decrease raise lower reduce adjust arrange organize organise test teach learn note jot measure "
+          "track visit browse scan analyze analyse fetch grab pull drag dial speak guess look")
+_WEAK = "do change switch swap make use take start begin move turn go get give put set bring pick choose keep leave let have try see say help ask stay think"
+ASKS = re.compile(r"(?:(?:please|okay|ok|hey|hi|now|so|and|then|just|no|nope|oh|well|actually|right|al(?:l ?)?right|fine|good|great|perfect|cool|thanks|thank you|sorry|but|also|first|next|quickly|maybe|let's|let me|go ahead and"
+                  r"|(?:can|could|would|will|may) (?:you|we|i)|i (?:want|need|have)(?: you)? to|(?:i'd|i would) like(?: you)? to|you (?:can|could|should|may)|help me(?: to)?) )*"
+                  r"(?:(?P<verb>%s)(?= |$)|(?P<weak>%s)(?= |$)(?P<what>.*)|(?P<asks>(?!\w+ (?:you|we|i) not\b)(?:what|who|whom|whose|where|when(?='s| (?:is|are|was|were|do|does|did|will|can|would|should|has|have)\b)|why|which|how|(?:is|are|was|were|does|did|has|had|would|will|should)(?:n't)?|am|can|could|shall|may|might)(?= |'|$).*))"
+                  % (_VERBS.replace(" ", "|"), _WEAK.replace(" ", "|")))
+
+def asks_for(said):
+    """"Change the appointment.", "What time is it?" Not "Change it.", "Do that one." or "Why not?": they name nothing."""
+    m = ASKS.match(said)
+    if not m or len(re.split(r"[ ']", said)) < 3:
+        return False
+    if m.group("asks"):
+        return len(re.split(r"[ ']", m.group("asks"))) >= 3
+    return bool(m.group("verb") or (m.group("what").strip() and not VAGUE.fullmatch(m.group("what").strip())))
+
+# A no in other words. A long list, because the short ones never did: each time somebody else looked, a dozen ordinary ones
+# were missing (23 Dec). What isn't in it: before the yes Wilco asks once more, and after it the change goes on.
+NO_HARM = re.compile(r"(?<![\w'])(?:why not|(?:can't|cannot|can not) wait|no (?:problem|worries|doubt|rush|hurry)|(?:don't|do not) (?:worry|mind me|forget|stop|be long|take (?:too )?long|give up)|not (?:bad|a problem)|i (?:don't|do not) (?:mind|care))(?![\w'])")
+AGAINST = re.compile(r"(?<![\w'])(?:no|nope|nah|nein|not|never|cannot|dont|wait|stop|\w+n't|wrong|mistakes?|misspoke|misheard|misunderst\w+|by accident|regret|negative|over my dead body|shut up|be quiet|shush|knock it off|cut it out|changed? my mind|second thoughts?|(?<!\bi )(?<!\byou )said (?:that|it|so|yes)(?=$)|(?:talking|speaking|talked|spoke) (?:to|with)|(?:somebody|someone) else"
+                     r"|as (?:it|that|things|they) (?:is|are|was|were)|the way (?:it|things) (?:is|are|was|were)|(?:like|as) before|the old (?:one|ai)|go away|leave me|(?:leave|let) (?:it|me) (?:be|alone)"
+                     r"|(?:undo|revert|reverse|scratch|skip|drop|forget|quit|end|lose|ditch|cancel|abort) (?:about )?(?:(?:the|that|this|my) (?:change|switch|swap)|it|that|this|(?:what )?i said))(?![\w'])")
+# "That was the TV.", "It was my wife.", "That was Anna." Not "That was easy."
+IT_WAS = re.compile(r"(?:(?:no|oh|well|hey|sorry|but|i think) )*(?:that|this|it) was (?!(?:(?:a|an|very|really|so|pretty|quite|all|not) )*(?:easy|quick|fast|good|great|nice|fun|funny|cool|perfect|lovely|wonderful|amazing|awesome|brilliant|excellent|it|all|close|loud|hard|right|fine|okay|ok|smooth|simple|painless)\b)"
+                    r"(?:(?:(?:just|only|probably) )*(?:the|my|your|his|her|our|their|a|an|somebody|someone|me|him|them|us)\b|\S+$)")
+_SMALL = r"(?: (?:to|the|old|one|ai|please|now|again|then|how|way|it|that|was|is|%s))*" % AI_SOUNDS[a.ai]
+TAKE_BACK = re.compile(r"(?:(?:please|okay|ok|hey|now|so|and|then|just|no|oh|well|actually|sorry|wait|but|let's|let me|(?:can|could|may) (?:you|we|i)|i (?:want|need)(?: you)? to|(?:i'd|i would) like(?: you)? to) )*"
+                       r"(?:i )?(?:go|come|change|switch|swap|turn|take|put|bring|set|move|roll)(?: (?:it|that|this|things|everything|me|us|over))* back" + _SMALL)
+# Right after the yes a second thought is enough. (To the question these are none: "Actually, yes.")
+SECOND_THOUGHTS = re.compile(r"(?:(?:oh|no|well|okay|ok|please|and|but|so|yes|yeah|now) )*(?:(?:actually|hey|sorry|i'm sorry|(?:that's )?enough(?: of)?|my bad|back|(?:maybe |perhaps )?(?:later|tomorrow)|in a (?:minute|moment|second|bit|while)|seriously|(?:are you |you're )?(?:kidding|joking)(?: me)?|pause|halt|freeze|quit|revert|reverse|undo|cancel|hold|abort|(?:i (?:meant?|said|want(?:ed)?) )?the other (?:one|ai))(?: (?:please|now|sorry|hey|you|it|that|this))*$"
+                             r"|(?:oops|whoops|whoa|woah|stay|stick|hold (?:it|on|up|your|still|that)|hang on|keep (?!going\b|on\b|\S+ing\b)|leave (?:it|that|this|things|everything)|did i(?: just)? say|who said|what did i(?: just)? say|what are you doing|what did you(?: just)? do|what have you done|what(?:'s| is) (?:happening|going on))\b)")
+BACK_NOW = re.compile(r"(?!.*\b(?:later|tomorrow|any ?time|whenever)\b).*\bback\b")        # "Give me Claude back." Not "Can I go back to Claude later?"
+WHAT_DO_YOU_MEAN = re.compile(r"(?:(?:sorry|wait|but|and|oh|well|okay|ok|hey|i) )*(?:what do you mean(?: by (?:it|that))?|what does (?:it|that) mean|(?:don't|do not) (?:understand|get it|get that)(?: (?:it|that|you|the question))?|what are you talking about|what's (?:it|that)(?: about)?|(?:which|what) (?:change|question))")
+UH_UH = re.compile(r"\b(?:n?uh|mm|nah?)[- ]uh\b|\bmm[- ]mm\b|\buh[- ]uh\b")
+
+def by_name(ai, said):
+    """It is named, and not only its maker: "Google" is a search, too."""
+    return re.search(r"\b(?:%s)(?= |$)" % AI_SOUNDS[ai], MAKER.sub(" ", said))
+
+def of_the_one_in_use(said):
+    """"Claude is fine.", "Give me Claude back.": True. "Thanks, Claude.", "Anything but Claude.", "Claude is too slow.": False.
+    None: it isn't named."""
+    m = by_name(a.ai, said)
+    if not m:
+        return None
+    named, before, after = MAKER.sub(" ", said), "", ""
+    before, after = named[:m.start()], named[m.end():]
+    return not (re.match(r"(?:(?:okay|ok|oh|well|so) )*(?:thanks|thank you|(?:bye )?bye|goodbye|good bye|hello|hi|hey|sorry|poor|i'll miss|i will miss|farewell)\b", said)
+                or re.search(r"(?:\bnot|n't|\bno more|\bwithout|\benough of|\bof|\bdone with|\bfrom|\bbut|\bthan|\bhate|\bdislike|\blose|\bdrop|\bditch)(?: \S+){0,2} $", before)
+                or re.match(r" (?:(?:is|was|seems|looks|gets|has|and|just|always|so|very|really|too|got|be|been) )*(?:too|slow|bad|worse|stupid|dumb|awful|terrible|wrong|broken|dead|stuck|useless|gone|down|sucks|hangs|\w+n't|not|never|no longer)\b", after))
+
+def says_no(said):
+    said = " ".join(NO_HARM.sub(" ", said).split())
+    return bool(AGAINST.search(said) or IT_WAS.match(said))
+
+def own_words(said, to):
+    """What "do it" is to any other question, "change it" is to Wilco's own, and "it" is the new AI, too."""
+    new = r"(?:%s)" % AI_SOUNDS[to]
+    said = re.sub(r"\b(?:make|do) (?:the|that|this) (?:change|switch)\b|\b(?:change|switch|swap)(?: (?:it|that|over|(?:the |your |my )?(?:ais?|a i|vai|brain)))*"
+                  r"(?: from \S+)?(?: (?:to|2|two|too|into) (?:%s|it|that(?: one)?|the other(?: one)?))?(?= |$)|\b(?:turn|move)(?: (?:it|that|over))* (?:to|2|two|too|into) %s(?= |$)" % (new, new), "do it", said)
+    said = re.sub(r"\b%s (?:is|sounds|would be|will be)(?= (?:fine|okay|ok|good|great|right|al(?:l ?)?right)\b)" % new, "that's", said)
+    said = re.sub(r"\b(not|want|like|need|use) %s(?= |$)" % new, r"\1 it", said)
+    return re.sub(r"\b(?:leave|keep) (?:it|that|this|things|everything)(?: (?:as|like|the way) (?:it|that|they) (?:is|are|was)| that way| the same| as is)?(?= |$)"
+                  r"|\bi(?:'ve| have)? changed my mind\b", "no", said)
+
+def just_it(said, to):
+    """"it" for the new AI. Its maker alone stays: "Search Google." is a request."""
+    return re.sub(r"\b(?:%s|(?:the |your |my )?(?:ais?|a i|vai|brain))(?= |$)" % AI_SOUNDS[to], lambda m: m.group() if MAKER.fullmatch(m.group()) else "it", said)
+
+def answer_to(c, text):
+    """What it says to the question that is open (yes_or_no). And to Wilco's own question the AI that it names. A yes that isn't
+    understood is asked about once more there, and never handed on: the AI in use may have asked something that nobody has
+    heard yet, and would take it for the answer to that. "more": half a sentence, the rest is still to come."""
+    if not c.get("own"):
+        return yes_or_no(text, c.get("word", ""), c.get("question", "")), None
+    ai, said = named_ai(text) or wants_ai(text) or None, ai_words(text)
+    if ai == c["to"] and re.match(r"(?:\w+\W+)?no (?:to |on )?(?:%s)\b" % AI_SOUNDS[ai], text.lower()):      # "No Gemini." ("No, Gemini." is asked about once more)
+        return "no", None
+    if ai is None:
+        ans = yes_or_no(text)
+        if said and not stop_phrase(text) and not re.search(r"\buh\W?huh\b", text.lower()):
+            own = own_words(said, c["to"])
+            ums, change = re.findall(r"[^\W_]+", text.lower())[-1:], "do it" in own and "do it" not in said
+            ans = yes_or_no(own + (" um" if ums and UMS.fullmatch(ums[0]) else "") + ("?" if text.rstrip().endswith("?") else "."), named=change)
+            if ans == "yes" and change and not AGREED.match(said):       # "Change that." alone may be for a carer. "Send it." is no yes either
+                ans = None
+            if ans == "no" and of_the_one_in_use(said) is False:         # "Not Claude."
+                ans = None
+        if ans in ("yes", "no", "again", "wait"):
+            return ans, None
+        ai = named_ai(text, called=True)         # the assistant is called Claude, and Claude is asked about
+        if ai is None:
+            return in_other_words(said, c["to"])
+        said = ai_words(text, called=True)
+    agreed = re.match(r"(?:yes|yeah|yep|yup|sure)\b", said) or re.search(r" (?:yes|yeah|yep|yup)$", said) or (
+        by_name(ai, said) and re.match(r"(?:okay|ok|al(?:l ?)?right|fine)\b", said))         # "Okay, use Google.": a search, or the AI?
+    return "yes" if agreed and ai == c["to"] and not any(w in NO_START for w in said.split()) else None, ai
+
+def in_other_words(said, to):
+    """Neither a plain yes nor a plain no."""
+    it = " ".join(NO_HARM.sub(" ", just_it(said, to)).split())
+    if not (YES_FIRST.match(said) or YES_LAST.fullmatch(said)):
+        mine = of_the_one_in_use(said)
+        if TAKE_BACK.fullmatch(it):
+            return "no", None
+        if WHAT_DO_YOU_MEAN.fullmatch(said):
+            return "again", None
+        if asks_for(it) and not (mine and BACK_NOW.search(said)):
+            return "moved", None
+        if mine:
+            return None, a.ai
+        if mine is None and says_no(UNSURE.sub(" ", it)):
+            return "no", None
+    return "more" if VAGUE.fullmatch(it) and UNDONE.fullmatch(it) else None, None
+
+def takes_back(text, to, so_far=False):
+    """Said right after the yes: no, after all. "No, wait!", "Whoa.", "Keep Claude.", "That was the TV." A wide ear: what was no
+    no costs one more yes. A request or a "Thanks." isn't taken for one. `so_far`: "Actually ..." may still end in a yes."""
+    if stop_phrase(text) != "" or UH_UH.search(text.lower()) or named_ai(text) == a.ai:
+        return True
+    called = re.search(r"\b(?:use|want|need|prefer|like|leave|keep|stay|stick|back|take|pick|choose|with|to|on)\b(?: \S+){0,2}? (?:%s)(?= |$)" % AI_SOUNDS[a.ai], ai_words(text, called=True))
+    if called and called.group() not in ai_words(text):      # the assistant has the same name: "Keep Claude."
+        return True
+    said = just_it(ai_words(text), to)
+    calm = " ".join(NO_HARM.sub(" ", said).split())
+    mine = of_the_one_in_use(said)
+    if NO_SAID.match(calm) or LET_ME_THINK.fullmatch(said) or TAKE_BACK.fullmatch(said) or (mine and BACK_NOW.search(said)):
+        return True
+    if not so_far and SECOND_THOUGHTS.match(said):
+        return True
+    return not asks_for(said) and bool(mine or (mine is None and says_no(said)))
+
+def plain_words(text):
+    return " ".join(nameless(fluent(re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower().replace("\u2019", "'")))))
+
+def only_yes(text):
+    """No more than a yes, and what goes with it."""
+    said = plain_words(text)
+    return said != "" and not re.search(r"\b(?:continue|proceed|carry on|let's go)\b", said) and not BESIDE.sub(" ", CLEAR_YES.sub(" ", said)).split()
+
+def only_no(text):
+    """No more than a no, however it is said."""
+    said = plain_words(text)
+    return yes_or_no(text) == "no" or (says_no(said) and VAGUE.fullmatch(" ".join(AGAINST.sub("it", said).split())) is not None)
+
+def used_here(ai):
+    """Never used here: a full look would sign the account up with Google (gemini.py, ADMITTED)."""
+    return ai != "gemini" or any(os.path.exists(os.path.join(RUN, "gemini", f)) for f in ("used", "admitted"))
+
+def is_ready(ai, *look):
+    """What the app says: "yes", "no" (nobody is signed in, or its maker says no), "missing". "" when it can't tell.
+    "--look": only whether somebody is signed in, without signing the account up for anything."""
+    try:
+        return subprocess.run([APP, "--ready", ai, *look], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20).stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+def reaches(ai):
+    to = claude_address(ai)
+    try:
+        if to:                                       # else it goes through a proxy, and that can't be told
+            socket.create_connection(to, 4).close()
+        return True
+    except (OSError, ValueError):
+        return False
+
+SPENT_FILE = os.path.join(RUN, "cant-go-on.json")     # when each AI last couldn't go on: their names and times, nothing else
+
+def spent():
+    try:
+        with open(SPENT_FILE) as f:
+            return {ai: float(at) for ai, at in json.load(f).items() if ai in AIS}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+def goes_on(well):
+    """Remembers that the AI in use can't go on, or that it can again."""
+    was = spent() if APP else {}
+    if not APP or (well and a.ai not in was):
+        return
+    was.pop(a.ai, None)
+    if not well:
+        was[a.ai] = time.time()
+    try:
+        with open(SPENT_FILE + "~", "w") as f:
+            json.dump(was, f)
+        plat.replace(SPENT_FILE + "~", SPENT_FILE)
+    except OSError:
+        pass
+
+def way_out():
+    """The AI in use can't go on, and asking again won't help. Another one that is set up here can. Not one that couldn't go
+    on either within the last hour: with two plans used up, they sent the person back and forth, and the third was never named."""
+    known = quiet_count[0]
+    def look():
+        was, now = spent(), time.time()
+        for ai in sorted(HAVE, key=lambda ai: was.get(ai, 0)):      # one that always could comes first, then the longest ago
+            if not used_here(ai):                    # and nobody asked for that
+                continue
+            if ai != a.ai and now - was.get(ai, 0) > 3600 and is_ready(ai) == "yes" and reaches(ai):
+                if known != quiet_count[0] or wishing[0]:       # "Stop.", or they have asked for another one by now
+                    return
+                log(event="way_out", ai=ai)
+                name = AIS[ai][0]
+                tell("To go on with %s, say: change the AI to %s." % (name, name))
+                return
+    if APP:
+        threading.Thread(target=look, daemon=True).start()
+
+# In an error that is said aloud: the plan is used up, or nobody is signed in with an account that may use it.
+NO_USE = re.compile(r"\b(?:limit|used up|quota|credits?|account|sign(?:ed)? in|log(?:ged)? ?in)\b", re.I)
+
+own_time = [0.0, 0.0]                                # until when it waits for the answer, and the longest that can become
+
+answers = [0]                                        # how many things have been said to questions
+
+def no_more_came(nonce, known):
+    """Half a sentence was the answer, and it stayed that way. A noise puts this off, it doesn't end it."""
+    c = confirm[0]
+    if c and c["nonce"] == nonce and answers[0] == known:
+        if talking.is_set() or time.time() - heard_at[0] < 2:
+            later(1, no_more_came, nonce, known)
+        else:
+            speak(c.get("hint") or "Say yes or no.", now=True)
+
+def more_time():
+    """They have said something, and it was no answer yet: it waits as long again. Not for good, there may be a television."""
+    own_time[0] = min(time.time() + CONFIRM_WAIT, own_time[1])
+
+def ask_person(question, word, to, over):
+    """A question of Wilco's own, asked and answered like those of the screen tool (vd.swift, askPerson): by voice or with the
+    pill's buttons, with the same doubts about a yes that nobody may have said. True, False, or None: they moved on. Whatever
+    else there is to say waits from now on: let_go() has to follow. `over`: is it still wanted?"""
+    c = {"nonce": "own-%d" % time.time_ns(), "question": question, "word": word, "own": True, "to": to,
+         "hint": "Say \u201cyes, %s\u201d or no." % word if YES_NAMED else "Say yes or no."}
+    def answer():
+        try:
+            with open(ANSWER_FILE) as f:
+                said = f.read().split()
+            return said[1] if len(said) == 2 and said[0] == c["nonce"] else ""
+        except OSError:
+            return ""
+    with keep_lock:
+        own_open[0] = True
+    until_silent(stop_count[0])                      # the time to answer begins with the question, not in the middle of a letter
+    wait = time.time() + CONFIRM_WAIT + 5            # the screen tool asks something right now: one question after the other
+    while os.path.exists(CONFIRM_FILE) and not over() and time.time() < wait:
+        time.sleep(0.05)
+    if over():
+        return None
+    clear_stop()                                     # Claude's program ended meanwhile: the stop button is for this question now
+    remove(ANSWER_FILE)
+    with open(CONFIRM_FILE + ".new", "w") as f:
+        json.dump(c, f)
+    plat.replace(CONFIRM_FILE + ".new", CONFIRM_FILE)
+    pill(json=json.dumps({"confirm": question, "nonce": c["nonce"], "hint": c["hint"]}))
+    asked, said = False, ""
+    own_time[:] = [time.time() + CONFIRM_WAIT, time.time() + 4 * CONFIRM_WAIT]
+    # An answer begun before the time ran out still counts. A noise that never ends doesn't keep the question open.
+    while not said and (time.time() < own_time[0] or (time.time() < own_time[0] + 15 and (talking.is_set() or time.time() - heard_at[0] < 2))):
+        time.sleep(0.05)
+        now = confirm[0]
+        asked = asked or (now is not None and now["nonce"] == c["nonce"])        # watch_stop has seen it, and asks it aloud
+        said = answer() or ("moved" if asked and (now is None or now["nonce"] != c["nonce"]) else "")
+        said = answer() or said                      # answered between the two looks
+    try:
+        with open(CONFIRM_FILE) as f:
+            still = json.load(f).get("nonce") == c["nonce"]
+    except (OSError, ValueError):
+        still = False
+    if still:                                        # else the screen tool has asked something meanwhile: that one stays
+        if confirm[0] and confirm[0]["nonce"] == c["nonce"]:
+            confirm[0] = None                        # answered on the pill. watch_stop would hush what is said next with it
+            hush()                                   # and it may still be reading the question
+        forget_question()
+        pill(json=json.dumps({"confirm": ""}))
+    return {"yes": True, "moved": None}.get(said, False)
+
+CONFIRM_WAIT = float(os.environ.get("VD_CONFIRM_S") or 25)
+changing = threading.Lock()                          # one question at a time
+wishes = [0]                                         # how many there were: only the newest counts
+wishing = [False]                                    # from the wish until it goes or stays: "stop" is for that, too
+leaving, leaving_to = [0.0], [""]                    # until then nothing that is said is handed on: the person has said yes, to this one
+naming = [0.0]                                       # until then the name alone is a wish: "Which one?" "Gemini."
+swapping = threading.Event()                         # the old one's program is being ended, and no other one of it starts
+swapped = [None]                                     # that program
+going = [None]                                       # it is gone. The name is left for the app unless this says that they want it back
+# A small yes or no right around the question is for the question, or for nobody. The old AI took it for the answer to something it had
+# asked before: "Shall I book the first one?" (23 Dec). So only one that was begun after this is handed on, or to_the_ai().
+yes_from = [0.0]
+NOT_READY = {"no": "Somebody has to sign in to %s first, so %s goes on. You can do that in Wilco's Settings.",
+             "": "I couldn't find out whether %s is ready, so %s goes on. Please try again in a minute."}
+
+def wish_for(to):
+    clear_stop(); busy_now()
+    agent_asked[0] = 0.0                             # what it had asked before is no longer what they answer
+    yes_from[0] = float("inf")
+    wishes[0] += 1
+    threading.Thread(target=change_ai, args=(to, stop_count[0], wishes[0]), daemon=True).start()
+
+def settle(mine):
+    until_silent(stop_count[0])
+    if wishes[0] == mine:
+        yes_from[0] = time.time() + 5
+
+def to_the_ai(began):
+    """The AI in use has asked something since the wish (wish_for forgets what it had asked before), and they began to talk
+    when that had been said. Half a second less: what the microphone keeps from just before a sound makes it look older."""
+    return not own_open[0] and (0 < agent_asked[0] < silent_from[0] < began + 0.5 if SPEAK else 0 < agent_asked[0] < began)
+
+def heard_out(over, most=6):
+    """What they are saying right now may take the yes back. A noise that never ends holds nothing up for long. False: it does."""
+    end, still = time.time() + most, 0
+    while still < 2 and not over() and time.time() < end:
+        being_heard = talking.is_set() or larynx_lock.locked() or bool(held) or not words.empty() or in_hand.is_set()
+        still = 0 if being_heard else still + 1
+        time.sleep(0.05)
+    return not over()
+
+def end_program(over):
+    """The old AI's program, gone in 4 s at the latest: one that hangs doesn't hear that it should end. In 2 s when they have
+    taken the change back, because then they wait for the next one. (gemini.py needs 1 s to end Google's program, if that hangs.)"""
+    p, began = claude, time.time()
+    swapped[0] = p
+    p.terminate()
+    while p.poll() is None and time.time() - began < (2 if over() else 4):
+        time.sleep(0.02)
+    if p.poll() is None:
+        p.kill()
+        p.wait(2)
+
+def change_ai(to, known, mine):
+    """`known`: how often the person had said stop when they asked for it. `mine`: which wish this is."""
+    def over():                                      # "Stop.", or they want another one by now
+        return stop_count[0] != known or wishes[0] != mine
+    with changing:
+        wishing[0] = True
+        try:
+            if over():                               # it waited for the one before it
+                return
+            if not to:
+                tell("Which one? Say: change the AI to %s." % ", or to ".join(AIS[ai][0] for ai in HAVE if ai != a.ai))
+                naming[0] = time.time() + 25
+                return
+            name, maker = AIS[to]
+            if to == a.ai:
+                tell(name + " does the thinking already.")
+                if APP:                              # another one was picked in Settings and still waits to be set up: not any more
+                    try:
+                        subprocess.run([APP, "--stay"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                    except (subprocess.SubprocessError, OSError):
+                        pass
+                return
+            if to not in HAVE:
+                tell("%s doesn't work in Wilco yet, so %s goes on." % (name, AI))
+                return
+            found = []
+            later(2.5, lambda: found or over() or tell("One moment."))         # a program's very first start can take long
+            new = not used_here(to)
+            found.append(is_ready(to, *["--look"] * new))
+            log(event="change_ai", ai=to, ready=found[0])
+            if over():                               # while it looked
+                return
+            if found[0] != "yes":
+                tell(NOT_READY.get(found[0], "%s isn't set up on this Mac yet, so %s goes on. You can do that in Wilco's Settings.") % (name, AI))
+                return
+            yes = ask_person("Change from %s to %s? What you say and what I see then go to %s." % (AI, name, maker), "change", to, over)
+            log(event="change_ai", ai=to, yes=yes)
+            if not yes:
+                naming[0] = time.time() + 10 if yes is False else 0.0          # "No." ... "ChatGPT."
+                time.sleep(0.2)
+                if not over() and yes is False:      # "Stop." is a no, too, and has its own word
+                    tell("Okay, %s goes on." % AI, now=True)
+                return
+            if new:                                  # they want it, so now Google may be asked whether it lets the account in
+                later(2.5, lambda: len(found) > 1 or over() or tell("One moment."))
+                found.append(is_ready(to))
+                log(event="change_ai", ai=to, ready=found[1])
+                if over():
+                    return
+                if found[1] != "yes":
+                    tell(NOT_READY.get(found[1], "%s isn't set up on this Mac yet, so %s goes on. You can do that in Wilco's Settings.") % (name, AI))
+                    return
+            leaving_to[0], leaving[0] = to, float("inf")
+            hush()
+            with open(WISH_FILE + "~", "w") as f:    # a full disk shows here, before anything has been stopped for it
+                f.write(to)
+            halted = busy.is_set() and time.time()
+            if halted:                               # its hands stop between two steps, with no key or button left down
+                halt("another AI")
+            # What it has answered meanwhile is said before it goes, or nobody would know what it did.
+            if let_go(answers_only=True) and not until_silent(known):
+                return
+            time.sleep(max(0, halted + 0.5 - time.time()) if halted else 0)
+            if not heard_out(over):
+                return
+            # Its program ends while "No, wait!", the stop key and the button still count. Then it is started again.
+            swapping.set()
+            end_program(over)
+            log(event="change_ai", ai=to, ended=True)
+            if not heard_out(over):
+                return
+            going[0] = over
+            out("(changing to " + AIS[to][0] + ")")
+            finish()
+        except Exception as e:                       # never silence after a yes
+            log(event="error", where="change_ai", why=repr(e)[:300])
+            tell("I couldn't change to another AI, so " + AI + " goes on.", now=True)
+        finally:
+            wishing[0] = False; leaving[0] = 0.0; going[0] = None; swapping.clear()
+            remove(WISH_FILE + "~")
+            let_go()
+            if not over():
+                pill_busy() if busy.is_set() else pill_idle()          # it said "Hearing you"
+            threading.Thread(target=settle, args=(mine,), daemon=True).start()
 
 # ---- instant commands: the screen tool's own fence, with no AI turn
 SCREEN = json.load(open(a.mcp_config))["mcpServers"]["screen"] if os.path.exists(a.mcp_config) else {}
@@ -2148,24 +2795,49 @@ def watch_slow():
             log(event="slow_notice", quiet_s=round(quiet, 1))
             speak("The AI is slow to answer right now. I'm still waiting for it. Say stop if you don't want to wait.")
 
+hand_lock, handed = threading.Lock(), threading.Event()
+
 def finish(code=0):
+    """It ends, whatever goes wrong on the way: one that stays, without ears, is a Wilco that nobody can call."""
     ending.set()
-    forget_stop()
-    stop_ears()
-    for p in (larynx, claude):
+    codes = [code]
+    def end_programs():
+        for p in (claude, larynx):
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    def hands_off():                             # they are told to stop: that stands until the agent's program is gone
         try:
-            p.terminate()
-        except Exception:
-            pass
-    for f in os.listdir(SPOOL):
-        if f.endswith(".wav"):
-            os.remove(os.path.join(SPOOL, f))
-    forget_question()                            # its program may have been ended while it asked
-    pill(quit="")
-    if code == 0:
-        keep_state(gone=True)
-    forget_heard()
-    os._exit(code)
+            claude.wait(4 if busy.is_set() else 2)
+        except subprocess.TimeoutExpired:        # it hangs while it ends. Nobody would ever end it
+            claude.kill()
+    def hand_over():
+        """Another AI: its name is left for the app. The very last thing, because the stop key and the button still take the yes
+        back. Then, or when the name can't be left, it ends as after a crash: the app starts it again, with the AI it had."""
+        with hand_lock:
+            if codes[0] or going[0] is None or handed.is_set():
+                return
+            codes[0] = 1
+            if not going[0]() and not button_pressed():
+                plat.replace(WISH_FILE + "~", WISH_FILE)
+                handed.set(); codes[0] = 0
+    def empty_spool():
+        for f in os.listdir(SPOOL):
+            if f.endswith(".wav"):
+                remove(os.path.join(SPOOL, f))
+    try:
+        # The sound goes first: the app gives this three seconds, and one that hangs may take them all. The question goes with it:
+        # its program may have been ended while it asked.
+        for step in (end_programs, stop_ears, empty_spool, hands_off, empty_spool, forget_question, lambda: pill(quit=""), hand_over, forget_stop,
+                     # "Yes. Stop listening.": the other one starts, and doesn't listen
+                     lambda: codes[0] == 0 and (listening.is_set() or not handed.is_set()) and keep_state(gone=True), forget_heard):
+            try:
+                step()
+            except Exception as e:
+                log(event="error", where="finish", why=repr(e)[:300])
+    finally:
+        os._exit(codes[0])
 
 def forget_heard():
     """The app deletes "Show what it heard" when it quits. After a force quit or a crash nobody would."""
@@ -2194,6 +2866,7 @@ if not ready or ready.get("event") != "ready":
     finish(1)                                    # not what anybody asked for: the app tries again
 forget_stop()                                    # left by a Wilco that ended before it could tidy up: the app gives every
 forget_question()                                # one the same id, and an old question must not be asked again
+remove(WISH_FILE); remove(WISH_FILE and WISH_FILE + "~")
 for target in (read_claude, handle_words, watch_stop, watch_sleep, watch_ears, watch_slow, watch_line):
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
