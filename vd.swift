@@ -1053,6 +1053,7 @@ final class Session {
                 if name == "drop", needsPerson(hit.label), let why = askOrRefuse("Drop onto \u{201C}\(clip(hit.label, 40))\u{201D}", at: screenCenter(hit.el), label: hit.label) { return (why, false) }
             }
         }
+        guard questionAnswered() else { return ("nothing was dragged: the person said stop. Do nothing more; reply with just: Stopped.", false) }
         wake(pid)
         guard frontAt(a) else { return ("another window is on top of that spot and \(appName) could not be brought forward; nothing was dragged", false) }
         let src = CGEventSource(stateID: .hidSystemState)
@@ -1191,6 +1192,7 @@ final class Session {
         return false
     }
     func frontAt(_ at: CGPoint) -> Bool {
+        _ = questionAnswered()                     // a click waits for that: what is in front counts after it, not before
         func owner() -> pid_t? {
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
             for w in list where (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 {
@@ -1208,6 +1210,8 @@ final class Session {
         return false
     }
     func mouse(_ at: CGPoint, right: Bool, clicks: Int) {
+        let asks = !confirmFile.isEmpty && FileManager.default.fileExists(atPath: confirmFile)
+        guard questionAnswered(), !asks || frontAt(at) else { return }      // it had to wait: something else may be there now
         let src = CGEventSource(stateID: .hidSystemState)
         let (dn, up): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -1732,6 +1736,8 @@ func riskyWord(_ s: String) -> String {
 }
 func askHint(_ word: String) -> String { yesNamed && !word.isEmpty ? "Say \u{201C}yes, \(word)\u{201D} or no." : "Say yes or no." }
 func askPerson(_ question: String, at: [Double]?) -> Answer {
+    // One question after the other: with a new one put over Wilco's own (questionAnswered), the "yes" to that one was for this.
+    guard questionAnswered() else { return .stopped }
     let nonce = UUID().uuidString, fm = FileManager.default, word = riskyWord(question)
     try? fm.removeItem(atPath: answerFile)
     guard let data = try? JSONSerialization.data(withJSONObject: ["nonce": nonce, "question": question, "word": word, "hint": askHint(word)]),
@@ -1749,6 +1755,15 @@ func askPerson(_ question: String, at: [Double]?) -> Answer {
         usleep(50_000)
     }
     return .timeout
+}
+/// hear.py has a question of its own (change_ai), and the agent's work goes on while it waits. Yes and No are on the screen
+/// then, for a person: a real click of the agent's could land on them, so it waits until they are gone. False: it was stopped.
+func questionAnswered() -> Bool {
+    let fm = FileManager.default, end = Date().addingTimeInterval(confirmWait + 5)
+    guard !confirmFile.isEmpty, fm.fileExists(atPath: confirmFile) else { return true }
+    while fm.fileExists(atPath: confirmFile) && !stopped() && Date() < end { usleep(50_000) }
+    usleep(300_000)                                // the pill hears of it a moment later
+    return !stopped()
 }
 let textScale = CGFloat(ProcessInfo.processInfo.environment["VD_TEXT_SCALE"].flatMap { Double($0) } ?? 1)
 
@@ -1884,7 +1899,7 @@ final class ChoiceButton: NSView {
 /// more than one step lists them under the pill and ticks each one off.
 final class Overlay: NSObject, NSApplicationDelegate {
     var panel: NSPanel!, pointer: NSPanel!, near: NSPanel!, stopPanel: NSPanel!, confirmPanel: NSPanel!
-    var confirmNonce = ""
+    var confirmNonce = ""                                 // a question waits: its words, Yes and No stay as they are, whatever else goes on
     let mark = MarkView()
     var stopLocal = NSRect.zero
     var badge: NSView!, badgeContent: NSView!, glowPanel: NSPanel?, glow: EdgeGlow?, glowMood = ""
@@ -1993,6 +2008,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     }
     func stopPressed() {
         if !confirmNonce.isEmpty { confirmNonce = ""; confirmPanel.orderOut(nil) }
+        laterAnswer = nil                                             // nobody wants to hear it any more
         if !stopFile.isEmpty { FileManager.default.createFile(atPath: stopFile, contents: Data("button".utf8)) }
         state = "ready"; statusText = "Stopped"; title = ""
         for i in stepList.indices where stepList[i].1 == "now" { stepList[i].1 = "fail" }
@@ -2116,7 +2132,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
             pulse.fromValue = 7; pulse.toValue = 3; pulse.duration = 0.25
             ring.add(pulse, forKey: "press")
         }
-        if nearText != "" { layoutNear(p) }
+        if nearText != "" && confirmNonce.isEmpty { layoutNear(p) }
         // Never cover the thing being worked on: when the pointer goes under the pill or its step list, they fade.
         var cover = NSRect.null             // not .zero: a union with .zero stretches the box to the screen's corner
         for v in [pill, list, badge] where v != nil && !(v!.isHidden) && v!.frame.width > 0 { cover = cover.union(v!.convert(v!.bounds, to: nil).offsetBy(dx: panel.frame.minX, dy: panel.frame.minY)) }
@@ -2166,14 +2182,18 @@ final class Overlay: NSObject, NSApplicationDelegate {
                                  userInfo: [.announcement: t, .priority: NSAccessibilityPriorityLevel.high.rawValue])
             return
         }
+        if (m["status"] as? String) == "Stopped" { laterAnswer = nil }
         if let q = m["confirm"] as? String {
             if q.isEmpty {
                 confirmNonce = ""; confirmPanel.orderOut(nil)
                 if !nearIsTyping { nearText = ""; showNear(false) }
                 if state == "busy" { title = savedTitle.isEmpty ? title : savedTitle }
-                savedTitle = ""; draw(); return
+                savedTitle = ""
+                if let a = laterAnswer { laterAnswer = nil; show(answer: a) }
+                draw(); return
             }
             confirmNonce = m["nonce"] as? String ?? ""
+            hide?.cancel(); answerText = ""                               // the answer before it goes now, not in the middle of the question
             nearText = q + "\n" + ((m["hint"] as? String) ?? "Say yes or no."); nearIsTyping = false
             layoutNear(lastPoint ?? at ?? CGPoint(x: 400, y: 400)); showNear(true); pointerHide?.cancel()
             placeConfirm(); confirmPanel.orderFrontRegardless()
@@ -2186,10 +2206,12 @@ final class Overlay: NSObject, NSApplicationDelegate {
             mark.level(CGFloat(min(1, max(0, (20 * log10(max(l, 1e-5)) + 52) / 40)))); return
         }
         if m["reset"] != nil {                       // a new request: a fresh step list, nothing left beside the pointer
-            stepList = []; nearText = ""; showNear(false); taskStart = Date()
+            stepList = []; taskStart = Date()
+            if confirmNonce.isEmpty { nearText = ""; showNear(false) }
+            laterAnswer = nil
         }
         if let a = m["point"] as? [Double], let p = cocoa(a) {
-            if let typed = m["typing"] as? String, !typed.isEmpty { nearText = clip(typed, 160); nearIsTyping = true; layoutNear(p); showNear(true) }
+            if confirmNonce.isEmpty, let typed = m["typing"] as? String, !typed.isEmpty { nearText = clip(typed, 160); nearIsTyping = true; layoutNear(p); showNear(true) }
             else if nearIsTyping { nearText = ""; showNear(false) }
             point(p, press: (m["press"] as? Bool) ?? true); return
         }
@@ -2210,25 +2232,29 @@ final class Overlay: NSObject, NSApplicationDelegate {
                 endPointer()
             }
         } else if let t = m["status"] as? String { statusText = t }
-        if let a = m["answer"] as? String {
-            answerText = a
-            hide?.cancel()
-            // An answer or question goes beside the pointer when the pointer worked on this request; otherwise under
-            // the pill. It stays a while, longer for more words.
-            let beside = !a.isEmpty && lastPoint != nil && lastPointAt > taskStart && Date().timeIntervalSince(lastPointAt) < 30
-            if beside, let p = lastPoint { nearText = a; nearIsTyping = false; layoutNear(p); showNear(true); pointerHide?.cancel() }
-            if !a.isEmpty {
-                let words = Double(a.split(separator: " ").count)
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.answerText = ""; if !self.nearIsTyping { self.nearText = ""; self.showNear(false) }
-                    self.endPointer(after: 0); self.draw()
-                }
-                hide = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + max(6, min(25, 3 + words * 0.45)), execute: work)
-            }
-        }
+        // While a question waits, an answer waits too: "I found three flights. Shall I book the first one?" with the Yes and No
+        // of "Change from Claude to Gemini?" beside it (23 Dec).
+        if let a = m["answer"] as? String { if a.isEmpty || confirmNonce.isEmpty { show(answer: a) } else { laterAnswer = a } }
         draw()
+    }
+    var laterAnswer: String?
+    func show(answer a: String) {
+        answerText = a
+        hide?.cancel()
+        // An answer or question goes beside the pointer when the pointer worked on this request; otherwise under
+        // the pill. It stays a while, longer for more words.
+        let beside = !a.isEmpty && lastPoint != nil && lastPointAt > taskStart && Date().timeIntervalSince(lastPointAt) < 30
+        if beside, let p = lastPoint { nearText = a; nearIsTyping = false; layoutNear(p); showNear(true); pointerHide?.cancel() }
+        if !a.isEmpty {
+            let words = Double(a.split(separator: " ").count)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.answerText = ""; if !self.nearIsTyping { self.nearText = ""; self.showNear(false) }
+                self.endPointer(after: 0); self.draw()
+            }
+            hide = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(6, min(25, 3 + words * 0.45)), execute: work)
+        }
     }
     func draw() {
         let screen = NSScreen.screens.first(where: { at != nil && $0.frame.contains(at!) }) ?? NSScreen.screens.first!
