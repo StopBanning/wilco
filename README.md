@@ -55,6 +55,11 @@ or reply where you found it.
   asleep when the talk in the room isn't for it, and wakes when you say its name. Enter, or any switch that sends
   Enter, also wakes it.
 - **Simple things at once:** sums, new tabs, searches and scrolling run on your Mac in under a second, with no model.
+- **Your own commands:** say "New command." Wilco asks for the words, then for what to do when it hears them, and says
+  back what it kept. Or say it in one go: "When I say lights out, pause the music and close every window." From then on
+  "Lights out." is enough. "What are my commands?", "Change the command lights out." and "Forget lights out." work, too,
+  and **Settings…** has them as a list. Before anything is sent, bought or deleted, Wilco still asks, and an own command is
+  never the yes to that.
 
 A small pill at the top of the screen shows what Wilco heard, what it is doing, and its answer, which is also read
 aloud.
@@ -160,7 +165,8 @@ that happens, and when Google says it renews. Nobody has tried Google's free pla
   the pill. What it had begun stays stopped, also when you ask for something else right away. While it works, "wait" and
   "hold on" stop it too.
 - **Esc stays yours:** macOS lends Wilco that one key only while it works, asks or talks. The rest of the time it goes to
-  your apps as always. For a switch, or a keyboard with a spare key, choose F13 in Settings, or no key at all.
+  your apps as always. For a switch, or if another key is easier to reach, choose
+  that key in Settings (a letter needs Control, Option or Command with it), or no key at all.
 - **While it talks, it can't hear you:** its microphone is off, so that it doesn't answer itself. Esc and the stop button
   cut it short.
 - **Nothing done late after an outage:** when your AI can't be reached, because the internet or the company's service is
@@ -187,6 +193,9 @@ that happens, and when Google says it renews. Nobody has tried Google's free pla
 - **No account, no analytics.** There is no Wilco server. A log of each request stays on your Mac: when, how long and what
   kind of step, never what was said (`VD_NO_LOG=1` turns it off). "Show what it heard" in Wilco's menu holds the last 200
   lines, only while Wilco is open.
+- **Your own commands** are kept on your Mac, in `commands.json` in Wilco's own folder
+  (`~/Library/Application Support/Wilco`): the words, and what they stand for. When you say one, what it stands for goes to
+  the AI like any other request.
 - **Up to 0.1.9 more was kept.** Wilco sent none of those files anywhere (a Time Machine backup can hold older copies).
   Wilco's log held the words, too; the first time 0.1.10 listens, it takes them out. Claude Code kept every talk, with a
   picture of each window Wilco looked at, in `~/.claude/projects/-`, and the text of windows where a step didn't work in
@@ -205,8 +214,8 @@ shorter, so you wait less before you can speak again.
 
 ## Settings
 
-**Settings…** in the menu changes which apps Wilco may use, how it asks before acting, the key that stops it, the AI
-and its model, its name and voice, how patiently it listens, and the pill's look.
+**Settings…** in the menu changes which apps Wilco may use, how it asks before acting, your own commands, the key that
+stops it, the AI and its model, its name and voice, how patiently it listens, and the pill's look.
 
 <p align="center"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
@@ -283,6 +292,7 @@ noise from machines (a ventilator, an oxygen machine, a CPAP, fans, a dishwasher
 | `hear.py` | Turns each piece into text, wakes and sleeps, asks for your yes, and sends requests to the AI (Claude Code, unless you picked another). |
 | `gemini.py`, `as_claude.py` | Let Google's own program do the work in Claude Code's place, with only Wilco's tools. |
 | `wake.py` | Hears its name at the start of what you say, by sound, for any name. |
+| `commands.py` | A person's own commands: makes them by voice, and knows what their words stand for. |
 | `instant.py` | Runs simple requests itself, with no model, in under a second. |
 | `vd.swift` | The eyes and hands: a small tool server the AI uses to look at an app and act in it. It also draws the pill. |
 | `prompt.txt` | Wilco's instructions to the AI. |
