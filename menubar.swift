@@ -676,6 +676,136 @@ struct SetupView: View {
 }
 
 // ---------------------------------------------------------------- the Settings window
+// ---------------------------------------------------------------- the person's own commands and keys
+/// What they say, and what it stands for. commands.py reads the same file, and writes it when a command is made by voice.
+final class OwnCommands: ObservableObject {
+    struct Row: Identifiable, Equatable {
+        let id = UUID()
+        var fields: [String: String] = [:]
+        var say: String { get { fields["say"] ?? "" } set { fields["say"] = newValue } }
+        var what: String { get { fields["do"] ?? "" } set { fields["do"] = newValue } }
+        var whole: Bool { ![say, what].contains { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
+    }
+    @Published var rows: [Row] = []
+    private let file = home + "/commands.json"
+    private var seen: Date?
+    private var written: [[String: String]] = []
+    /// Words Wilco has a use for itself (hear.py's needed() knows all of them): a command by such a name would never run.
+    static let taken: Set<String> = ["yes", "yeah", "yep", "yup", "ok", "okay", "sure", "sure thing", "confirm", "correct", "that's right", "do it", "go ahead", "go for it",
+                                     "press it", "yes please", "yes do it", "yes go ahead", "yes okay", "yes confirm", "yes press it", "yes yes",
+                                     "no", "nope", "nah", "never", "not now", "don't", "stop", "stop it", "cancel", "wait", "hold on", "hang on", "never mind", "nevermind", "forget it",
+                                     "abort", "go to sleep", "stop listening", "new command", "change the ai", "switch the ai", "use another ai"]
+
+    init() { look() }
+
+    /// Made by voice while the window is open: it shows up here, and what is half typed stays.
+    func look() {
+        let now = (try? fm.attributesOfItem(atPath: file))?[.modificationDate] as? Date
+        guard now != seen else { return }
+        seen = now
+        let read = fm.contents(atPath: file).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]]
+        guard let raw = now == nil ? [] : read else { return }               // it can't be read: what was there stays
+        written = raw.map { $0.compactMapValues { $0 as? String } }.filter { $0["say"] != nil && $0["do"] != nil }
+        guard written != rows.filter(\.whole).map(\.fields) else { return }
+        rows = written.map { fields in rows.first { $0.fields == fields } ?? Row(fields: fields) } + rows.filter { !$0.whole }
+    }
+    func save() {
+        let whole = rows.filter(\.whole).map(\.fields)
+        guard whole != written, let data = try? JSONSerialization.data(withJSONObject: whole, options: [.prettyPrinted, .withoutEscapingSlashes]) else { return }
+        try? fm.createDirectory(atPath: home, withIntermediateDirectories: true)
+        guard (try? data.write(to: URL(fileURLWithPath: file), options: .atomic)) != nil else { return }
+        written = whole
+        seen = (try? fm.attributesOfItem(atPath: file))?[.modificationDate] as? Date
+    }
+}
+
+struct OwnCommandsSection: View {
+    @ObservedObject var own: OwnCommands
+
+    var body: some View {
+        Section("Your own commands") {
+            ForEach($own.rows) { $row in
+                HStack(spacing: 8) {
+                    TextField("When I say", text: $row.say, prompt: Text("Lights out")).frame(width: 150)
+                    Image(systemName: "arrow.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Wilco does", text: $row.what, prompt: Text("Pause the music and close every window"))
+                    Button { own.rows.removeAll { $0.id == row.id } } label: { Image(systemName: "minus.circle.fill") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary).help("Remove this command")
+                        .accessibilityLabel("Remove the command \(row.say)")
+                }
+                .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
+                if OwnCommands.taken.contains(row.say.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .!?,"))) {
+                    Text("Wilco needs \u{201C}\(row.say)\u{201D} itself. Please choose other words.").font(.footnote).foregroundStyle(.orange)
+                }
+            }
+            Button("Add a command") { own.rows.append(OwnCommands.Row()) }
+            Text("Say the words on the left, and Wilco does what is on the right. You can make one by voice, too: say \u{201C}New command.\u{201D} Before anything is sent, bought or deleted, Wilco still asks you.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .onChange(of: own.rows) { _, _ in own.save() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in own.look() }
+    }
+}
+
+/// A key of their own: press the button, then the key, or let the switch press it. Only this window hears it.
+final class KeyCatcher: ObservableObject {
+    @Published var catching = false
+    @Published var hint = ""
+    private var monitor: Any?
+    static let names: [UInt16: String] = [53: "Esc", 36: "Return", 48: "Tab", 49: "Space", 51: "Delete", 117: "Forward Delete", 76: "Enter", 115: "Home", 119: "End",
+        116: "Page Up", 121: "Page Down", 123: "\u{2190}", 124: "\u{2192}", 125: "\u{2193}", 126: "\u{2191}", 122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
+        98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15", 106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20"]
+
+    func start(_ got: @escaping (_ key: String, _ name: String) -> Void) {
+        stop(); catching = true; hint = ""
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let mods: [(NSEvent.ModifierFlags, String, String)] = [(.control, "ctrl", "\u{2303}"), (.option, "option", "\u{2325}"), (.shift, "shift", "\u{21E7}"), (.command, "cmd", "\u{2318}")]
+            let held = mods.filter { event.modifierFlags.contains($0.0) }
+            let special = KeyCatcher.names[event.keyCode]
+            // A letter alone would stop Wilco whenever somebody types it.
+            if special == nil, !held.contains(where: { $0.1 != "shift" }) {
+                self.hint = "A letter needs \u{2303}, \u{2325} or \u{2318} with it."
+                return nil
+            }
+            let name = special ?? (event.charactersIgnoringModifiers ?? "?").uppercased()
+            self.stop()
+            got((held.map(\.1) + ["#\(event.keyCode)"]).joined(separator: "+"), held.map(\.2).joined() + name)
+            return nil
+        }
+    }
+    func stop() {
+        monitor.map(NSEvent.removeMonitor); monitor = nil; catching = false
+    }
+}
+
+struct StoppingSection: View {
+    @AppStorage("stopKey") var stopKey = ""
+    @AppStorage("stopKeyName") var stopKeyName = ""
+    @ObservedObject var catcher: KeyCatcher
+
+    var body: some View {
+        Section("Stopping") {
+            Picker("Key that stops it", selection: Binding(get: { stopKey }, set: { pick in
+                if pick == "?" { catcher.start { key, name in stopKeyName = name; stopKey = ["#53": "", "#105": "f13"][key] ?? key } } else { catcher.stop(); stopKey = pick }
+            })) {
+                Text("Esc").tag(""); Text("F13, for a switch or a spare key").tag("f13")
+                if !["", "f13", "off"].contains(stopKey) { Text(stopKeyName.isEmpty ? stopKey : stopKeyName).tag(stopKey) }
+                Text("Another key\u{2026}").tag("?"); Text("No key").tag("off")
+            }
+            if catcher.catching {
+                HStack {
+                    Text(catcher.hint.isEmpty ? "Press the key now, or let your switch press it." : catcher.hint)
+                    Spacer()
+                    Button("Cancel") { catcher.stop() }
+                }
+            }
+            Text("It works while Wilco is busy, asking or talking. The rest of the time the key does what it always does. You can also say \u{201C}stop\u{201D}, or press the button on the pill.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct SettingsView: View {
     @AppStorage("anyApp") var anyApp = true
     @AppStorage("ai") var aiNow = "claude"
@@ -700,6 +830,8 @@ struct SettingsView: View {
     @AppStorage("confirmS") var confirmS = "25"
     @AppStorage("stopKey") var stopKey = ""
     let voices: [String]
+    @ObservedObject var own: OwnCommands
+    @ObservedObject var catcher: KeyCatcher
     var pick: (String) -> Void = { _ in }         // another AI
     var setUp: () -> Void = {}
     let changed: () -> Void
@@ -770,13 +902,8 @@ struct SettingsView: View {
                     Text("Turns off after 20 minutes").tag("20")
                 }
             }
-            Section("Stopping") {
-                Picker("Key that stops it", selection: $stopKey) {
-                    Text("Esc").tag(""); Text("F13, for a switch or a spare key").tag("f13"); Text("No key").tag("off")
-                }
-                Text("It works while Wilco is busy, asking or talking. The rest of the time the key does what it always does. You can also say \u{201C}stop\u{201D}, or press the button on the pill.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
+            OwnCommandsSection(own: own)
+            StoppingSection(catcher: catcher)
             Section("Look and sound") {
                 Picker("The pill", selection: $theme) { Text("Glass").tag("glass"); Text("White").tag("white"); Text("Black").tag("black") }
                 Picker("Text size", selection: $textScale) { Text("Normal").tag("1"); Text("Larger").tag("1.4"); Text("Largest").tag("1.8") }
@@ -1202,12 +1329,15 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if nextAI != nil { welcome() } else if ai.id != before { settingsChanged() }
     }
     var settingsWindow: NSWindow?
+    let own = OwnCommands(), keyCatcher = KeyCatcher()
     @objc func showSettings() {
         if settingsWindow == nil {
             let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(
-                voices: goodVoices(), pick: { [weak self] in self?.pick($0) }, setUp: { [weak self] in self?.welcome() }) { [weak self] in
+                voices: goodVoices(), own: own, catcher: keyCatcher, pick: { [weak self] in self?.pick($0) }, setUp: { [weak self] in self?.welcome() }) { [weak self] in
                 self?.settingsChanged()
             }))
+            // Closed while it waits for a key: the next key pressed in another window of Wilco's is not that one.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in self?.keyCatcher.stop() }
             w.title = "Wilco Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
             settingsWindow = w
         }
@@ -1399,8 +1529,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/" + file))
     }
     // The pictures show Wilco as it comes, not this Mac's own choices.
-    UserDefaults.standard.setVolatileDomain(["anyApp": true, "ai": "claude", "aiNext": "", "model": "sonnet", "voice": "", "rate": "", "name": "",
-                                             "theme": "glass", "textScale": "1"], forName: UserDefaults.argumentDomain)
+    let asItComes: [String: Any] = ["anyApp": true, "ai": "claude", "aiNext": "", "model": "sonnet", "voice": "", "rate": "", "name": "",
+                                    "theme": "glass", "textScale": "1", "stopKey": ""]
+    UserDefaults.standard.setVolatileDomain(asItComes, forName: UserDefaults.argumentDomain)
     let setup = Setup(); setup.timer?.invalidate()
     // A first run part of the way through: Apple's tools and the microphone done, Claude Code installing.
     for (k, st) in setup.steps.enumerated() {
@@ -1412,7 +1543,11 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     setup.walking = true
     for dark in [false, true] {
         shoot(SetupView(setup: setup) {}, title: "Wilco", dark: dark, file: "setup-\(dark ? "dark" : "light").png")
-        shoot(SettingsView(voices: goodVoices()) {}.frame(height: 540, alignment: .top).clipped(), title: "Wilco Settings", dark: dark, file: "settings-\(dark ? "dark" : "light").png")
+        shoot(SettingsView(voices: goodVoices(), own: OwnCommands(), catcher: KeyCatcher()) {}.frame(height: 540, alignment: .top).clipped(), title: "Wilco Settings", dark: dark, file: "settings-\(dark ? "dark" : "light").png")
+        UserDefaults.standard.setVolatileDomain(asItComes.merging(["stopKey": "ctrl+option+#1", "stopKeyName": "\u{2303}\u{2325}S"]) { $1 }, forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(asItComes, forName: UserDefaults.argumentDomain) }
+        shoot(Form { OwnCommandsSection(own: OwnCommands()); StoppingSection(catcher: KeyCatcher()) }.formStyle(.grouped).frame(width: 640).fixedSize(horizontal: false, vertical: true),
+              title: "Wilco Settings", dark: dark, file: "own-commands-\(dark ? "dark" : "light").png")
     }
     exit(0)
 }

@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Python would leave a __pycache__ next to these files, which is inside Wilco.app: one run and the app's signature no
 # longer matched what is in it (every version up to 0.1.7).
 sys.dont_write_bytecode = True
+import commands
 import instant
 import plat
 import wake as wakeword
@@ -355,7 +356,11 @@ def fluent(ws):
                 break
     return ws
 
-def stop_phrase(text):
+def plain_words(text):
+    """A sentence as words: small letters, without ums, without the name."""
+    return nameless(fluent(re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower().replace("\u2019", "'"))))
+
+def stop_said(text):
     """"stop" when that is all it says, "wait" for the ones that only count while it works, "" for anything else."""
     ws = re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower().replace("\u2019", "'"))
     if not 0 < len(ws) <= 14:
@@ -364,6 +369,10 @@ def stop_phrase(text):
     ws = [w for w, then in zip(ws, ws[1:] + [""]) if not (len(w) < 4 and w != then and then.startswith(w))]
     said = " ".join(nameless(ws))
     return "stop" if STOP_SAID.fullmatch(said) else "wait" if STOP_HOLD.fullmatch(said) else ""
+
+def stop_phrase(text):
+    """The same, and their own word for it counts, too."""
+    return stop_said(mine.find(text) or text)
 
 def means_stop(text):
     """Said or typed now, it stops what is going on."""
@@ -419,6 +428,7 @@ def stop_now(why, say="Stopped."):
         except queue.Empty:
             break
     was_busy = busy.is_set()
+    making[0] = None
     if claude is not None and was_busy:
         interrupt()
     confirm[0] = None                       # stopping answers the question; closing it must not hush "Stopped."
@@ -727,6 +737,7 @@ def arm_stop_key():
 CONFIRM_FILE = os.path.join(plat.run_dir(), "vd-confirm-" + a.overlay_id) if a.overlay_id else None
 ANSWER_FILE = os.path.join(plat.run_dir(), "vd-answer-" + a.overlay_id) if a.overlay_id else None
 confirm = [None]                     # the question waiting for an answer: {"nonce", "question"}
+making = [None]                      # a new command: (what it has asked for: "say", "do" or "sure", the words, what to do, when, the question)
 YES = {"yes", "yeah", "yep", "yup", "yes please", "yes do it", "yes go ahead", "do it", "go ahead", "go for it", "sure",
        "okay", "ok", "yes okay", "confirm", "yes confirm", "press it", "yes press it", "correct", "that's right", "sure thing",
        "yes yes"}
@@ -773,7 +784,7 @@ def yes_or_no(text, word="", question="", so_far=False, named=False):
     """The answer: "yes", "no", "again" (they didn't get the question), "wait" (they think about it), "moved" (it is about
     something else, so it is a new request), or None: not clear, so Wilco asks for a yes or no once more. `so_far`: the
     person may not be done, so a no counts only when nothing follows it yet. `named`: it does name the action."""
-    if stop_phrase(text):                       # "Please stop.", "Okay, stop.", "Hold on.": it asked again after these (22 Dec)
+    if stop_said(text):                         # "Please stop.", "Okay, stop.", "Hold on.": it asked again after these (22 Dec)
         return "no"
     text = text.lower().replace("\u2019", "'")
     ws = re.sub(r"[^\w' ]", " ", text).split()
@@ -1473,13 +1484,18 @@ def choppy(text):
 WHOLE = re.compile(r"(?:undo|redo|pause)(?: it| that)?|zoom (?:in|out)|bigger|smaller|close (?:it|that)"
                    r"|submit(?: it| that)?|(?:next|previous) page|(?:press|hit) (?:enter|return)|select all", re.I)
 def whole_command(text):
-    return WHOLE.fullmatch(text.strip(" .!?,")) is not None
+    return WHOLE.fullmatch(text.strip(" .!?,")) is not None or mine.find(text) is not None
 
 agent_asked = [0.0]           # when the agent last ended what it said with a question
 
+def tells_what():
+    """They are saying what a new command does. It may be long, and "Pause the music" ... "and close every window." must
+    not be cut in two: it waits as after an unfinished sentence."""
+    return making[0] is not None and making[0][0] == "do"
+
 def sure_done(text):
     """Finished, and long enough (or a known instant command) that more is unlikely to follow."""
-    if choppy(text) or names_a_field(text) or names_no_ai(text):
+    if choppy(text) or names_a_field(text) or names_no_ai(text) or tells_what():
         return False
     # Just after the agent asked something, a short answer is the whole answer: "Yes.", "Do it.", "The second one."
     if time.time() - agent_asked[0] < 60 and text.rstrip()[-1:] in ".!?" and not FILLER.match(text):
@@ -1507,7 +1523,7 @@ def _arm_held_timer():
     # A reply of one or two words with an end mark ("No.", "Do it.") is short, not cut off: the grace, not the
     # 2 s wait (18 Dec: those words are on the unfinished and opener lists, which are for longer sentences).
     short_reply = word_count(joined) <= 2 and joined.rstrip()[-1:] in ".!?" and not names_a_field(joined)
-    done = finished(joined) or short_reply or whole_command(joined)
+    done = not tells_what() and (finished(joined) or short_reply or whole_command(joined))
     wait = 0.0 if sure_done(joined) else GRACE if done and not choppy(joined) else PATIENCE
     held_due[0], held_moment[0] = time.monotonic() + wait, False
     _start_held_timer(wait)
@@ -1842,6 +1858,110 @@ def ends_listening(text):
     """"Stop listening, please.", "Wilco, stop listening." """
     return LISTEN_OFF.fullmatch(" ".join(nameless(fluent(re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower()))))) is not None
 
+# ---- the person's own commands (commands.py): "New command.", the words, what to do. Wilco asks for one thing at a time, for
+# people who speak slowly, and says back what it heard. Nothing of this talk reaches the AI.
+OWN_WAIT = float(os.environ.get("VD_OWN_WAIT", "60"))
+OWN_ASKS = {"say": "Say the words for it", "do": "Say what I should do", "sure": "Remember that?"}
+JUST_STOP = re.compile(r"(?:please )?stop(?: please)?")
+
+def needed(text):
+    """Words Wilco has a use for itself: they can't stand for anything else."""
+    ws = plain_words(text)
+    return (not ws or FILLER.match(text) is not None or stop_said(text) != "" or yes_or_no(text, so_far=True) in ("yes", "no", "wait", "again")
+            or ends_listening(text) or " ".join(ws) in HANG_UP or commands.new(ws) or commands.which(ws)
+            or (bool(APP) and wants_ai(text) is not None))         # "Change the AI to Gemini." is the way out when the AI in use can't go on
+
+mine = commands.Commands(os.path.join(os.path.dirname(RUN), "commands.json"), plain_words, needed)
+
+def own_command_talk(text):
+    """True: it was about their own commands, and has been dealt with."""
+    step, say, do, when, asked = making[0] or ("", "", "", 0, "")
+    making[0] = None
+    # "Stop." stops the work first of all, and what ends the listening ends it.
+    if time.time() - when > OWN_WAIT or (busy.is_set() and stop_phrase(text)) or ends_listening(text) or text.lower().strip(" .!?,") in HANG_UP:
+        step = ""
+    def asks(what, step, say="", do=""):
+        tell(what)
+        making[0] = (step, say, do, time.time(), what)
+        pill(state="ready", status=OWN_ASKS[step])
+        return True
+    def says(what, how=""):
+        if how:
+            log(event="own_command", how=how)
+        tell(what)
+        back_to_listening()
+        return True
+    if step:
+        # "Stop recording." is something to do, and "No lights" a name: a no only when it says nothing else.
+        meant = yes_or_no(text, "remember", asked) if step == "sure" else yes_or_no(text, so_far=True)
+        if meant in ("again", "wait") or (FILLER.match(text) and (step != "sure" or meant != "yes")):      # "Um.": they think about it
+            if meant == "again":
+                tell(asked)
+            making[0] = (step, say, do, time.time(), asked)
+            return True
+        if meant == "no" and not (step == "do" and JUST_STOP.fullmatch(" ".join(plain_words(text)))):
+            return says("All right, no new command.")
+        if step == "sure" and meant is None:
+            return asks("Shall I remember it? Say yes or no.", "sure", say, do)
+        if step == "sure" and meant != "yes":                # something else: it isn't kept, and what they said happens
+            return False
+        both = commands.in_one(text) if step == "say" else None
+        if step == "sure" or both:
+            step, (say, text) = "do", both or (say, do)
+        if step == "say":
+            say = commands.words_for_it(text)
+            if needed(say):
+                return asks("I need those words myself. Say other ones.", "say")
+            if len(plain_words(say)) > 8:
+                return asks("That's long. Say it in a few words.", "say")
+            return asks("And what should I do when you say: " + say + "?", "do", say)
+        if yes_or_no(text) == "yes":
+            return asks("Say what I should do then. For example: Open my mail.", "do", say)
+        do = mine.find(text) or str(text)                    # "The same as good night": what that one does
+        try:
+            mine.keep(say, do)
+        except OSError as e:
+            log(event="error", where="own_command", why=repr(e)[:300])
+            return says("I couldn't save that. Is the disk full?")
+        if stop_said(do) == "stop":
+            return says("Done. When you say " + say + ", I'll stop.", "made")
+        long = do.split()
+        return says("Done. When you say " + say + ": " + (do if len(long) <= 30 else " ".join(long[:20]) + ", and so on."), "made")
+    ws = plain_words(text)
+    if commands.new(ws):
+        return asks("Say the words you want to use.", "say")
+    both = commands.in_one(text)
+    if both and not needed(both[0]):
+        return asks("Shall I remember that? When you say " + both[0] + ": " + both[1], "sure", *both)
+    if commands.which(ws):
+        have = [r["say"] for r in mine.all()]
+        return says("None yet. To make one, say: New command." if not have else "You have one: " + have[0] + "." if len(have) == 1
+                    else "You have " + str(len(have)) + ": " + ", ".join(have[:-1]) + ", and " + have[-1] + ".")
+    say = mine.change(text)
+    if say:
+        return asks("What should I do now when you say: " + say + "?", "do", say)
+    try:
+        gone = mine.forget(text)
+    except OSError as e:
+        log(event="error", where="own_command", why=repr(e)[:300])
+        return says("I couldn't save that. Is the disk full?")
+    return says("Forgotten: " + gone + ".", "forgotten") if gone else False
+
+def stands_for(text):
+    """Their own command is the longer request behind it. It is never the yes to a question: that one they always say."""
+    do, c = mine.find(text), confirm[0]
+    if do is None or (c and answer_to(c, do)[0] == "yes"):
+        return text
+    if ((c and c.get("own")) or time.time() < max(naming[0], leaving[0])) and named_ai(text):         # "Which one?" "Gemini."
+        return text
+    return spoken(do, getattr(text, "began", None))
+
+def used(own, text):
+    if text is not own:
+        log(event="own_command", how="used")
+        out("  (your command: ", text, ")")
+    return text
+
 def handle_words():
     while True:
         in_hand.clear()
@@ -1872,6 +1992,7 @@ def handle_words():
             if confirm[0] is None and (not text or FILLER.match(text)):      # else it may be the answer: "Hey Wilco, okay."
                 speak("I'm listening.")
                 continue
+        own, text = text, stands_for(text)
         low = text.lower().strip(" .!?,")
         stops = means_stop(text)
         c = confirm[0]
@@ -1911,6 +2032,9 @@ def handle_words():
                 out("> ", text)
                 wish_for(ai)
                 continue
+        if time.time() >= leaving[0] and own_command_talk(own):          # while the AI changes, nothing new begins
+            continue
+        used(own, text)
         # "Yeah." and "Okay." are filler, except as the answer to a question the agent just asked.
         if not text or (FILLER.match(text) and not (time.time() - agent_asked[0] < 60 and low in ("yeah", "okay", "ok"))):
             if not busy.is_set():
@@ -2203,17 +2327,14 @@ def takes_back(text, to, so_far=False):
         return True
     return not asks_for(said) and bool(mine or (mine is None and says_no(said)))
 
-def plain_words(text):
-    return " ".join(nameless(fluent(re.findall(r"[^\W_]+(?:'[^\W_]+)?", text.lower().replace("\u2019", "'")))))
-
 def only_yes(text):
     """No more than a yes, and what goes with it."""
-    said = plain_words(text)
+    said = " ".join(plain_words(text))
     return said != "" and not re.search(r"\b(?:continue|proceed|carry on|let's go)\b", said) and not BESIDE.sub(" ", CLEAR_YES.sub(" ", said)).split()
 
 def only_no(text):
     """No more than a no, however it is said."""
-    said = plain_words(text)
+    said = " ".join(plain_words(text))
     return yes_or_no(text) == "no" or (says_no(said) and VAGUE.fullmatch(" ".join(AGAINST.sub("it", said).split())) is not None)
 
 def used_here(ai):
@@ -2605,6 +2726,7 @@ def set_listening(on):
             speak("Say hey %s, three times, with a pause after each." % NAME)
             pill(state="ready", status="Say \u201cHey %s\u201d \u00d7 3" % NAME)
     else:
+        making[0] = None
         with ears_lock:
             listening.clear()
             keep_state()
@@ -2676,6 +2798,7 @@ def fall_asleep(why):
     if asleep.is_set() or not listening.is_set():
         return
     asleep.set(); asleep_since[0] = time.time(); ignored_run[0] = silent_run[0] = 0
+    making[0] = None
     keep_state()
     log(event="asleep", why=why)
     earcon("asleep")
@@ -2920,7 +3043,7 @@ try:
         elif means_stop(line):
             stop_now("typed")
         else:
-            ask(line, "typed")
+            ask(used(line, stands_for(line)), "typed")
 except KeyboardInterrupt:
     pass
 finish()

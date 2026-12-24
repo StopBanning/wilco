@@ -2421,9 +2421,14 @@ case "overlay":
     app.run()
 case "stopkey":
     // vd stopkey [--key esc]: "on" and "off" on stdin, "pressed" on stdout. Ends when the listener does.
-    guard let (code, flags, _) = parseKey((opt("--key") ?? "esc").lowercased().replacingOccurrences(of: " ", with: "")) else {
+    // "ctrl+option+#1" is a key by its place on the keyboard, the way the Settings window takes it down: what is printed on a
+    // key depends on the layout.
+    let asked = (opt("--key") ?? "esc").lowercased().replacingOccurrences(of: " ", with: "")
+    let place = asked.split(separator: "+").last.flatMap { $0.hasPrefix("#") ? CGKeyCode($0.dropFirst()) : nil }
+    guard let (named, flags, _) = parseKey(place.map { asked.replacingOccurrences(of: "#\($0)", with: "esc") } ?? asked) else {
         FileHandle.standardError.write("no such key\n".data(using: .utf8)!); exit(2)
     }
+    let code = place ?? named
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)               // no window, no Dock icon, never in front
     let stopKey = StopKey(code, flags)

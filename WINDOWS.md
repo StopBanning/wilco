@@ -19,6 +19,7 @@ expect more to fix. The Mac version does not depend on any of it.
 | menu-bar app | `Wilco.exe` in the notification area (by the clock): the same menu, settings as submenus of choices, Open at login, Start listening when Wilco opens, Check setup, the log | `win/tray.rs` |
 | `talk.sh`, `listen.sh` | `talk.ps1`, `listen.ps1` | |
 | `hear.py` | the same file. What differs on Windows is in `plat.py`; on a Mac it gives the old commands and paths | `plat.py` |
+| `commands.py` | the same file: a person's own commands, made by voice ("New command."). Windows' recognizer hears a short phrase right only when it stands whole in its word list, and `stt.ps1` doesn't have the words of these commands yet; the tray app has no list of them either | `commands.py` |
 
 ### Safety gates (all kept)
 
