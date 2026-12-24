@@ -57,7 +57,7 @@ jobs:
       - name: Python parts compile and pick the Windows commands
         shell: pwsh
         run: |
-          python -I -m py_compile hear.py instant.py plat.py wake.py
+          python -I -m py_compile hear.py instant.py commands.py plat.py wake.py
           python -c "import plat; print('windows:', plat.WINDOWS); print(plat.stt_cmd('C:/w', 'larynx')); print(plat.say_cmd('C:/w', 'hi')); print(plat.exe('C:/w', 'ears'))"
 
       - name: Edge without its first-run pages
@@ -90,7 +90,7 @@ jobs:
           Copy-Item "$rel\ears.exe", "$rel\vd.exe" $pkg
           Copy-Item "$rel\wilco.exe" (Join-Path $pkg 'Wilco.exe')
           # Every file the tray app, talk.ps1 and hear.py open next to themselves.
-          $files = 'talk.ps1', 'listen.ps1', 'stt.ps1', 'hear.py', 'instant.py', 'wake.py', 'plat.py', 'prompt.txt',
+          $files = 'talk.ps1', 'listen.ps1', 'stt.ps1', 'hear.py', 'instant.py', 'commands.py', 'wake.py', 'plat.py', 'prompt.txt',
                    'LICENSE', 'NOTICE', 'WINDOWS.md'
           Copy-Item $files $pkg
           Set-Content -Path (Join-Path $pkg 'VERSION.txt') -Value "Wilco for Windows (preview), built from $sha by GitHub's Windows runner."
@@ -106,7 +106,7 @@ jobs:
           $try = Join-Path $env:RUNNER_TEMP 'try-the-download'
           Copy-Item -Recurse $pkg $try
           Set-Location $try
-          $need = 'Wilco.exe', 'ears.exe', 'vd.exe', 'talk.ps1', 'listen.ps1', 'stt.ps1', 'hear.py', 'instant.py',
+          $need = 'Wilco.exe', 'ears.exe', 'vd.exe', 'talk.ps1', 'listen.ps1', 'stt.ps1', 'hear.py', 'instant.py', 'commands.py',
                   'wake.py', 'plat.py', 'prompt.txt', 'LICENSE', 'NOTICE'
           $missing = $need | Where-Object { -not (Test-Path $_) }
           if ($missing) { Write-Output "missing from the package: $($missing -join ', ')"; exit 1 }
