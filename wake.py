@@ -108,6 +108,17 @@ def match(text, name, need=0.75, also=()):
     return None
 
 
+def called(text, name, also=()):
+    """For a plain command said to one that is awake: what they want, without the name in front ("Wilco. Open a new tab.") or behind ("Scroll down, Wilco."). None: it isn't there.
+    Looser than what wakes it, since nothing is woken by it."""
+    rest, own = match(text, name, also=also), lambda w: max(similar(w, v) for v in (name, *also)) >= 0.9
+    m = re.match(r"^\W*([A-Za-z']+)\s*[.!?]+\s+(\S.*)$", text or "", re.S) if rest is None else None
+    if m and own(m.group(1)):
+        rest = m.group(2)
+    m = re.match(r"^(.*\w)\s*[,.!?]+\s+([A-Za-z']+)\W*$", text if rest is None else rest, re.S)
+    return m.group(1) if m and own(m.group(2)) else rest
+
+
 VERBS = {"open", "go", "search", "scroll", "type", "press", "click", "show", "find", "play", "read", "close", "new",
          "what's", "whats", "what", "switch", "take", "pull", "look", "reload", "refresh", "clear", "stop", "wake"}
 
@@ -131,4 +142,9 @@ if __name__ == "__main__":
         t, name = (row, "Wilco") if isinstance(row, str) else row
         if match(t, name) is not None:
             bad += 1; print("SHOULD NOT WAKE", repr(t), name)
+    # Awake: also after a pause, and at the end. As a name in the sentence it stays ("Search for Wilco.").
+    for t, want in [("Wilco. Open a new tab. And go to Wikipedia.", "Open a new tab. And go to Wikipedia."), ("Scroll down, Wilco.", "Scroll down"), ("Hey Wilco, scroll down.", "scroll down."), ("Wilco, go back, Wilco!", "go back"),
+                    ("Scroll down.", None), ("Search for Wilco.", None), ("Will. Come here.", None), ("Welcome. Open the door.", None), ("Play it, Bill.", None)]:
+        if called(t, "Wilco") != want:
+            bad += 1; print("CALLED", repr(t), "got", repr(called(t, "Wilco")))
     print("failures:", bad)

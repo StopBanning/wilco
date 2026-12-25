@@ -380,7 +380,7 @@ def means_stop(text):
     return kind == "stop" or (kind == "wait" and busy.is_set())
 
 def anything_to_stop():
-    return busy.is_set() or confirm[0] is not None or wishing[0] or talks()
+    return busy.is_set() or at_hand.is_set() or confirm[0] is not None or wishing[0] or talks()
 
 def remove(f):
     try:
@@ -388,6 +388,7 @@ def remove(f):
     except OSError:
         pass
 
+at_hand = threading.Event()      # Wilco does something itself, without the AI. Mostly that takes no time, but a slow page's search box is waited for
 stop_lock = threading.RLock()    # looked at half cleared, Wilco's own stop was taken for the button (24 Dec): it fell asleep
 
 def clear_stop():
@@ -408,6 +409,29 @@ def halt(why):
     if STOP_FILE and not os.path.exists(STOP_FILE):
         open(STOP_FILE, "w").write(why)
 
+def hands_off():
+    """"Stop." was heard while Wilco's own hands are at something: they look for this before every step. The one who waits for them says "Stopped.".
+    What was said before it and hasn't been begun is off, too: "Go back." ... "Stop."."""
+    if at_hand.is_set():
+        halt("voice"); nothing_waits()
+
+def nothing_waits():
+    while not words.empty():
+        try:
+            words.get_nowait()
+        except queue.Empty:
+            break
+
+def stopped_at_hand():
+    """Did they stop what Wilco's own hands were at? The hands see the button's file first, and watch_stop within 0.1 s: it says "Stopped.".
+    An earlier stop is nothing to this: its file is there until the next request begins."""
+    if not at_hand.is_set():
+        return False
+    there, end = bool(STOP_FILE) and os.path.exists(STOP_FILE), time.time() + 1
+    while there and not stop_seen[0] and time.time() < end:
+        time.sleep(0.02)
+    return there or stop_seen[0]
+
 def interrupt():
     """The way Claude Code's own Esc does it. A program that says nothing at all after this hangs."""
     later(STOP_WAIT, end_hung, claude, time.time())
@@ -425,11 +449,7 @@ def stop_now(why, say="Stopped."):
     hush()
     let_go(drop=True)
     agent_asked[0] = 0.0                    # an "Okay." to somebody in the room is no answer to what it had asked before
-    while not words.empty():
-        try:
-            words.get_nowait()
-        except queue.Empty:
-            break
+    nothing_waits()
     was_busy = busy.is_set()
     making[0] = None
     if claude is not None and was_busy:
@@ -571,7 +591,7 @@ def until_silent(known, most=900):
 # own sounds. VD_SOUNDS=0 turns them off. The tick plays at once (the person may still be talking); the others go
 # through the speaker, with the microphone shut, like speech.
 SOUNDS = os.environ.get("VD_SOUNDS", "1") != "0"
-SOUND_FILES = {"heard": "Tink", "needs": "Glass", "asleep": "Bottle", "awake": "Pop"}
+SOUND_FILES = {"heard": "Tink", "done": "Morse", "needs": "Glass", "asleep": "Bottle", "awake": "Pop"}
 
 def sound_cmd(name):
     return plat.sound_cmd(name, SOUND_FILES[name])
@@ -579,7 +599,7 @@ def sound_cmd(name):
 def earcon(name):
     if not SOUNDS:
         return
-    if name == "heard":
+    if name in ("heard", "done"):
         subprocess.Popen(sound_cmd(name), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         speak_q.put((hushed[0], ("sound", name)))
@@ -725,7 +745,7 @@ def read_stop_key(p):
 
 def key_pressed():
     """It may come just as the work ends: then there is nothing to do, and it does nothing."""
-    if busy.is_set() or confirm[0] is not None or wishing[0]:
+    if busy.is_set() or at_hand.is_set() or confirm[0] is not None or wishing[0]:
         if not said_stop[0] or unsent:          # else: pressed again while it is stopping
             stop_now("key")
     elif talks():
@@ -869,7 +889,7 @@ def watch_stop():
         time.sleep(0.1)
         arm_stop_key()
         if button_pressed():
-            if busy.is_set() or confirm[0] or wishing[0]:
+            if busy.is_set() or at_hand.is_set() or confirm[0] or wishing[0]:
                 stop_now("button")
             elif talks():
                 button_done()
@@ -907,7 +927,7 @@ def ask(text, source):
     if not (swapping.is_set() and claude is swapped[0]):     # the hands of the one that is being ended stay stopped until it is gone (claude_ended)
         clear_stop()
     agent_asked[0] = 0.0                    # whatever it asked has its answer now
-    told_early[0] = ""                      # and the next answer is one to this
+    told_early.clear()                      # and the next answer is one to this
     # "Go on?" is answered in many ways: "Yes, please.", "Continue.", "More." Miss one and the next part of a letter is
     # cut short without a word (21 Dec), so after that question anything counts. An answer that isn't a reading is
     # short anyway. A request made while one is being worked on joins it: a reading stays a reading.
@@ -944,10 +964,14 @@ def read_claude():
 # it had looked at the result took 0.6 s more (25 Dec). It looks all the same: "-" then means "yes, so it is", and anything else is said, too.
 HEARD_LINE = "The person has heard: "        # vd.swift, heardLine: only then has it worked
 with_step = {}                   # the closing words that came with a step which is being done: by the call's id
-told_early = [""]                # what they have heard of the answer that is still to come
+told_early = []                  # the sentences of the answer that is still to come which they have heard already
 
 def words_of(text):
     return re.findall(r"[^\W_]+", text.lower())
+
+def not_yet(text):
+    """The sentences of it that they haven't heard: "Bold now. The title is, too." after "Bold now." is only the second one."""
+    return " ".join(s for s in re.split(r"(?<=[.!?])\s+", text) if words_of(s) and words_of(s) not in told_early)
 
 def said_with_step(m):
     """From the agent's stream: a step with closing words begins, or has ended. Were they said?"""
@@ -965,9 +989,10 @@ def said_with_step(m):
                 say_it_now(said)
 
 def say_it_now(said):
-    if stop_seen[0]:
+    said = not_yet(said)
+    if stop_seen[0] or not said:
         return
-    told_early[0] = said
+    told_early.extend(words_of(s) for s in re.split(r"(?<=[.!?])\s+", said))
     busy_now()
     log(event="said", text=said)
     out("  ", said)
@@ -996,9 +1021,8 @@ def wait_for_said(id, said):
         pass
 
 def still_to_say(said):
-    """What of its last words they haven't heard yet: "Bold now. The title is, too." after "Bold now." is only the second half."""
-    heard = words_of(told_early[0])
-    return " ".join(s for s in re.split(r"(?<=[.!?])\s+", said) if words_of(s) and words_of(s) != heard) if heard else said
+    """Of its last words, what they haven't heard yet. A bare "-" stays one."""
+    return not_yet(said) if told_early else said
 
 def read_answers(proc):
     signed_out = False
@@ -1031,16 +1055,17 @@ def read_answers(proc):
                 turns=m.get("num_turns"), ms=m.get("duration_ms"), pending=pending[0],
                 cost=m.get("total_cost_usd"), usage={k: v for k, v in (m.get("usage") or {}).items() if k.endswith("tokens")})
             if m.get("is_error") and not stop_seen[0]:
-                said = plain_error(m, said, asked, signed_out)
+                said = plain_error(m, said, asked, signed_out, early=bool(told_early))
             elif not m.get("is_error"):
                 answered_once[0] = True
                 goes_on(True)
                 if away.is_set():
                     claude_is_back(answered=True)
             signed_out = False
-            early, said = told_early[0], said if m.get("is_error") else still_to_say(said)
-            told_early[0] = ""
+            early, said = bool(told_early), said if m.get("is_error") else still_to_say(said)
+            told_early.clear(); with_step.clear()
             if said in ("-", "…", "...", ""):
+                more_to_read[0] = False                  # "Go on?" has had its answer
                 if not stop_seen[0] and not early:
                     # "-": not for it. "...": maybe the start of a request ("Rent is 1,450." ... "What's the total?"), so it
                     # listens on. Those don't count as not for it, but many of them with no request do put it to sleep.
@@ -1377,17 +1402,20 @@ def dropped_note():
     return ("(You could not be reached just before this, and the person was told that \u201c" + dropped[0][-300:] + "\u201d was "
             "dropped. Some of it may already be done, so look first, and only do it if they ask for it again.)\n")
 
-def plain_error(m, said, asked, signed_out):
+def plain_error(m, said, asked, signed_out, early=False):
     """An error in words that can be said aloud. What Claude Code says in words of its own (the plan's limit is reached)
-    stays as it is, but not its words for a sign-in, which go on about OAuth, /login and a terminal (23 Dec)."""
+    stays as it is, but not its words for a sign-in, which go on about OAuth, /login and a terminal (23 Dec).
+    `early`: they have already heard that its last step worked ("Added apples."). Asked to say it again, they would have the apples twice."""
     if "abort" in str(m.get("terminal_reason")):      # stopped: whoever stopped it has said so
         return ""
     signed_out = signed_out or "/login" in said
     if said and "API Error" not in said and not signed_out:
         return said
-    dropped[0] = asked
+    dropped[0] = "" if early else asked
     if signed_out or m.get("api_error_status") in (401, 403):
-        return AI + " wants you to sign in again, so that isn't finished."
+        return AI + " wants you to sign in again" + (". That last step did work." if early else ", so that isn't finished.")
+    if early:
+        return ("After that I couldn't reach " + AI if m.get("api_error") == "connection_failed" else "After that " + AI + " had a problem") + ". If anything is missing, ask for just that in a minute."
     if m.get("api_error") == "connection_failed":
         return "I couldn't reach " + AI + ", so that isn't finished. Please say it again in a minute."
     return AI + " had a problem just now, so that may not be finished. Please say it again in a minute."
@@ -1441,9 +1469,10 @@ UNFINISHED = {"and", "then", "so", "but", "or", "to", "the", "a", "an", "um", "u
               "what's", "whats", "it's", "and,", "if", "that", "this", "open", "go", "search",
               "says", "say", "called", "named", "labeled", "labelled", "titled"}   # "the button that says ... Place order"
 # They do end a sentence after some words: "How much flour is that?", "Square root of that.", "Everything you filled in." These waited 2 s for
-# nothing (25 Dec: of 3,076 requests in the recorded tests 52; of those that did go on not one ended like this). Only with an end mark.
+# nothing (25 Dec: of 3,076 requests in the recorded tests 52; of those that did go on not one ended like this). Only with an end mark, and
+# "Write to Anna and say that." isn't one of them: what she is told comes next.
 ENDS_SO = re.compile(r"\b(?:(?:is|was|are|were|of|about|like|than|after|before|with|without|from|do|did|does|undo|redo|read|click|press|open|close|delete|remove|change"
-                     r"|keep|save|send|copy|paste|move|fix|play|pause|stop|skip|minimi[sz]e|say|see|use|need|want|mean|means) (?:that|this)"
+                     r"|keep|save|send|copy|paste|move|fix|play|pause|stop|skip|minimi[sz]e|see|use|need|want) (?:that|this)"
                      r"|(?:fill|filled|filling|type|typed|paste|pasted|log|logged|sign|signed|zoom|zoomed|turn|turned|switch|switched)(?: (?:it|that|this|them|me|you))? (?:in|on)"
                      r"|(?:it|that|this|all|is|talk|talking|ask|asking|story|book|video|article|page|film|movie|song|email|letter) about)$")
 
@@ -1460,10 +1489,23 @@ def names_a_field(text):
     last = re.split(r"(?<=[.?!])\s+", text.strip())[-1]
     return word_count(last) <= 3 and FIELD_NAME.fullmatch(last.strip()) is not None
 
+# "What does it say?", "How many tabs are open?": whole questions, though they end on such a word (25 Dec: they waited 2 s more). Not "Can you go to?",
+# nor "Is there a button that says?".
+ASKS_SO = re.compile(r"^(?:what|what's|whats|how|how's|where|where's|who|who's|which|when|why|is|are|was|were|does|did)\b(?!.*\bthat says$).*\b(?:say|says|open|about|for|on|in|at|with|to|like|called|named|titled|of|by|that|this)$")
+
+def last_words(text):
+    return [w for w in re.findall(r"[\w']+", text.lower()) if w not in ("um", "uh", "erm")]
+
+def ends_so(text):
+    """Whole, though its last word is one that more usually comes after. Windows' recognizer has no such marks: there every piece gets a full stop."""
+    ws = last_words(text)
+    return not plat.WINDOWS and (ENDS_SO.search(" ".join(ws)) is not None
+                                 or (text.rstrip().endswith("?") and len(ws) >= 4 and ASKS_SO.search(" ".join(ws)) is not None))
+
 def leads_on(text):
     """Its last word is one that more usually comes after: "Search for a", but not "Square root of that."."""
-    ws = [w for w in re.findall(r"[\w']+", text.lower()) if w not in ("um", "uh", "erm")]
-    return bool(ws) and ws[-1] in UNFINISHED and ENDS_SO.search(" ".join(ws)) is None
+    ws = last_words(text)
+    return bool(ws) and ws[-1] in UNFINISHED and not ends_so(text)
 
 def finished(text):
     if names_no_ai(text):                         # "Change the AI ..." "to Gemini."
@@ -1571,7 +1613,7 @@ def choppy(text):
 WHOLE = re.compile(r"(?:undo|redo|pause)(?: it| that)?|zoom (?:in|out)|bigger|smaller|close (?:it|that)"
                    r"|submit(?: it| that)?|(?:next|previous) page|(?:press|hit) (?:enter|return)|select all", re.I)
 def whole_command(text):
-    return WHOLE.fullmatch(text.strip(" .!?,")) is not None or mine.find(text) is not None or (plain_command(text) is not None and not leads_on(text))
+    return WHOLE.fullmatch(text.strip(" .!?,")) is not None or mine.find(text) is not None
 
 agent_asked = [0.0]           # when the agent last ended what it said with a question
 
@@ -1589,13 +1631,17 @@ def sure_done(text):
         return True
     if not finished(text):
         return False
-    if word_count(text) >= (4 if re.search(r"\b(?:that|this|in|on|about)\W*$", text.lower()) else 3):      # "What is this?" ... "button for?"
-        return True
+    # What Wilco does itself is done at once and for good: "Close the tab." ... "with the recipe." had closed the wrong one (25 Dec). The AI can still
+    # hear the rest while it thinks.
     try:
-        hit = plain_command(text)
-        return hit is not None and goes_at_once(hit, text)
-    except Exception:
+        parts = plain_parts(text)
+        if parts:
+            return all(goes_at_once(hit, words) for words, hit in parts)
+    except Exception as e:
+        log(event="plain_failed", why=type(e).__name__)
         return False
+    n = word_count(text)                                                 # "Read this." ... "letter to me.", "What is this?" ... "button for?"
+    return n >= 3 and (not ends_so(text) or (n >= 4 and text.rstrip().endswith("?")))
 
 def _cancel_held_timer():
     if held_timer[0] is not None:
@@ -1749,7 +1795,7 @@ def take_piece(path, text, began=None):
     stops = means_stop(text) and (anything_to_stop() or not tells_what())
     if asleep_other or teach_left[0] > 0 or confirm[0] is not None or stops or time.time() < leaving[0]:
         if stops:
-            drop_held()
+            drop_held(); hands_off()
         else:
             flush_held()
         try:
@@ -1843,7 +1889,7 @@ def read_ears(proc):
             early_text[0] = None if go else text
             early_stop[0] = stops
             if stops:
-                drop_held()
+                drop_held(); hands_off()
             log(event="early", text=text if not asleep.is_set() else "[asleep, %d chars]" % len(text), sent=go, asr_ms=round((time.time() - t0) * 1000),
                 speech_end=m["at"] - m["silenceMs"] / 1000.0, cut_at=m["at"])
             if go:
@@ -2286,25 +2332,54 @@ def handle_words():
         if own and HUMAN_CHECK.search(own.group(1)):
             run_own_click(own.group(1), text)
             continue
-        hit = plain_command(text) if not busy.is_set() else None
-        # "Scroll down." ... "A little more." / "Again.": said after a pause, the second part is about the scroll
-        # just done (18 Dec: it went to the AI as a new request, 6 to 9 s, and often did nothing).
-        if hit is None and a.instant != "0" and not busy.is_set() and last_instant[0] and time.time() - last_instant[0][0] < 15 \
-                and AGAIN.fullmatch(low) and instant.goes_on(last_instant[0][1], low):
-            hit = last_instant[0][1]
-        # "Go to openstreetmap.org." ... "Search for the Golden Gate Bridge.": that site's own search, by the AI, not
-        # a Google search in a new tab (18 Dec: the map site was left behind).
-        li = last_instant[0]
-        # A sum with Calculator open has no words yet (None: Calculator shows the answer), so read them as "".
-        if hit and (hit[2] or "").startswith("Searched Google") and not re.search(r"\bgoogle\b", low) and li \
-                and time.time() - li[0] < 600 and (li[1][2] or "").startswith("Opened ") and li[1][2] != "Opened a new tab" \
-                and "google." not in (li[1][2] or ""):
-            hit = None
-        if hit and run_instant(hit, text):
+        left = text if busy.is_set() else plain_ones(text)
+        if not left:
             continue
-        pill(state="busy", status=text[:60])
+        pill(state="busy", status=left[:60])
         earcon("heard")
-        ask(text, "voice")
+        ask(left, "voice")
+
+def one_plain(text, hit=None, more=False):
+    """One plain command, done without the AI: True. None: it isn't one, or it can't be done and nothing was. False: it stopped partway."""
+    low = text.lower().strip(" .!?,")
+    # "Scroll down." ... "A little more." / "Again." / "Keep scrolling.": said after a pause, the second part is about the scroll
+    # just done (18 Dec: it went to the AI as a new request, 6 to 9 s, and often did nothing).
+    if a.instant != "0" and last_instant[0] and time.time() - last_instant[0][0] < 15 and time.time() - agent_asked[0] > 60 \
+            and AGAIN.fullmatch(low) and instant.goes_on(last_instant[0][1], low):
+        hit = last_instant[0][1]
+    hit = hit or plain_command(text)
+    # "Go to openstreetmap.org." ... "Search for the Golden Gate Bridge.": that site's own search, not a Google search in a new
+    # tab (18 Dec: the map site was left behind). The hands look for its box, also when the page is still on its way (25 Dec); if it
+    # has none, the AI sees how that site is searched. Without those hands the AI does it all.
+    li = last_instant[0]
+    # A sum with Calculator open has no words yet (None: Calculator shows the answer), so read them as "".
+    if hit and (hit[2] or "").startswith("Searched Google") and not re.search(r"\bgoogle\b", low) and li \
+            and time.time() - li[0] < 600 and (li[1][2] or "").startswith("Opened ") and li[1][2] != "Opened a new tab" \
+            and "google." not in (li[1][2] or ""):
+        hit = None
+    elif hit and "search" in (hit[1] or [{}])[0] and li and time.time() - li[0] < 600 and re.match(r"Opened (?!a new tab|google\.)", li[1][2] or ""):
+        hit = (None, [{"search": hit[1][0]["search"], "wait": round(max(0, 5 - (time.time() - li[0])), 1)}], *hit[2:])
+    return run_instant(hit, text, more) if hit else None
+
+def plain_ones(text):
+    """Done without the AI? What is left for it: nothing, all of it, or the rest of "Open Notes and make a new note." when that part couldn't be done.
+    Nothing either when they have stopped it (25 Dec: the AI did it then)."""
+    try:
+        done = one_plain(text)                                  # "Click Save and close.": first as the name of one button
+        if done or (done is False and not stopped_at_hand()):
+            return "" if done else text
+        several = instant.one_by_one(wakeword.called(text, NAME, also=HEARD_AS) or text, plain_command) if a.instant != "0" and hands.p is not None and not stopped_at_hand() else None
+        app = None
+        for i, (words, hit, rest) in enumerate(several or []):
+            hit = plain_command(words) or hit                   # Calculator is open by now, and shows the sum
+            if not (i and stopped_at_hand()) and one_plain(words, instant.in_app(hit, app) if app else hit, more=i < len(several) - 1):
+                app = (hit[1] or [{}])[0].get("open") or app
+                app = app if app in can_open() else None
+                continue
+            return "" if stopped_at_hand() else rest
+        return "" if several or stopped_at_hand() else text
+    finally:
+        at_hand.clear()
 
 # ---- another AI, by voice (23 Dec). When the AI in use can't go on (its plan is used up, nobody is signed in, its program
 # hangs), it can't help with that either, and somebody who can't use their hands can't open Wilco's Settings. So this needs no
@@ -2833,7 +2908,7 @@ def apps_now():
     """The apps instant commands may use: the shared ones, or with --any the apps running now (read at most every 5 s)."""
     if not ANY:
         return APPS
-    if time.time() - _apps_cache[0] > 5:
+    if time.time() - _apps_cache[0] > 5 and not (_apps_cache[1] and hands.lock.locked()):      # they are at work: the list from before will do, a "Stop." mustn't wait for them
         r = hands.ask(1, apps=True) if hands.p is not None else None
         try:
             if not r:
@@ -2844,6 +2919,8 @@ def apps_now():
             pass
         _apps_cache[0] = time.time()
     return _apps_cache[1]
+
+HANDS_AGAIN = float(os.environ.get("VD_HANDS_AGAIN", "60"))      # seconds until hands that didn't come up are tried again
 
 class Hands:
     """`vd hands`, kept running for the instant commands (25 Dec): a program started for each one took 0.9 s. Not on Windows, and an
@@ -2867,7 +2944,7 @@ class Hands:
             return False
         got = self.got = queue.Queue()
         threading.Thread(target=self.read, args=(p, got), daemon=True).start()
-        first = self.next(3)
+        first = self.next(8)                             # 0.1 s, but on a Mac that has just started, or is busy...
         if not first or not first.get("ready"):
             p.kill()
             return False
@@ -2901,7 +2978,9 @@ class Hands:
     def ask(self, wait, **m):
         """What it answers, or None: it isn't there, or has no answer yet. With steps in it, one that doesn't answer is ended, and the
         answer is "lost": nobody knows what it has done."""
-        with self.lock:
+        if not self.lock.acquire(timeout=3 if "steps" in m else wait):       # still at the last thing, or just being started
+            return None
+        try:
             if not self.up() or not self.tell(m):
                 return None
             end = time.time() + wait
@@ -2915,10 +2994,15 @@ class Hands:
                 return None
             self.p.kill()
             return {"ok": False, "lost": True, "report": "no answer"}
+        finally:
+            self.lock.release()
 
     def warm(self):
-        """They begin to talk: meanwhile a browser gets ready to describe its page (up to 3 s, the first time)."""
-        if self.lock.acquire(blocking=False):
+        """They begin to talk: meanwhile a browser gets ready to describe its page (up to 3 s, the first time). Hands that didn't come up get
+        another try, once a minute: before, one slow start and they were off until Wilco was started again."""
+        if self.p is None and (not self.starts or time.time() - self.starts[-1] > HANDS_AGAIN):
+            threading.Thread(target=keep_going(lambda: self.ask(1, warm=True)), daemon=True).start()
+        elif self.lock.acquire(blocking=False):
             try:
                 if self.p is not None and self.p.poll() is None:
                     self.tell({"warm": True})
@@ -2929,12 +3013,14 @@ hands = Hands()
 _can_open = [0.0, []]
 
 def can_open():
-    """The apps that "Open ..." opens here, by name: the shared ones, or with --any every app on this Mac (read once a minute)."""
+    """The apps that "Open ..." opens here, by the names people see: the shared ones, or with --any every app on this Mac (read once a minute). By the name of
+    its file Voice Memos is "VoiceMemos" and Pages may be "Pages Creator Studio"."""
     if not ANY:
         return APPS
-    if time.time() - _can_open[0] > 60:
-        names = []
-        for d in ("/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", os.path.expanduser("~/Applications")):
+    if time.time() - _can_open[0] > 60 and not (_can_open[1] and hands.lock.locked()):
+        r = hands.ask(2, installed=True) if hands.p is not None else None
+        names = list(r.get("apps") or []) if r else []
+        for d in () if names else ("/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", os.path.expanduser("~/Applications")):
             try:
                 names += [f[:-4] for f in os.listdir(d) if f.endswith(".app")]
             except OSError:
@@ -2946,25 +3032,39 @@ def plain_command(text):
     """What Wilco does itself, without the AI, or None. Just after the AI has asked something, "Select the blue one." is the answer to that."""
     if a.instant == "0":
         return None
+    text = wakeword.called(text, NAME, also=HEARD_AS) or text       # "Wilco. Go back.", "Scroll down, Wilco."
     hit = instant.match(text, apps_now(), can_open() if hands.p is not None else None)
-    if hit and len(hit) > 3 and time.time() - agent_asked[0] < 60 and not instant.moves_nothing(hit):
+    if hit and time.time() - agent_asked[0] < 60 and instant.may_answer(hit, text):
         return None
     return hit
 
+def plain_parts(text):
+    """[(the words, what to do)] when all of it is plain: one command, or two or three in one sentence. Else None."""
+    hit = plain_command(text)
+    if hit is not None:
+        return [(text, hit)]
+    if a.instant == "0" or hands.p is None:
+        return None
+    return [(words, hit) for words, hit, _ in instant.one_by_one(wakeword.called(text, NAME, also=HEARD_AS) or text, plain_command) or []] or None
+
+def is_said(hit):
+    """Will they be told? Else the soft sound says it's done, and they see it. With VoiceOver, without sounds and on Windows (it plays none) they are told."""
+    return voiceover_on() or not SOUNDS or plat.WINDOWS or not instant.shows(hit)
+
 def goes_at_once(hit, text):
-    """At the first pause of a sentence this short. "Paste" ... "it in the subject line" and "Press enter" ... "twice" get a moment more, and
-    "Click save" too, unless there is a Save in the window and nothing like "Save as"."""
-    if len(hit) < 4:
-        return True
+    """At the first pause already? "Paste" ... "it in the subject line" and "Press enter" ... "twice" get a moment more, "Click save" too, unless there is a
+    Save in the window and nothing like "Save as", and so does all that is answered aloud: while Wilco talks the microphone is shut."""
     st = (hit[1] or [{}])[0]
-    if "tap" in st and word_count(text) > 1:
-        r = hands.ask(0.4, has=st["tap"][-1])
+    if not plat.WINDOWS and is_said(hit) and instant.answer(text) is None:       # a sum may: what comes after it is another one
+        return False
+    if len(hit) > 3 and "tap" in st and word_count(text) > 1:
+        r = hands.ask(0.4, has=st["tap"])
         return bool(r and r["ok"])
-    return word_count(text) > 1 and "paste" not in st and (not st.get("key") or st["key"].startswith("cmd+")) and st.get("key") != "cmd+w"
+    return instant.can_go_early(hit, text)
 
 last_instant = [None]          # (when, hit) of the last instant command that worked
-AGAIN = re.compile(r"(?:and |now |okay |ok )?(?:a (?:little|tiny)(?: bit)?(?: more)?|a bit(?: more)?|more|"
-                   r"some more|again|further|keep going|a little further|a bit further|once more)(?: please)?")
+AGAIN = re.compile(r"(?:and |now |okay |ok |just )*(?:a (?:little|tiny)(?: bit)?(?: more| further)?|a bit(?: more| further)?|more|some more|even more|again|and again|further|once more|one more time|do (?:it|that) again|"
+                   r"keep going|carry on|go on|keep (?:scrolling|zooming)|(?:scroll|zoom) (?:some |a bit |a little )?(?:more|again|further|on))(?: please| again)?")
 
 # "Click I am human": the person's own click on a check that asks whether a person is there. The agent is never
 # allowed to tick one, so the person says it and Wilco presses exactly that box, as Voice Control would. Only from
@@ -3002,9 +3102,9 @@ def done_without_ai(what):
         done_here.append(what)
     del done_here[:-12]
 
-def with_hands(hit):
-    """Done with the hands that are kept ready: their answer, or None when they aren't there and nothing was done."""
-    return hands.ask(20, **instant.order(hit)) if hands.p is not None and hit[1] else None
+def with_hands(hit, more=False):
+    """Done with the hands that are kept ready: their answer, or None when they aren't there and nothing was done. `more`: the next one follows at once."""
+    return hands.ask(20, **instant.order(hit), **({"more": True} if more else {})) if hands.p is not None and hit[1] else None
 
 def with_a_program(hit):
     """As before 25 Dec, and on Windows: a program of its own does the steps."""
@@ -3019,10 +3119,13 @@ def with_a_program(hit):
     except (subprocess.SubprocessError, OSError) as e:
         return {"ok": False, "lost": True, "report": repr(e)[:200]}
 
-def run_instant(hit, text):
+def run_instant(hit, text, more=False):
     app, steps, said = hit[:3]
     busy_now()
-    clear_stop()
+    if not at_hand.is_set():                                    # the second one of a sentence: a stop during the first is for it, too
+        clear_stop(); at_hand.set()
+    if steps and "wait" in steps[0]:
+        pill(state="busy", status=text[:60])
     t0 = time.time()
     # A sum's answer goes out first, worked out here (exact, ~1 ms); Calculator, when shared, then shows it too.
     quick = instant.answer(text) if said is None or not steps else None
@@ -3036,7 +3139,7 @@ def run_instant(hit, text):
     if not steps:                                               # nothing to show it in: the answer is all
         done_without_ai(f'told them {said} ("{text}")')
         return True
-    r = with_hands(hit) or with_a_program(hit)
+    r = with_hands(hit, more) or with_a_program(hit)
     ms = round((time.time() - t0) * 1000)
     app = r.get("app") or app
     if not r["ok"]:
@@ -3048,7 +3151,7 @@ def run_instant(hit, text):
                             f'so no step is done twice' + (f" (the answer {quick} was already said out loud)" if quick else ""))
         elif quick:
             done_without_ai(f'the answer {quick} to "{text}" was already said out loud')
-        return False
+        return False if started else None
     if said is None:                                            # a sum: Calculator now shows it
         m = re.search(r'"Edit field" value "([^"]*)"', r.get("text") or "")
         said = ("It's " + m.group(1)) if m else "Done"
@@ -3056,19 +3159,22 @@ def run_instant(hit, text):
             log(event="instant_mismatch", text=text, mine=quick, calculator=m.group(1))
             out("  (Calculator shows ", m.group(1), ")")
     if "{label}" in said:                                       # the button's own name, or theirs for it when that is a whole sentence
-        name = r.get("label") or steps[0]["tap"][-1]
-        said = said.replace("{label}", name if len(name) <= 40 else steps[0]["tap"][-1])
+        theirs = steps[0]["tap"][0] if "tap" in steps[0] else "the page"
+        name = r.get("label") or theirs
+        said = said.replace("{label}", name if len(name) <= 40 else theirs)
     where = "" if "open" in steps[0] or "volume" in steps[0] else f" in {app}"
     done_without_ai(f'{said.lower() if said[0].isupper() and not said.startswith("It") else said}{where} ("{text}")')
     log(event="instant", text=text, app=app, said=said, ms=ms, by="hands" if "ms" in r else "program")
     last_instant[0] = (time.time(), hit)
+    if "open" in steps[0]:
+        _apps_cache[0] = 0                                      # there is one more now
     if quick is None:
         out("  ", said, "  (instant)")
         pill(state="ready", status=said)
         # What they can see for themselves gets the soft tick, not a sentence: the microphone is shut while Wilco talks, so "Scrolled
         # down." took longer than the scrolling, and the next "Scroll down." wasn't heard (25 Dec). With VoiceOver it is said.
-        if instant.shows(hit) and not voiceover_on():
-            earcon("heard")
+        if not is_said(hit):
+            more or earcon("done")                              # one for the whole sentence
         else:
             speak(said + ("" if said.endswith(".") else "."))
     return True

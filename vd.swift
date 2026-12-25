@@ -69,6 +69,7 @@ struct Item {
     let value: String?
     let rect: CGRect  // picture pixels, window's top-left = (0, 0)
     let secure: Bool
+    var onPage = false      // it stands in a web page, not in the browser's own bars
     var sig: String { "\(role)|\(label)|\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))" }
     /// Ids are shown only where a label cannot name the element by itself (two "Save" buttons, an unlabelled field).
     /// most: how many letters of a name there is room for; what is cut short ends in "\u{2026}", and a button then has its id.
@@ -188,7 +189,7 @@ func walk(_ root: AXUIElement, win: CGRect, scale: CGFloat) -> [Item] {
         let b = Basics(el)
         if !page && b.role == "AXWebArea" { pages.append((el, depth)); return }
         seen += 1
-        if let it = readItem(el, b, n: out.count + 1, win: win, scale: scale) { out.append(it) }
+        if var it = readItem(el, b, n: out.count + 1, win: win, scale: scale) { it.onPage = page; out.append(it) }
         if depth > 1, roleMap[b.role] == nil, let fr = b.frame, fr.width > 1, fr.height > 1, !win.intersects(fr) { return }
         for k in b.kids { go(k, depth + 1, page: page) }
     }
@@ -390,7 +391,7 @@ func frontPid() -> pid_t? {
     var p: pid_t = 0
     return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
 }
-struct Shared { var name: String; var pid: pid_t?; var byPid = false }
+struct Shared { var name: String; var pid: pid_t?; var byPid = false; var place: String? = nil }      // place: only when macOS doesn't find it by its name
 /// --any (18 Dec, Colin: "most people let their agents use all apps"): any app on this Mac, opened by name, except the
 /// ones where one misheard word costs too much: terminals (a typed command runs at once) and password managers.
 let anyApp = CommandLine.arguments.contains("--any")
@@ -436,24 +437,44 @@ final class ChangeNotices {
     func startOver() { listen(0.001); count = 0; last = .distantPast }
 }
 
-/// What the browser shows: its page's own element, its address, and whether it says that it has loaded.
-struct Page { let el: AXUIElement; let at: String; let loaded: Bool }
-/// A page may be on its way: an address was opened, a link pressed. `from`, `page`: what was there before. `sure`: something was asked
-/// for that does bring another page; after Return in a search box or a button it may also stay the same one. `had`: what was in the window
-/// when a link or a button was pressed. It may open something right there, and then no other page is waited for.
-struct Due { let from: String; let page: AXUIElement?; let sure: Bool; let since = Date(); var blankToo = false; var had: Set<String>? = nil; var form = false
-    /// How long it is waited for: a new tab is empty until then; a link may have been a download; a button may do nothing to be seen, but
-    /// one that sends off what was just filled in, or that is called "Search", mostly does bring a page.
-    var most: Double { sure ? (had == nil ? 5 : 2.5) : form ? 2 : 0.8 }
+/// What the browser shows: its page's own element, its address, whether it says that it has loaded, and what its window is called.
+struct Page { let el: AXUIElement; let at: String; let loaded: Bool; let title: String }
+/// A page may be on its way: an address was opened, a link pressed. `from`, `page`, `title`: what was there before. `sure`: something was asked
+/// for that does bring another page; after Return in a search box or a button it may also stay the same one.
+struct Due {
+    let from: String, page: AXUIElement?, title: String, window: AXUIElement?, sure: Bool
+    let since = Date()
+    var blankToo = false
+    var had: Set<String>?       // what stood on the page before
+    var mayStay = false         // it may open something right there, and then no other page is waited for
+    var form = false            // it sends off what was just filled in, or is called "Search": that mostly does bring a page
+    var typed = false           // something was typed just before: suggestions and the like may still be coming up by themselves
+    /// How long it is waited for: a new tab is empty until then; a link may have been a download; a button may do nothing to be seen.
+    var most: Double { sure ? (mayStay ? 2.5 : 5) : form ? 2 : 0.8 }
+    /// From when on something new on the same page counts as what the press did. Whoever pressed a link to somewhere else waits for that.
+    var stayFrom: Double { sure ? 1.2 : typed ? 1 : 0.1 }
 }
 let bringsPage = try! NSRegularExpression(pattern: #"^\W*(search|go|find|look ?up|submit|next|previous|prev|continue|sign in|log ?in|apply|show|view|see|load|filter|results|\d+)\b"#, options: [.caseInsensitive])
+/// Without its numbers: a clock, a counter and "(3) Inbox" change by themselves.
+func noNumbers(_ s: String) -> String { s.contains(where: \.isNumber) ? s.replacingOccurrences(of: #"\d+"#, with: "#", options: .regularExpression) : s }
+/// "Loading\u{2026}", "Signing in...": what was asked for is still on its way. `word`: as words() has it. A button may well be called "Print\u{2026}".
+func notYet(_ word: String) -> Bool {
+    let s = Session.said(word)
+    return s.count <= 60 && (s.range(of: #"^\W*(loading|please wait|one moment|just a moment|working on it|processing|(searching|signing in|logging in|sending|submitting|saving|checking|connecting|redirecting)\b.{0,30}(\.\.\.|\x{2026})?$)"#, options: [.regularExpression, .caseInsensitive]) != nil
+        || (word.hasPrefix("text|") && s.count <= 40 && (s.hasSuffix("...") || s.hasSuffix("\u{2026}"))))
+}
 
 final class Session {
     var notices: ChangeNotices?
     var due: Due?
+    var before: [Item] = [], titleBefore = ""      // the window as it was before the first step of the last run
+    var liveTitle = ""                             // what the window was called when it was last read
+    var wantsWords = false                         // the agent gave its closing words along (runMCP)
     var byMouse = false                // the last press was a click on words
     var typedHere = false              // the last run put text in a box
+    var typedAt = Date.distantPast     // and when
     var arrived: Bool?                 // the last run asked for another page: did it come?
+    var newView = false                // and it was the same one with another address and something else on it
     var whenThere: (() -> Void)?       // to be told as soon as the new page has its name (runMCP)
     var lastDone = Date.distantPast    // when a step was last done
     /// The listener's own hands (runHands): they never ask the person anything. What needs a yes is not done, and the AI takes it.
@@ -492,10 +513,18 @@ final class Session {
         guard let line = try? JSONSerialization.data(withJSONObject: d), let fh = FileHandle(forWritingAtPath: path) else { return }
         _ = try? fh.seekToEnd(); try? fh.write(contentsOf: line + Data("\n".utf8)); try? fh.close()      // a full disk ended the whole tool here
     }
+    static let appFolders = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
+    /// What people see an app called: VoiceMemos.app is "Voice Memos", Pages Creator Studio.app is "Pages".
+    static func shownName(_ path: String) -> String { let s = FileManager.default.displayName(atPath: path); return s.hasSuffix(".app") ? String(s.dropLast(4)) : s }
+    static func installed() -> [(name: String, path: String)] {
+        appFolders.flatMap { d in ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0.hasSuffix(".app") }.map { (shownName(d + "/" + $0), d + "/" + $0) } }
+    }
     static func running(_ name: String) -> NSRunningApplication? {
         let n = name.lowercased()
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         if let exact = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName?.lowercased() == n || $0.bundleIdentifier?.lowercased() == n }) { return exact }
+        // By its name on the disk: "VoiceMemos" runs as "Voice Memos" (25 Dec 2026: nine seconds were spent waiting for an app that was open).
+        if let file = apps.first(where: { $0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == n }) { return file }
         // "Chrome" for "Google Chrome": only when exactly one app's name holds it as a whole word
         let hits = apps.filter { ($0.localizedName ?? "").lowercased().split(separator: " ").map(String.init).contains(n) }
         return hits.count == 1 ? hits[0] : nil
@@ -547,22 +576,32 @@ final class Session {
     }
     /// Switch to another app the person shared, opening it if it is not running. Never an app outside the list.
     func useApp(_ name: String) -> String? {
-        if anyApp, !shared.contains(where: { $0.name.lowercased() == name.lowercased() }) {
-            let found = Session.running(name)
-            let real = found?.localizedName ?? name
-            if neverApp(real) || neverApp(name) {
-                log("use_app", ["asked": name, "refused": "never"])
-                return "Refused: Wilco never uses \(real) (terminals and password managers are the person's alone). Tell the person."
-            }
-            if found == nil {   // not running: is there an app by that name to open?
-                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-Ra", name]
-                p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-                try? p.run(); p.waitUntilExit()
-                if p.terminationStatus != 0 { return "There is no app called \"\(name)\" on this Mac. Use its exact name." }
-            }
-            shared.append(Shared(name: real, pid: found?.processIdentifier))
+        func known(_ n: String) -> Int? { shared.firstIndex { $0.name.lowercased() == n.lowercased() } }
+        func never(_ n: String) -> String {
+            log("use_app", ["asked": name, "refused": "never"])
+            return "Refused: Wilco never uses \(n) (terminals and password managers are the person's alone). Tell the person."
         }
-        guard let i = shared.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) else {
+        var at = known(name)
+        if at == nil {
+            let found = Session.running(name)
+            var real = found?.localizedName ?? name, place: String?
+            at = known(real)      // "Chrome" is Google Chrome, which is there already
+            if anyApp, at == nil {
+                if neverApp(real) || neverApp(name) { return never(real) }
+                if found == nil {   // not running: is there an app by that name to open?
+                    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-Ra", name]
+                    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+                    try? p.run(); p.waitUntilExit()
+                    if p.terminationStatus != 0 {      // macOS knows it only by the name of its file
+                        guard let it = Session.installed().first(where: { asSaid($0.name) == asSaid(name) }) else { return "There is no app called \"\(name)\" on this Mac. Use its exact name." }
+                        if neverApp(it.name) { return never(it.name) }
+                        real = it.name; place = it.path; at = known(real)
+                    }
+                }
+                if at == nil { shared.append(Shared(name: real, pid: found?.processIdentifier, place: place)); at = shared.count - 1 }
+            }
+        }
+        guard let i = at else {
             log("use_app", ["asked": name, "refused": "not shared"])
             return "Refused: the person has not shared \"\(name)\" with you. Shared apps: \(shared.map(\.name).joined(separator: ", ")). Tell the person; only they can share another app."
         }
@@ -575,7 +614,7 @@ final class Session {
             if shared[i].pid == nil {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                p.arguments = ["-g", "-a", shared[i].name]  // -g: opened behind, never takes the person's focus
+                p.arguments = ["-g", "-a", shared[i].place ?? shared[i].name]  // -g: opened behind, never takes the person's focus
                 try? p.run(); p.waitUntilExit()
                 for _ in 0..<160 where shared[i].pid == nil && !stopped(since: began) { usleep(50_000); shared[i].pid = Session.running(shared[i].name)?.processIdentifier }
                 for _ in 0..<16 where !stopped(since: began) && shared[i].pid.flatMap({ targetWindow(pid: $0) }) == nil { usleep(50_000) }      // its window: at most the 0.8 s it always got
@@ -583,12 +622,16 @@ final class Session {
             }
         }
         guard shared[i].pid != nil else { return "Could not open \"\(name)\"." }
+        if anyApp, !shared[i].byPid, let n = NSRunningApplication(processIdentifier: shared[i].pid!)?.localizedName, !n.isEmpty {
+            if neverApp(n) { shared[i].pid = nil; return never(n) }
+            shared[i].name = n      // the name it is shown by from now on
+        }
         current = i
         items = []
         live = []
         // Switching to an app brings it to the front, the way it would for the person (20 Dec: "open Spotify" read the
         // window but left it behind the others, and Colin had to click it himself, which is the thing Wilco is for).
-        let front = keyboardHere() || reopenInFront(shared[i].name)
+        let front = keyboardHere() || reopenInFront(shared[i].place ?? NSRunningApplication(processIdentifier: shared[i].pid!)?.bundleURL?.path ?? shared[i].name)
         log("use_app", ["asked": name, "front": front])
         return nil
     }
@@ -653,7 +696,7 @@ final class Session {
         frame = t.frame
         scale = pictureScale(t.frame.size)
         live = walk(t.ax, win: t.frame, scale: scale)
-        liveAt = Date(); liveOf = t.ax; liveFrame = t.frame
+        liveAt = Date(); liveOf = t.ax; liveFrame = t.frame; liveTitle = t.title
     }
     func gate(_ it: Item) -> String? {
         // A tab only shows a page: its name can hold any word ("httpbin.org/forms/post", "The Washington Post").
@@ -697,8 +740,10 @@ final class Session {
     /// The element a step names, as it is NOW, or why it may not be used.
     /// A label is looked up on the live window (read again if the label is not there, or the element is gone).
     /// "e14" is an id from the list the agent was last shown, refused if that element has changed since.
-    /// `words`: for something that is clicked. Then words that are only text will do too, when nothing else is called so.
-    func find(_ v: Any?, typing: Bool = false, words: Bool = false) -> (Item?, String?) {
+    /// `words`: for something that is clicked. Then words that are only text will do too, when nothing else is called so. `place`: it is clicked with
+    /// the mouse, so the words themselves are given back, not the button they stand in.
+    func find(_ v: Any?, typing: Bool = false, words: Bool = false, place: Bool = false) -> (Item?, String?) {
+        shows = nil
         var raw = (v as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
         if let n = v as? NSNumber { raw = "e\(n.intValue)" }
         guard !raw.isEmpty else { return (nil, "that step names no element") }
@@ -718,6 +763,7 @@ final class Session {
             raw = String(raw[raw.index(after: q)..<raw.index(before: raw.endIndex)])
         }
         let digits = raw.lowercased().hasPrefix("e") || raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
+        let number = Int(raw) != nil        // "14": a day of a calendar that is only text comes before the id e14
         var attempt = 0, brought = false, last = 2, since: Date?
         while attempt < last {
             defer { attempt += 1 }
@@ -737,14 +783,16 @@ final class Session {
                 if let why = gate(now) { return (nil, why) }
                 return (now, nil)
             }
-            guard attempt == last - 1, Int(digits) == nil, !stopped(since: began) else { continue }
+            guard attempt == last - 1, number || Int(digits) == nil, !stopped(since: began) else { continue }
             // Only words are called so. Many websites make their menus and choices like that, and a Mac app's list has its rows as text.
             let plain = words && raw.count <= 80 ? live.filter { $0.role == "text" && $0.label.lowercased() == raw.lowercased() } : []
+            if number, plain.isEmpty { break }
             if plain.isEmpty { since = nil } else if since == nil { since = Date() }
-            let takes = plain.filter { pressOf($0.el) != nil }
-            if takes.count == 1 { return gate(takes[0]).map { (nil, $0) } ?? (takes[0], nil) }
+            let takes = plain.filter { controlOf($0.el) != nil || pressOf($0.el) != nil }
+            if takes.count == 1 { return clickOn(takes[0], place: place) }
             // It isn't in the window. Further up or down the page?
-            if !brought {
+            let inView = !plain.isEmpty || (typing && live.contains { $0.role == "text" && asSaid($0.label) == asSaid(raw) })      // the box beside "Email" has no name: not another one far away
+            if !brought, !number, !inView {
                 let away = further(raw, typing: typing)
                 if let el = away.first, bringIntoView(el) {
                     brought = true; usleep(40_000); reread()
@@ -759,7 +807,7 @@ final class Session {
             if brought { usleep(60_000); continue }
             // Nothing says that they take a click, and no button with that name has come up beside them: clicked all the same.
             if let s = since, Date().timeIntervalSince(s) > 0.25 || Date().timeIntervalSince(lastDone) > 1 {
-                if plain.count == 1 { return gate(plain[0]).map { (nil, $0) } ?? (plain[0], nil) }
+                if plain.count == 1 { return clickOn(plain[0], place: place) }
                 items = live
                 return (nil, "\(plain.count) places in the window say \"\(raw)\": \(plain.map { "e\($0.n)" }.joined(separator: ", ")). Use the id of the one you mean (the picture and centre points tell them apart).")
             }
@@ -774,8 +822,32 @@ final class Session {
         guard let now = readItem(saved.el, Basics(saved.el), n: n, win: frame, scale: scale), now.role == saved.role, now.label == saved.label else {
             return (nil, "Element e\(n) changed since you last saw the window. It was not used.")
         }
+        if now.role == "text", words { return clickOn(now, place: place) }
         if let why = gate(now) { return (nil, why) }
         return (now, nil)
+    }
+    /// The button or link these words stand in. It can be called something else than what it shows: a page's button says "Continue" and is named
+    /// "Submit order" for people who can't see it, and that name is the one in the list.
+    func controlOf(_ words: AXUIElement) -> AXUIElement? {
+        let pressed: Set<String> = ["button", "link", "checkbox", "radio", "popup", "menu button", "tab", "menu item", "disclosure", "switch"]
+        var el = words
+        for _ in 0..<8 {
+            guard let up = attr(el, kAXParentAttribute) else { return nil }
+            el = up as! AXUIElement
+            let role = str(el, kAXRoleAttribute) ?? ""
+            if let kind = roleMap[role] { return pressed.contains(kind) ? el : nil }
+            if role == "AXWebArea" || role == "AXWindow" { return nil }
+        }
+        return nil
+    }
+    var shows: String?      // find() gave back the button around the words that were asked for: these are the words
+    /// Words that are to be clicked: what takes the click, once the person's yes is there if it needs one.
+    func clickOn(_ it: Item, place: Bool) -> (Item?, String?) {
+        guard let c = controlOf(it.el), let now = readItem(c, Basics(c), n: it.n, win: frame, scale: scale) else { return gateWords(it).map { (nil, $0) } ?? (it, nil) }
+        if let why = gate(now.role == "tab" || needsPerson(now.label) || !needsPerson(it.label) ? now : it) { return (nil, why) }
+        if now.secure { return (now, nil) }
+        if !place { shows = it.label }
+        return (place ? it : now, nil)
     }
     /// What takes the click on these words, when the page says that something does: they, or a box close around them, have a press of their own. (A page
     /// can also listen on the whole of itself: then everything on it would seem to.)
@@ -792,6 +864,45 @@ final class Session {
         }
         return nil
     }
+    /// For words that are clicked: what else stands in the box that takes the click counts, too ("Total $40" in the one that says "Place order").
+    /// Only what reads like a button's name does, not a sentence ("Order within 2 hours for delivery on Monday"), and not a button of its own in there.
+    func gateWords(_ it: Item) -> String? {
+        var risky: String?, left = 60
+        func go(_ el: AXUIElement, _ depth: Int) {
+            left -= 1
+            guard left > 0, depth < 8, risky == nil else { return }
+            let v = attrs(el, [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXChildrenAttribute, kAXRoleAttribute])
+            if depth > 0, let kind = roleMap[v[4] as? String ?? ""], !["text", "image"].contains(kind) { return }
+            for case let s as String in v[0..<3] where s.split(separator: " ").count <= 4 && needsPerson(s) { risky = s; return }
+            for k in v[3] as? [AXUIElement] ?? [] { go(k, depth + 1) }
+        }
+        if let box = pressOf(it.el), !CFEqual(box, it.el) { go(box, 0) }
+        guard let r = risky, r != it.label else { return gate(it) }
+        return askOrRefuse("Press \u{201C}\(clip(r, 40))\u{201D}", at: screenCenter(it.el), label: r)
+    }
+    /// Would a real click at this point meet these words, or something that lies on top of them on the same page (a cookie bar, a dialog)? If the app
+    /// can't say, it counts as yes. Chrome answers from memory at first and looks only then, so its first answer doesn't count.
+    func onTop(_ words: AXUIElement, _ at: CGPoint) -> Bool {
+        let app = AXUIElementCreateApplication(pid), most = max(60, (axFrame(words)?.height ?? 0) * 3)
+        func inside(_ a: AXUIElement, _ b: AXUIElement, _ levels: Int) -> Bool {      // a is b, or somewhere in it
+            var el = a
+            for _ in 0...levels {
+                if CFEqual(el, b) { return true }
+                guard let up = attr(el, kAXParentAttribute) else { return false }
+                el = up as! AXUIElement
+            }
+            return false
+        }
+        var asked = 0
+        for n in 0..<4 {
+            if n > 0 { usleep(40_000) }
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(app, Float(at.x), Float(at.y), &hit) == .success, let h = hit, n > 0 else { continue }
+            asked += 1
+            if inside(h, words, 3) || (inside(words, h, 4) && (axFrame(h)?.height ?? .infinity) <= most) { return true }
+        }
+        return asked == 0
+    }
     func press(_ v: Any?) -> (String, Bool) {
         let (it, why) = find(v, words: true)
         byMouse = false
@@ -805,6 +916,7 @@ final class Session {
             } else {      // the way a person does it: a real click on the words
                 let at = CGPoint(x: c[0], y: c[1])
                 guard frontAt(at) else { return ("another window is on top of \"\(item.label)\" and \(appName) could not be brought forward; nothing was clicked", false) }
+                guard onTop(item.el, at) else { return ("something on the page is on top of \"\(item.label)\", so nothing was clicked: the picture shows what", false) }
                 mouse(at, right: false, clicks: 1); byMouse = true
                 log("press", ["element": item.n, "label": item.label, "role": "text", "ok": true, "how": "mouse"])
             }
@@ -825,9 +937,10 @@ final class Session {
         let app = AXUIElementCreateApplication(pid)
         if ["link", "button"].contains(item.role), browserNames.contains(appName.lowercased()) {
             let bar = item.role == "button" && ["back", "forward", "reload"].contains(item.label.lowercased()) && !insideWebPage(item.el)
+            if bar, attr(item.el, kAXEnabledAttribute) as? Bool == false { log("press", ["element": item.n, "ok": false, "how": "grey"]); return ("\"\(item.label)\" can't be pressed: there is no page to go to", false) }
             let away = item.role == "link" && leadsAway(item.el)
             let sends = typedHere || bringsPage.firstMatch(in: item.label, range: NSRange(item.label.startIndex..., in: item.label)) != nil
-            if bar || away || item.role == "button" { expect(sure: bar || away, mayStay: !bar, form: sends) }
+            expect(sure: bar || away, mayStay: !bar, form: sends)      // a link that leads nowhere else is one more button (href="#")
         }
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0.35) }
         let err = AXUIElementPerformAction(item.el, kAXPressAction as CFString)
@@ -835,7 +948,8 @@ final class Session {
         if item.role == "menu item" { usleep(280_000); live = [] }  // the menu takes a moment to close and apply the choice
         let ok = err == .success || (opensMenu && err == .cannotComplete)
         log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": ok])
-        return (ok ? "pressed \"\(item.label)\"" : "the app did not accept a press on \"\(item.label)\"", ok)
+        let named = shows.map { "\"\(item.label)\", which says \"\($0)\"" } ?? "\"\(item.label)\""
+        return (ok ? "pressed \(named)" : "the app did not accept a press on \(named)", ok)
     }
     /// When what is being done now was asked for: a stop after that ends it, also in the middle of one (22 Dec: "stop" while it
     /// typed a page let it type all of it, eight seconds; and a new request took the stop file away, so the old steps went on).
@@ -1077,14 +1191,23 @@ final class Session {
             }
         }
         keyboardHere()
-        if due == nil, browserNames.contains(appName.lowercased()) {
-            if ["cmd+[", "cmd+]", "cmd+r"].contains(canon) { expect(sure: true) }
+        // Each of these asks for a page anew: also Return after cmd+t, or after a button that only opened the search box (25 Dec 2026).
+        if browserNames.contains(appName.lowercased()) {
+            if canon == "cmd+[" || canon == "cmd+]" {
+                let way = canon == "cmd+[" ? "back" : "forward"
+                if let b = barButton(way), attr(b, kAXEnabledAttribute) as? Bool == false { return ("there is no page to go \(way) to", false) }
+                expect(sure: true)
+            }
+            else if canon == "cmd+r" { expect(sure: true) }
             else if canon == "cmd+t" { expect(sure: false, blankToo: true) }
-            else if canon == "return" || canon == "enter" {
-                let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
-                let box = f.map { ["AXTextField", "AXSearchField", "AXComboBox"].contains(str($0, kAXRoleAttribute) ?? "") } ?? false, inside = f.map(insideWebPage) ?? false
-                if box, inside, live.isEmpty { reread() }
-                expect(sure: box && !inside && !(f.flatMap { str($0, kAXValueAttribute) } ?? "").isEmpty, mayStay: box && inside, form: true)
+            else if canon == "return" || canon == "enter", let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
+                let el = f as! AXUIElement, kind = roleMap[str(el, kAXRoleAttribute) ?? ""] ?? "", name = nameOf(el).lowercased()
+                if insideWebPage(el) { expect(sure: false, mayStay: ["field", "button", "link"].contains(kind), form: true) }
+                else if kind == "field" {      // the browser's own: its address bar, or the box for finding words on the page, which brings none
+                    if name.contains("address") || name == "smart search field" { if str(el, kAXValueAttribute)?.isEmpty == false { expect(sure: true) } }
+                    else if name.range(of: #"^\W*(find|search in)\b"#, options: .regularExpression) != nil { due = nil }
+                    else { expect(sure: false, mayStay: true, form: true) }
+                }
             }
         }
         for down in [true, false] {
@@ -1110,11 +1233,73 @@ final class Session {
             if (it.value == "1") == on { tapped = it.label; return ("\"\(it.label)\" was so already", true) }
         }
         // One misheard word, and something is closed or gone that the AI would have thought about first.
-        if it.label.range(of: #"^\W*(close|quit|exit|leave|end|hang up|clear|turn off|disable|don.?t save)\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return ("\"\(it.label)\" is for the AI", false) }
+        // "Exit full screen" is what they asked for: it is the film's own button, and only takes it back into its page.
+        if it.label.range(of: #"^\W*(close|quit|exit(?!\W+full\W?screen)|leave|end|hang up|clear|turn off|disable|don.?t save)\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return ("\"\(it.label)\" is for the AI", false) }
         items = live
         let r = press(it.label == it.label.trimmingCharacters(in: .whitespaces) ? it.label : "e\(it.n)")
-        if r.1 { tapped = it.label }
-        return r
+        guard r.1, let want = on else { if r.1 { tapped = it.label }; return r }
+        for i in 0..<14 {      // is it ticked now? Some are drawn anew when they are pressed.
+            usleep(30_000)
+            if i % 4 == 3 { reread() }
+            if let now = readItem(it.el, Basics(it.el), n: 0, win: frame, scale: scale) ?? called().first, (now.value == "1") == want { tapped = it.label; return r }
+        }
+        return ("\"\(it.label)\" was pressed and doesn't show it", false)
+    }
+    /// "Zoom in.": a map's own button when the window has one, else the page. 25 Dec: on a map the page got bigger, and the map stayed as it was.
+    /// `page`: "Make the writing bigger.", so never the map. `it`: "Make it bigger.", which may be about the words being written, or about a film.
+    func zoom(_ way: String, times: Int, page: Bool = false, it: Bool = false) -> (String, Bool) {
+        let win = targetWindow(pid: pid)?.frame ?? frame      // as it is now: the first command after a start has read no window yet
+        let seen = pageNow().flatMap { axFrame($0.el) }.map(win.intersection) ?? win
+        func buttons(_ words: String, _ called: (String) -> Bool) -> [AXUIElement] {
+            onPage(words).filter { el in ["AXButton", "AXLink"].contains(str(el, kAXRoleAttribute) ?? "") && called(nameOf(el)) && (axFrame(el).map(seen.intersects) ?? false) }
+        }
+        if it {
+            if let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map({ $0 as! AXUIElement }), takesText(f), insideWebPage(f), str(f, kAXValueAttribute)?.isEmpty == false { return ("they may mean what they are writing", false) }
+            if !buttons("full", { $0.range(of: #"^\W*((enter|exit|view|go) )?full\W?screen\b"#, options: [.regularExpression, .caseInsensitive]) != nil }).isEmpty { return ("they may mean the film", false) }
+        }
+        if !page {
+            let own = buttons(way == "out" ? "Zoom out" : "Zoom in") { asSaid($0) == (way == "out" ? "zoomout" : "zoomin") }
+            guard own.count < 2 else { return ("two things here have a button for that", false) }
+            if let b = own.first { let ok = AXUIElementPerformAction(b, kAXPressAction as CFString) == .success; log("press", ["label": nameOf(b), "how": "zoom", "ok": ok]); return ok ? ("zoomed \(way)", true) : ("its button didn't take it", false) }
+        }
+        for _ in 0..<max(1, times) { let r = key(way == "out" ? "cmd+-" : "cmd+="); if !r.1 { return r } }
+        return ("zoomed \(way)", true)
+    }
+    /// Can words be put in here?
+    func takesText(_ el: AXUIElement) -> Bool {
+        if attr(el, "AXEditableAncestor") != nil || attr(el, "AXHighestEditableAncestor") != nil { return true }
+        guard ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(str(el, kAXRoleAttribute) ?? "") else { return false }
+        var can = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &can) != .success || can.boolValue
+    }
+    /// "Paste.": into the box that has the keyboard. Where there is none a browser does nothing at all, and any other app says in its Edit menu whether
+    /// it can (files in Finder, a cell of a table).
+    func paste() -> (String, Bool) {
+        guard NSPasteboard.general.types?.isEmpty == false else { return ("there is nothing to paste", false) }
+        let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+        if !(f.map(takesText) ?? false) {
+            if browserNames.contains(appName.lowercased()) { return ("the keyboard is in no text box", false) }
+            if let m = menuItem("Edit", ["paste"]), attr(m, kAXEnabledAttribute) as? Bool == false { return ("nothing here takes it now", false) }
+        }
+        return key("cmd+v")
+    }
+    /// "Reopen the tab.": when none was closed the key does nothing.
+    func reopenTab() -> (String, Bool) {
+        let was = pageNow(), w = focusedWindow(), r = key("cmd+shift+t")
+        guard r.1 else { return r }
+        for _ in 0..<30 {
+            usleep(40_000)
+            if let now = focusedWindow(), w.map({ !CFEqual($0, now) }) ?? true { return ("the tab is back", true) }
+            if let p = pageNow(), was.map({ !CFEqual($0.el, p.el) }) ?? true { return ("the tab is back", true) }
+        }
+        return ("no tab came back", false)
+    }
+    func menuItem(_ menu: String, _ names: [String]) -> AXUIElement? {
+        func inside(_ e: AXUIElement) -> [AXUIElement] { attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+        guard let bar = attr(AXUIElementCreateApplication(pid), kAXMenuBarAttribute), let one = inside(bar as! AXUIElement).first(where: { str($0, kAXTitleAttribute) == menu }) else { return nil }
+        let all = inside(one).flatMap(inside)
+        for n in names { if let it = all.first(where: { asSaid(str($0, kAXTitleAttribute) ?? "") == n }) { return it } }
+        return nil
     }
     func copy() -> (String, Bool) {
         let before = NSPasteboard.general.changeCount
@@ -1122,6 +1307,16 @@ final class Session {
         guard r.1 else { return r }
         for _ in 0..<25 { usleep(20_000); if NSPasteboard.general.changeCount != before { return ("copied", true) } }
         return ("nothing was selected to copy", false)
+    }
+    /// "Make a new document.", from the person's own mouth: the command called so in the app's File menu, where every app has it ("New", "New Note").
+    func makeNew(_ kind: String) -> (String, Bool) {
+        let called = ["document": ["new", "newdocument", "newblankdocument", "newfile", "newtextfile"], "note": ["newnote"], "message": ["newmessage", "newemail", "newmailmessage", "newmail"], "window": ["newwindow"], "folder": ["newfolder"]][kind] ?? []
+        guard let item = menuItem("File", called), (attr(item, kAXChildrenAttribute) as? [AXUIElement] ?? []).isEmpty, attr(item, kAXEnabledAttribute) as? Bool ?? true else { return ("no such thing to make in \(appName)", false) }
+        keyboardHere(); wake(pid)
+        let ok = AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+        log("menu", ["label": "File > \(str(item, kAXTitleAttribute) ?? "")", "ok": ok])
+        if ok { usleep(250_000); live = [] }
+        return ok ? ("made a new \(kind)", true) : ("\(appName) didn't take it", false)
     }
     /// The app the person has in front of them, if it is one that may be used and has a window.
     func takeFront() -> Bool {
@@ -1158,7 +1353,8 @@ final class Session {
                 return ("scrolled \(dir) (now \(Int(next * 100))% of the way down)", true)
             }
         }
-        if end != nil {        // the keys for it move the cursor instead where text is being written
+        if end != nil {        // the keys for it move the cursor instead where text is being written, and open a file in Finder
+            guard browserNames.contains(appName.lowercased()) else { return ("nothing here has a scroll bar to go to the \(dir.lowercased()) with", false) }
             if let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute), ["AXTextField", "AXTextArea", "AXComboBox"].contains(str(f as! AXUIElement, kAXRoleAttribute) ?? "") {
                 return ("the keyboard is in a text box", false)
             }
@@ -1360,7 +1556,7 @@ final class Session {
             if !shared.isEmpty, browsers.contains(appName.lowercased()), pid > 0 {
                 // In the browser window in use, by its own keys: `open -a` would hand it to whichever copy of the
                 // browser macOS picks, which may be another window or profile than the one shared.
-                let app = AXUIElementCreateApplication(pid), before = attr(app, kAXFocusedUIElementAttribute), was = pageNow()
+                let app = AXUIElementCreateApplication(pid), boxBefore = attr(app, kAXFocusedUIElementAttribute), was = pageNow()
                 _ = key("cmd+t")
                 // The new tab's address bar: empty, and not a box on the page that was there.
                 func bar() -> AXUIElement? {
@@ -1368,9 +1564,10 @@ final class Session {
                     let el = f as! AXUIElement
                     return str(el, kAXRoleAttribute) == "AXTextField" && (str(el, kAXValueAttribute) ?? "").isEmpty && !insideWebPage(el) ? el : nil
                 }
-                for _ in 0..<30 { usleep(20_000); if let b = bar(), before.map({ !CFEqual($0, b) }) ?? true || pageNow().map({ p in was.map { !CFEqual($0.el, p.el) } ?? true }) ?? true { break } }
+                for _ in 0..<30 { usleep(20_000); if let b = bar(), boxBefore.map({ !CFEqual($0, b) }) ?? true || pageNow().map({ p in was.map { !CFEqual($0.el, p.el) } ?? true }) ?? true { break } }
                 guard let f = bar() ?? attr(app, kAXFocusedUIElementAttribute).map({ $0 as! AXUIElement }) else { return ("could not reach the address bar", false) }
-                due = Due(from: was?.at ?? "", page: was?.el, sure: true)
+                // What the new tab shows now is the page before: some have one of their own there, which is not the one that was asked for.
+                expect(sure: true)
                 let ok = AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, w as CFTypeRef) == .success
                 usleep(60_000); _ = key("return")
                 if !ok { due = nil }
@@ -1449,9 +1646,10 @@ final class Session {
             if hit?.secure == true { return (nil, "", "Refused: that point is on a password field.") }
             return (pt, hit?.label ?? "(\(Int(x)), \(Int(y)))", nil)
         }
-        let (it, why) = find(v, words: true)
+        let (it, why) = find(v, words: true, place: true)
         guard let item = it, let c = screenCenter(item.el) else { return (nil, "", why ?? "no such element") }
         if item.secure { return (nil, "", "Refused: \"\(item.label)\" is a password field.") }
+        if item.role == "text", !onTop(item.el, CGPoint(x: c[0], y: c[1])) { return (nil, "", "something on the page is on top of \"\(item.label)\", so nothing was clicked: the picture shows what") }
         return (CGPoint(x: c[0], y: c[1]), item.label, nil)
     }
     /// A real mouse event lands on whatever window is on top at that point, so before one is sent the app is brought
@@ -1469,6 +1667,28 @@ final class Session {
         log("keyboard", ["front": false])
         return false
     }
+    /// Which window a click at this point would go to, as macOS decides it. What lies on top is not enough: the Dock has a window over the whole
+    /// screen that lets every click through, and so has many a marker (25 Dec 2026). nil: it can't say. The question needs an app object (50 ms,
+    /// once): it has no window, no icon and no menu, and the activity keeps macOS from slowing down what now looks like an app that nobody sees.
+    static let appObject: NSObjectProtocol = {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        return ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "a click for the person")
+    }()
+    static func takesClick(_ at: CGPoint) -> (owner: pid_t, layer: Int)? {
+        _ = appObject
+        let n = NSWindow.windowNumber(at: NSPoint(x: at.x, y: CGDisplayBounds(CGMainDisplayID()).height - at.y), belowWindowWithWindowNumber: 0)
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        guard n > 0, let w = list.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue == n }),
+              let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue else { return nil }
+        return (owner, layer)
+    }
+    /// Another program's window that floats above all normal ones lies there (a picture in picture, the keyboard on the screen, the controls of a
+    /// call): it would get the click, and bringing the app forward doesn't help. The system's own open and save panels belong to the app.
+    func floatsOver(_ at: CGPoint) -> Bool {
+        guard let t = Session.takesClick(at), t.owner != pid, t.layer > 0 else { return false }
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        return proc_pidpath(t.owner, &path, UInt32(path.count)) <= 0 || !String(cString: path).contains("/AppKit.framework/")
+    }
     func frontAt(_ at: CGPoint) -> Bool {
         _ = questionAnswered()                     // a click waits for that: what is in front counts after it, not before
         func owner() -> pid_t? {
@@ -1480,11 +1700,11 @@ final class Session {
             }
             return nil
         }
-        if owner() == pid { return true }
+        if owner() == pid { return !floatsOver(at) }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if let t = targetWindow(pid: pid) { AXUIElementPerformAction(t.ax, kAXRaiseAction as CFString) }
-        for _ in 0..<10 { usleep(50_000); if owner() == pid { return true } }
+        for _ in 0..<10 { usleep(50_000); if owner() == pid { return !floatsOver(at) } }
         return false
     }
     func mouse(_ at: CGPoint, right: Bool, clicks: Int) {
@@ -1606,18 +1826,27 @@ final class Session {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
         var lines: [String] = []
-        did = 0; asked = false; due = nil; arrived = nil; typedHere = false
+        did = 0; asked = false; due = nil; arrived = nil; typedHere = false; typedAt = .distantPast
         var good = true
         var async = false  // key presses and clicks are delivered after we return; pressing a button is not
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
         // Time has passed since the agent last saw the window: read it afresh. The hands read it a moment ago, to see whether there is such a button.
         if !quick || Date().timeIntervalSince(liveAt) > 1 { live = [] }
-        for (i, st) in steps.prefix(60).enumerated() {
+        // What it is like before anything is done: the closing words are said only if it isn't like that any more (another app, or an hour later: what the
+        // agent was last shown says nothing about that). A step that names something reads the window anyway.
+        before = items; titleBefore = title
+        if wantsWords, !quick, let one = steps.first, one["open"] == nil, one["volume"] == nil, one["wait"] == nil { if live.isEmpty { reread() }; before = live; titleBefore = liveTitle }
+        let most = 60
+        for (i, st) in steps.prefix(most).enumerated() {
             // The step before opened a page: this one is for that page, not for the one that is still there.
             if due?.sure == true, ["wait", "open", "volume", "window"].allSatisfy({ st[$0] == nil }) {
                 let name = (st["press"] ?? st["type"] ?? st["right_click"] ?? st["double_click"]) as? String
-                arrive(due!.most, enough: name.map { n in { self.reread(); return self.live.contains { $0.role != "text" && $0.label.lowercased() == n.lowercased() } } })
+                // A button may be there before the page can hear it; a link works at once.
+                let there = arrive(5, enough: name.map { n in { ready in self.reread(); return self.live.contains { $0.label.lowercased() == n.lowercased() && $0.role != "text" && (ready || $0.role == "link") } } })
                 due = nil
+                if !there, !stopped(since: began) {
+                    lines.append("\(i + 1). Not done: the page that was asked for before this step has not come. Look at the window below before you go on."); good = false; break
+                }
             }
             if stopped(since: began) { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
             let onlyWaits = steps[(i + 1)...].allSatisfy { $0["wait"] != nil }
@@ -1625,13 +1854,14 @@ final class Session {
             var pause: UInt32 = stepPause
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
             if st["press"] != nil { r = press(st["press"]); if byMouse { pause = max(pause, 40_000); async = true } }
-            else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? ""); typedHere = typedHere || r.1 }
+            else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? ""); if r.1 { typedHere = true; typedAt = Date() } }
             else if let t = st["text"] as? String {
                 let waited = awaitFocus ? waitForFocusMove() : nil
-                r = typeHere(t, focusWaitMs: waited); pause = max(pause, 40_000); async = true
+                r = typeHere(t, focusWaitMs: waited); pause = max(pause, 40_000); async = true; typedAt = Date()
             }
             else if st["right_click"] != nil { r = rightClick(st["right_click"]) }
             else if st["double_click"] != nil { r = doubleClick(st["double_click"]); pause = max(pause, 150_000); async = true }
+            else if quick, st["key"] as? String == "cmd+shift+t" { r = reopenTab() }
             else if let k = st["key"] as? String {
                 let before = movesFocus(k) ? focused() : nil
                 r = key(k); pause = max(pause, 40_000); async = true
@@ -1649,10 +1879,12 @@ final class Session {
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
             else if quick, let names = st["tap"] as? [String] { r = tap(names, on: st["on"] as? Bool); async = true }
             else if quick, st["copy"] != nil { r = copy(); async = true }
-            else if quick, st["paste"] != nil { r = NSPasteboard.general.types?.isEmpty ?? true ? ("there is nothing to paste", false) : key("cmd+v"); async = true }
+            else if quick, let way = st["zoom"] as? String { r = zoom(way, times: (st["times"] as? NSNumber)?.intValue ?? 1, page: st["page"] != nil, it: st["it"] != nil); async = true }
+            else if quick, let kind = st["make"] as? String { r = makeNew(kind); async = true }
+            else if quick, st["paste"] != nil { r = paste(); async = true }
             else if let w = num(st["wait"]), due != nil {
                 let most = min(max(w, 0), 3000) / 1000, t = Date(), sure = due!.sure
-                let there = arrive(most, tell: onlyWaits)
+                let there = arrive(most, tell: onlyWaits, onlyPage: true)      // "Loading\u{2026}" is not what it waits for
                 r = (there ? String(format: "waited %.1f s, then the page was there", Date().timeIntervalSince(t)) : "waited", true); pause = 0
                 if !there, !sure { due = nil }
             }
@@ -1666,95 +1898,151 @@ final class Session {
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
             did += 1
             if st["wait"] == nil { awaitFocus = armed; lastDone = Date() }
-            if (settles || i + 1 < min(steps.count, 60)), due?.sure != true { usleep(pause) }
+            if (settles || i + 1 < min(steps.count, most)), due?.sure != true { usleep(pause) }
         }
+        if good, steps.count > most { good = false; lines.append("Only the first \(most) steps were done: send the other \(steps.count - most) in another call.") }
         // A page is on its way: the answer shows that page. After a button nobody knows: a moment for its page to begin, or for anything to change.
         var there = false
-        if settles, good, let d = due, d.sure || d.had != nil { there = arrive(d.most, tell: true) }
+        if settles, good, let d = due, d.sure || d.mayStay { there = arrive(d.most, tell: true) }
         due = nil
         if there { live = [] } else if settles { settle(async: async) } else { live = [] }
         return (lines.joined(separator: "\n"), good)
     }
-    /// May the person hear the agent's closing words before it has seen the result? Only when the window is no longer as the agent saw it last (`was`,
-    /// `named`), nothing was asked, and nothing new in it sounds like trouble or like a question. Otherwise it is for the agent to look first.
-    func wentWell(was: [Item], named: String) -> Bool {
+    /// May the person hear the agent's closing words before it has seen the result? Only when the window is no longer as it was before the first step,
+    /// nothing was asked, and nothing new in it sounds like trouble or like a question. Otherwise it is for the agent to look first.
+    func wentWell() -> Bool {
         guard !asked, arrived != false, !stopped(since: began) else { return false }
         let key = { (i: Item) in i.sig + "|" + (i.value ?? "") }
-        let old = Set(was.map(key)), new = items.filter { !old.contains(key($0)) }
-        if new.isEmpty && old.count == Set(items.map(key)).count && title == named { return false }
-        if title != named { return !soundsBad(title) && !Session.failed(pageNow()?.at ?? "") }      // another page or window: any page may have "please" somewhere in it
-        let before = Set(was.map(\.label))
-        return !new.contains { !before.contains($0.label) && $0.label.count <= 160 && (soundsBad($0.label) || ($0.role == "text" && $0.label.hasSuffix("?"))) }
+        let old = Set(before.map(key)), new = items.filter { !old.contains(key($0)) }
+        if new.isEmpty && old.count == Set(items.map(key)).count && title == titleBefore { return false }
+        if title != titleBefore, badName(title) { return false }
+        // Another page: any page may have "please" somewhere in it, so its name decides. A small window that has come up (an alert, the page's own too) is read.
+        let known = Set(before.map(\.label))
+        if noNumbers(title) != noNumbers(titleBefore), let p = pageNow() {
+            return !Session.failed(p.at) && !(newView && new.contains { !known.contains($0.label) && $0.role == "text" && $0.label.count <= 80 && soundsBad($0.label) })
+        }
+        return !new.contains { !known.contains($0.label) && $0.label.count <= 160 && (soundsBad($0.label) || ($0.role == "text" && $0.label.hasSuffix("?"))) }
     }
     // ---- pages (25 Dec 2026). The AI used to guess how long a page takes: `wait` 3000 after each address, also for one that was there after 0.6 s, and a
     // page that took longer was read half empty. The browser knows: another address, "loaded", and then no more change notices.
-    func pageNow() -> Page? {
-        guard browserNames.contains(appName.lowercased()), pid > 0 else { return nil }
+    func focusedWindow() -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
-        guard let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) else { return nil }
+        return (attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute)).map { $0 as! AXUIElement }
+    }
+    /// The browser's window without its page: its bars and their buttons, a few dozen things.
+    func inWindow(_ found: (AXUIElement, String) -> Bool, bars: Bool) -> AXUIElement? {
+        guard browserNames.contains(appName.lowercased()), pid > 0, let w = focusedWindow() else { return nil }
         var left = 600
         func go(_ e: AXUIElement, _ d: Int) -> AXUIElement? {
             left -= 1
             if d > 30 || left < 0 { return nil }
-            let v = attrs(e, [kAXRoleAttribute, kAXChildrenAttribute]), role = v[0] as? String ?? ""
-            if role == "AXWebArea" { return e }
-            if ["AXToolbar", "AXButton", "AXTextField", "AXRadioButton", "AXPopUpButton", "AXStaticText", "AXImage"].contains(role) { return nil }
-            for k in v[1] as? [AXUIElement] ?? [] { if let f = go(k, d + 1) { return f } }
+            let v = attrs(e, [kAXRoleAttribute, kAXChildrenAttribute]), role = v[0] as? String ?? "", kids = v[1] as? [AXUIElement] ?? []
+            if found(e, role) { return e }
+            if role == "AXWebArea" || ["AXButton", "AXTextField", "AXRadioButton", "AXPopUpButton", "AXStaticText", "AXImage"].contains(role) || (!bars && role == "AXToolbar") { return nil }
+            for k in kids { if let f = go(k, d + 1) { return f } }
             return nil
         }
-        guard let el = go(w as! AXUIElement, 0) else { return nil }
+        return go(w, 0)
+    }
+    func pageNow() -> Page? {
+        guard let el = inWindow({ _, role in role == "AXWebArea" }, bars: false) else { return nil }
         let v = attrs(el, ["AXURL", "AXLoaded"])
-        return Page(el: el, at: (v[0] as? URL)?.absoluteString ?? "", loaded: v[1] as? Bool ?? true)
+        return Page(el: el, at: (v[0] as? URL)?.absoluteString ?? "", loaded: v[1] as? Bool ?? true, title: focusedWindow().flatMap { str($0, kAXTitleAttribute) } ?? "")
+    }
+    /// The browser's own Back or Forward.
+    func barButton(_ way: String) -> AXUIElement? {
+        inWindow({ el, role in role == "AXButton" && self.nameOf(el).range(of: "^(go )?\(way)\\b", options: [.regularExpression, .caseInsensitive]) != nil }, bars: true)
     }
     static func blank(_ address: String) -> Bool { address.isEmpty || ["about:", "chrome://new", "edge://new", "brave://new", "vivaldi://new", "favorites://", "topsites://"].contains { address.hasPrefix($0) } }
     /// The browser's own page that says that there is none. It is named after the address.
     static func failed(_ address: String) -> Bool { address.hasPrefix("chrome-error") || address.hasPrefix("about:neterror") || address.hasPrefix("safari-resource:/ErrorPage") }
     func expect(sure: Bool, blankToo: Bool = false, mayStay: Bool = false, form: Bool = false) {
         guard browserNames.contains(appName.lowercased()) else { return }
+        // What an earlier step of the same call changed (a choice, a list of suggestions) is not what this one brings.
+        if mayStay || !live.isEmpty, liveAt < lastDone { reread() }
         let p = pageNow()
-        due = Due(from: p?.at ?? "", page: p?.el, sure: sure, blankToo: blankToo, had: mayStay ? words() : nil, form: form)
+        due = Due(from: p?.at ?? "", page: p?.el, title: p?.title ?? "", window: focusedWindow(), sure: sure, blankToo: blankToo, had: live.isEmpty ? nil : words(), mayStay: mayStay, form: form,
+                  typed: Date().timeIntervalSince(typedAt) < 3)
     }
-    /// What the window's list says, without where it stands and without what is in the boxes.
-    func words() -> Set<String> { Set(live.map { $0.role + "|" + $0.label + ($0.role == "field" ? "" : "|" + ($0.value ?? "")) }) }
+    /// What the page says, without where it stands, without its numbers and without what is in the boxes (in Safari a button of the bar is called "stop"
+    /// while a page is on its way; clocks and players change by themselves).
+    func words() -> Set<String> {
+        let page = live.filter(\.onPage)
+        return Set((page.isEmpty ? live : page).map { $0.role + "|" + noNumbers($0.label) + (["field", "slider"].contains($0.role) ? "" : "|" + noNumbers($0.value ?? "")) })
+    }
     /// Pressing this link leads to another page (not only to another place on this one).
     func leadsAway(_ link: AXUIElement) -> Bool {
-        guard let to = (attr(link, "AXURL") as? URL)?.absoluteString, to.hasPrefix("http"), let here = pageNow()?.at else { return false }
+        guard let here = pageNow()?.at else { return false }
+        guard let to = (attr(link, "AXURL") as? URL)?.absoluteString, to.hasPrefix("http") else { return here.isEmpty }      // a browser that says of nothing where it is
         let bare = { (s: String) in s.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? s }
         return bare(to) != bare(here)
     }
     /// Until the page that is on its way is there: another one than before, it says it has loaded, and nothing has changed in it for half a second. At most
-    /// `most` seconds. `enough`: what the next step needs is there already. True: a new page has come.
+    /// `most` seconds. `enough`: what the next step needs is there already (true: the page can be used, too). `onlyPage`: something new on the same page is
+    /// not what is waited for. True: a new page has come.
     @discardableResult
-    func arrive(_ most: Double, enough: (() -> Bool)? = nil, tell: Bool = false) -> Bool {
+    func arrive(_ most: Double, enough: ((Bool) -> Bool)? = nil, tell: Bool = false, onlyPage: Bool = false) -> Bool {
         guard let d = due else { return false }
         let start = Date()
-        var came: Date?, looked = Date.distantPast, stayed = false
+        var came: Date?, loaded: Date?, moved: Date?, looked = Date.distantPast, noPage: Date?, stayed = false, own = false
+        var new: Set<String> = [], had = d.had ?? [], suggested = !d.typed
+        newView = false
+        func lookAgain(_ now: Date) -> Bool {      // what is on the page now that was not, at most every 0.15 s
+            guard now.timeIntervalSince(looked) > 0.15 else { return false }
+            looked = now; reread(); new = words().subtracting(had); return true
+        }
         while Date().timeIntervalSince(start) < most, !stopped(since: began) {
             if let n = notices, n.pid == pid { n.listen(0.03) } else { usleep(30_000) }
-            let quiet = Date().timeIntervalSince(max(notices?.last ?? .distantPast, came ?? start))
-            guard let p = pageNow(), came != nil || ((d.blankToo || !Session.blank(p.at)) && (p.at != d.from || d.page.map { !CFEqual($0, p.el) } ?? true)) else {
+            let now = Date(), quiet = now.timeIntervalSince(max(notices?.last ?? .distantPast, came ?? start))
+            guard let p = pageNow() else {
+                // A small window has come up that is no page (the page's own "Please choose a size").
+                if noPage == nil { noPage = now }
+                if d.mayStay, !onlyPage, now.timeIntervalSince(noPage!) > 0.15, let w = focusedWindow(), d.window.map({ !CFEqual($0, w) }) ?? true { stayed = true; break }
+                continue
+            }
+            noPage = nil
+            // Suggestions for what was just typed come up by themselves a moment later. They are not what Return found.
+            if !suggested, came == nil, now.timeIntervalSince(d.since) > 0.5 { suggested = true; looked = now; reread(); had.formUnion(words()) }
+            // A browser that gives no page an address is judged by the name alone.
+            if came == nil, d.blankToo || (p.at.isEmpty && d.from.isEmpty ? Session.isName(p.title, of: "") : !Session.blank(p.at)) {
+                if d.page.map({ !CFEqual($0, p.el) }) ?? true { came = now; own = true }
+                else if p.at != d.from {
+                    // A site that is one page: its address runs ahead, and what it shows comes later. So it counts once that is another.
+                    if moved == nil { moved = now }
+                    let named = noNumbers(p.title) != noNumbers(d.title)
+                    if d.had == nil ? named : (suggested || named) && lookAgain(now) && !new.isEmpty && !new.contains(where: notYet) { came = now; newView = true }
+                    else if now.timeIntervalSince(moved!) > 1.5 { came = now; newView = true; whenThere = nil }
+                    else { continue }
+                }
+            }
+            guard let c = came else {
                 // It opened something on the same page: that has come, and all is quiet.
-                if came == nil, let had = d.had, Date().timeIntervalSince(d.since) > (d.sure ? 0.5 : 0.1), quiet > 0.1, Date().timeIntervalSince(looked) > 0.15 {
-                    looked = Date(); reread()
-                    let new = words().subtracting(had), only = new.count == 1 && new.first!.hasPrefix("text|")
-                    if !new.isEmpty, !only { stayed = true; break }
-                    if only, Date().timeIntervalSince(d.since) > 1.5 { break }      // one text may be a clock
+                if d.mayStay, !onlyPage, now.timeIntervalSince(d.since) > d.stayFrom, quiet > 0.1, lookAgain(now) {
+                    let only = new.count == 1 && new.first!.hasPrefix("text|")
+                    if !new.isEmpty, !only, !new.contains(where: notYet) { stayed = true; break }
+                    if only, now.timeIntervalSince(d.since) > 1.5 { break }      // one text may be a headline that changes by itself
                 }
                 continue
             }
-            if came == nil { came = Date() }
-            if tell, whenThere != nil, p.loaded || Date().timeIntervalSince(came!) > 0.4, let name = targetWindow(pid: pid)?.title, Session.isName(name, of: p.at) {
-                if !soundsBad(name) && !Session.failed(p.at) { whenThere?() }
+            if p.loaded, loaded == nil { loaded = now }
+            if asked { whenThere = nil }      // after a yes ("Place order") nobody but the agent says how it went
+            // Its name tells that it is there, unless it is the old one: a form comes back under it with what is wrong.
+            if tell, whenThere != nil, p.loaded || now.timeIntervalSince(c) > 0.4, noNumbers(p.title) != noNumbers(d.title), Session.isName(p.title, of: p.at) {
+                if !badName(p.title), !Session.failed(p.at), own || !new.contains(where: { let s = Self.said($0); return s.count <= 80 && soundsBad(s) }) { whenThere?() }
                 whenThere = nil
             }
-            if let e = enough, Date().timeIntervalSince(looked) > 0.12 { looked = Date(); if e() { due = nil; return true } }
+            let ready = p.loaded || now.timeIntervalSince(c) > 1.5
+            if let e = enough, now.timeIntervalSince(looked) > 0.12 { looked = now; if e(ready) { due = nil; break } }
             if quiet >= (p.loaded ? 0.5 : 1) { due = nil; break }      // some never say that they have loaded
+            if let l = loaded, now.timeIntervalSince(max(l, c)) > 1.2 { due = nil; break }      // and on some something always moves
         }
-        if d.sure || d.had != nil { arrived = came != nil || stayed }
-        log("arrive", ["took": Int(Date().timeIntervalSince(start) * 1000), "new": came != nil, "sure": d.sure])
+        // Something new on the page they came from is not yet what a link leads to, nor what a search finds.
+        if d.sure || d.mayStay { arrived = came != nil || (stayed && !d.sure && !d.typed) }
+        log("arrive", ["took": Int(Date().timeIntervalSince(start) * 1000), "new": came != nil, "stayed": stayed, "sure": d.sure])
         if came != nil { due = nil; lastDone = Date() }       // what isn't on it yet is waited for a moment longer (find)
         return came != nil
     }
+    static func said(_ word: String) -> String { let v = word.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false); return v.count > 1 ? String(v[1]) : word }
     /// The window is named after the page by now, not after its address or after nothing.
     static func isName(_ title: String, of address: String) -> Bool {
         let t = title.replacingOccurrences(of: #" [-\u2013\u2014] (Google Chrome|Microsoft\W*Edge|Brave|Vivaldi|Arc|Opera|Mozilla Firefox)( [-\u2013\u2014] .*)?$"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
@@ -1785,6 +2073,44 @@ final class Session {
         }
         return found
     }
+    func forSearching(_ el: AXUIElement) -> Bool {
+        let v = attrs(el, [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute]), sub = v[1] as? String ?? ""
+        guard roleMap[v[0] as? String ?? ""] == "field", sub != "AXSecureTextField", v[2] as? Bool ?? true else { return false }
+        return sub == "AXSearchField" || nameOf(el).range(of: #"\b(search|find)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    /// The page's own search box, wherever on it that is: one made for it, or one that is called so ("Search Wikipedia", "Find a recipe").
+    /// `wide`: the window is gone through too, for a browser that can't be asked for its fields (Firefox).
+    func searchBox(wide: Bool) -> AXUIElement? {
+        var boxes = onPage(nil, "AXTextFieldSearchKey", most: 40).filter(forSearching)
+        if boxes.isEmpty, wide { reread(); boxes = live.filter { $0.role == "field" && insideWebPage($0.el) }.map(\.el).filter(forSearching) }
+        return boxes.first { axFrame($0).map(frame.intersects) ?? false } ?? boxes.first
+    }
+    /// "Search for electric wheelchairs.": in the search box of the page they are on, or of the app (Mail, Music). nil: it has none (25 Dec: until then it always opened Google in another
+    /// tab, and Wikipedia, or a map, was left behind). `wait`: a page that was only just asked for may not be there yet, and many build that box last.
+    func searchHere(_ text: String, wait: Double) -> (String, Bool)? {
+        let until = Date().addingTimeInterval(wait)
+        var box: AXUIElement?, seen = CGRect.null, lookedWide = Date.distantPast
+        while true {
+            if let t = targetWindow(pid: pid) { frame = t.frame; scale = pictureScale(t.frame.size) }
+            if !browserNames.contains(appName.lowercased()) { reread(); seen = frame; box = live.first { $0.role == "field" && forSearching($0.el) }?.el; break }
+            if let p = pageNow(), !Session.blank(p.at), !Session.failed(p.at) {
+                let wide = Date().timeIntervalSince(lookedWide) > 0.5
+                if wide { lookedWide = Date() }
+                box = searchBox(wide: wide); seen = axFrame(p.el).map(frame.intersection) ?? frame
+            }
+            if box != nil || Date() >= until || stopped(since: began) { break }
+            usleep(60_000)
+        }
+        guard let b = box, !stopped(since: began) else { return nil }
+        if !(axFrame(b).map { seen.contains($0) } ?? false) { _ = bringIntoView(b); usleep(120_000) }      // it may lie just above the page's edge, behind the browser's own bar
+        guard let item = readItem(b, Basics(b), n: 1, win: frame, scale: scale), !item.secure else { return nil }
+        live = [item]; items = live; liveAt = Date()
+        defer { live = []; items = [] }
+        let typed = type("e1", text)
+        guard typed.1 else { return typed }
+        did = 1
+        return key("return")
+    }
     func bringIntoView(_ el: AXUIElement) -> Bool { AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success }
     func headings(most: Int = 40) -> [(name: String, el: AXUIElement)] {
         onPage(nil, "AXHeadingSearchKey", most: most).map { (nameOf($0).split(whereSeparator: \.isWhitespace).joined(separator: " "), $0) }.filter { !$0.0.isEmpty }
@@ -1793,20 +2119,23 @@ final class Session {
     func scrollTo(_ words: String) -> (String, Bool) {
         let want = words.replacingOccurrences(of: #"^\s*((down|up)\s+)?to\s+(the\s+)?"#, with: "", options: [.regularExpression, .caseInsensitive]).lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: " \"'.\u{201C}\u{201D}"))
+        // Some write "down a bit". A heading "Up next" would still be one.
+        let way = words.range(of: #"^\s*(scroll\s+)?(down|up)\b(?!\s+to\b)"#, options: [.regularExpression, .caseInsensitive]).map { words[$0].lowercased().hasSuffix("up") ? "up" : "down" }
         guard !want.isEmpty, pageNow() != nil else {
-            if let way = ["down", "up"].first(where: { words.lowercased().hasPrefix($0) }) { return scroll(way) }
-            log("scroll", ["how": "words", "ok": false])
+            if let w = way { return scroll(w) }
+            log("scroll", ["how": "a place", "ok": false])
             return ("scroll takes down, up, top or bottom here", false)
         }
         let heads = onPage(want, "AXHeadingSearchKey").map { (nameOf($0).lowercased(), $0) }
+        if let w = way, !heads.contains(where: { $0.0 == want }) { return scroll(w) }
         let el = heads.first { $0.0 == want }?.1 ?? heads.first { $0.0.hasPrefix(want) }?.1 ?? heads.first?.1 ?? onPage(want).first
         guard let to = el, bringIntoView(to) else {
             let all = headings().map(\.name)
-            log("scroll", ["how": "words", "ok": false])
+            log("scroll", ["how": "a place", "ok": false])
             return ("the page has no \"\(words)\" on it" + (all.isEmpty ? "" : ". Its headings: " + String(all.joined(separator: "; ").prefix(600))), false)
         }
         live = []
-        log("scroll", ["how": "words", "ok": true])
+        log("scroll", ["how": "a place", "ok": true])
         return ("scrolled to \"\(words)\"", true)
     }
 
@@ -1831,9 +2160,13 @@ final class Session {
     }
 }
 
-/// "Please enter a valid date.", "404 Not Found", "This site can't be reached".
+/// "Please enter a valid date.", "404 Not Found", "This site can't be reached", "Your card was declined."
 func soundsBad(_ s: String) -> Bool {
-    s.range(of: #"\b(errors?|sorry|oops|problem|invalid|incorrect|required|missing|fail(ed|ure)?|denied|expired|unavailable|unable|blocked|wrong|refused|warning|try again|please|not (found|allowed|available|valid|supported|saved|sent)|could not|cannot|(can|could|did|does|is|was|wo)n?['\u2019]t)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    s.range(of: #"\b(errors?|sorry|oops|problem|invalid|incorrect|required|missing|fail(ed|ure)?|denied|declined|expired|unavailable|unable|blocked|wrong|refused|warning|try again|please|out of stock|sold out|no (\w+ )?(results|matches)|nothing (was )?found|already (taken|in use|exists)|must (be|contain|have)|too (short|long|many|weak)|not (found|allowed|available|valid|supported|saved|sent|match)|could not|cannot|(can|could|did|does|is|was|wo)n?['\u2019]t)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+}
+/// A page that is called so is not the one that was asked for: it wants to know first who, or whether somebody, is there.
+func badName(_ title: String) -> Bool {
+    soundsBad(title) || title.range(of: #"^\W*(sign|log)[- ]?in\b|\blogin\b|just a moment|attention required|captcha|verify (that )?you|are you (a )?(human|robot)|unusual traffic|security check"#, options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 // ---------------------------------------------------------------- MCP over stdio (newline-delimited JSON-RPC)
@@ -1863,7 +2196,7 @@ let stepSchema: [String: Any] = [
         "wait": ["type": "integer", "description": "milliseconds; rarely needed: a page that opens and a button that comes up are waited for"],
     ],
 ]
-let toolList: [[String: Any]] = [
+var toolList: [[String: Any]] { [      // made when it is asked for: whether a yes can be asked for is only known further down
     ["name": "look",
      "description": "See the app the person shared: a picture of its window plus a list of its buttons, fields and text, each with an id. Use it when you have not seen this app yet, or when what you will press depends on what is on screen now.",
      "inputSchema": ["type": "object", "properties": ["app": ["type": "string", "description": "Optional: which shared app to look at (it is switched to first). Without it, the app last used."]]]],
@@ -1875,11 +2208,12 @@ let toolList: [[String: Any]] = [
     ["name": "use_app",
      "description": anyApp ? "Switch to any app on this Mac by its name: it is opened if needed and brought to the front, and you see it. Terminals and password managers are refused." : "Switch to another app the person shared: it is opened if needed and brought to the front, and you see it. Only apps on the shared list work.",
      "inputSchema": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"]]],
-]
+] }
 /// VD_SAY=1 (talk.sh, hands-free with Claude): `do` takes the agent's closing words too, and the person hears them as soon as the steps have worked. Until
 /// the agent has looked at the result and says them itself, 0.6 s go by (25 Dec 2026). It looks all the same, and tells them when it isn't as it said.
 let saysEarly = ProcessInfo.processInfo.environment["VD_SAY"] == "1"
 let heardLine = "The person has heard: "      // hear.py says the words when an answer begins like this
+let notHeardLine = "The person has NOT heard "      // else some take it that they have, and nobody says anything
 let closingWords: [String: Any] = ["type": "string", "description": "The closing words, said out loud the moment these steps have worked, in two to five words (\"Bold now.\", \"Added apples.\", \"The article is open.\"), so that the person doesn't wait for your answer. \"\" when more is to do after these steps, when the answer still has to be read in the window, or when you have a question."]
 func withClosingWords(_ tool: [String: Any]) -> [String: Any] {
     guard saysEarly, tool["name"] as? String == "do", var schema = tool["inputSchema"] as? [String: Any], var props = schema["properties"] as? [String: Any] else { return tool }
@@ -1939,7 +2273,6 @@ func runMCP(_ s: Session) {
                 if steps.isEmpty, let str = a["steps"] as? String, let d = str.data(using: .utf8) { steps = (try? JSONSerialization.jsonObject(with: d) as? [[String: Any]]) ?? [] }
                 if steps.isEmpty { content.append(["type": "text", "text": "do needs a list of steps."]); isError = true; break }
                 if s.shared.isEmpty && ((a["app"] as? String) ?? "").isEmpty { content.append(["type": "text", "text": "Say which app: give do an app's name. Nothing was done."]); isError = true; break }
-                let was = s.items, named = s.title
                 if let app = a["app"] as? String, !app.isEmpty, app.lowercased() != s.appName.lowercased() {
                     if let why = s.useApp(app) { content.append(["type": "text", "text": why + " Nothing was done."]); isError = true; break }
                 }
@@ -1947,16 +2280,19 @@ func runMCP(_ s: Session) {
                 let mayTell = !say.isEmpty && say.count <= 200 && !say.contains("?")
                 var told = false
                 s.whenThere = mayTell ? { told = true; tellListener(say); tellOverlay(["answer": say]) } : nil
+                s.wantsWords = mayTell
                 let (report, good) = s.run(steps)
-                s.whenThere = nil
+                s.whenThere = nil; s.wantsWords = false
                 if CommandLine.arguments.contains("--do-text-only"), let (text, _) = s.look() {
                     content.append(["type": "text", "text": report + "\n\nThe window now (call look for a picture):\n" + text])
                 } else { addLook(report + "\n\nThe window now:\n") }
                 if !good { isError = true }
-                if told || (!isError && mayTell && s.wentWell(was: was, named: named)), let i = content.lastIndex(where: { $0["text"] != nil }) {
+                if told || (!isError && mayTell && s.wentWell()), let i = content.lastIndex(where: { $0["text"] != nil }) {
                     content[i]["text"] = heardLine + "\"\(say)\" If the window below shows that it isn't so, tell them in a few words what is different. If it is so, reply with just -.\n\n" + (content[i]["text"] as? String ?? "")
                     if !told { tellOverlay(["answer": say]) }
                     s.log("said", ["chars": say.count, "early": told])
+                } else if !say.isEmpty, let i = content.lastIndex(where: { $0["text"] != nil }) {
+                    content[i]["text"] = notHeardLine + "\"\(say)\" yet: see below what became of it, then tell them.\n\n" + (content[i]["text"] as? String ?? "")
                 }
             case "use_app":
                 if let why = s.useApp(a["name"] as? String ?? "") { content.append(["type": "text", "text": why]); isError = true }
@@ -1979,7 +2315,8 @@ func runMCP(_ s: Session) {
 ///   {"n": 7, "steps": [...], "to": "TextEdit"} -> {"n": 7, "ok": true, "did": 1, "app": "TextEdit", "report": "..."}
 ///   to: that app. Without it the one in front, or else "or" (with "in": "browser", the one in front only if it is a browser; with "need":
 ///   "browser", nothing at all if it is none). free: only if nothing in the window in front is called that. read: with the window's list ("text").
-///   {"has": "Save"}: is there exactly one thing to press called that, and none whose name only begins so? {"warm": true}: get ready. {"apps": true}: what runs.
+///   {"has": ["save button", "Save"]}: is there exactly one thing to press called one of these, and none whose name only begins so? {"warm": true}: get
+///   ready. {"apps": true}: what runs. {"installed": true}: every app there is, by the name people see.
 /// Whatever it can't do for sure it leaves ("ok": false), and it never asks the person anything: then the AI takes the request.
 func runHands(_ s: Session) {
     s.quick = true
@@ -1997,17 +2334,27 @@ func runHands(_ s: Session) {
         }
         let steps = m["steps"] as? [[String: Any]] ?? []
         if steps.count == 1, steps[0]["open"] != nil || steps[0]["volume"] != nil { return s.run(steps, settles: false) }      // these need no app
+        if let text = steps.first?["search"] as? String {      // what is in front counts, not a browser somewhere behind it
+            if s.takeFront() {
+                s.wake(s.pid)
+                if let r = s.searchHere(text, wait: (steps[0]["wait"] as? NSNumber)?.doubleValue ?? 0) { s.tapped = isBrowser() ? "this site" : s.appName; return r }
+            }
+            guard let web = steps[0]["else"] as? [[String: Any]] else { return ("no search box on this page", false) }
+            guard front(), isBrowser() else { return ("only in a browser", false) }
+            s.wake(s.pid); s.tapped = "Google"
+            return s.run(web, settles: false)
+        }
         if let to = m["to"] as? String {
             if to.lowercased() != s.appName.lowercased() || s.pid <= 0, let why = s.useApp(to) { return (why, false) }
         } else if !front() { return ("no app to do it in", false) }
         if m["need"] as? String == "browser", !isBrowser() { return ("only in a browser", false) }
         s.wake(s.pid)
-        if let name = m["has"] as? String {
+        if let names = m["has"] as? [String] {
             s.reread()
-            let want = asSaid(name), all = s.live.filter { $0.role != "text" }.map { asSaid($0.label) }
-            return ("", !want.isEmpty && all.filter { $0 == want }.count == 1 && !all.contains { $0 != want && $0.hasPrefix(want) })
+            let want = Set(names.map(asSaid)).subtracting([""]), all = s.live.filter { $0.role != "text" }.map { asSaid($0.label) }
+            return ("", all.filter(want.contains).count == 1 && !all.contains { a in !want.contains(a) && want.contains { a.hasPrefix($0) } })
         }
-        return steps.isEmpty ? ("no steps", false) : s.run(steps, settles: m["read"] as? Bool ?? false)
+        return steps.isEmpty ? ("no steps", false) : s.run(steps, settles: m["read"] as? Bool ?? false || m["more"] != nil)      // more: the next one comes at once and needs what this one brings
     }
     send(["ready": true])
     while let line = readLine(strippingNewline: true) {
@@ -2019,6 +2366,7 @@ func runHands(_ s: Session) {
             out["apps"] = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
             out["ok"] = true; send(out); continue
         }
+        if m["installed"] != nil { out["apps"] = Session.installed().map(\.name); out["ok"] = true; send(out); continue }
         let (report, good) = one(m)
         out["ok"] = good; out["report"] = report; out["app"] = s.appName; out["did"] = s.did; out["ms"] = Int(Date().timeIntervalSince(s.began) * 1000)
         if let l = s.tapped { out["label"] = l }

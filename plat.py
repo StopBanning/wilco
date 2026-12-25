@@ -68,8 +68,8 @@ def say_cmd(here, text):
     return (["say"] if not WINDOWS else [exe(here, "vd"), "say"]) + flags + ["--", text]
 
 
-# Windows' own quiet sounds, from C:\Windows\Media, for macOS's Tink, Glass, Bottle and Pop.
-WIN_SOUNDS = {"heard": "Windows Navigation Start.wav", "needs": "Windows Notify System Generic.wav",
+# Windows' own quiet sounds, from C:\Windows\Media, for macOS's Tink, Morse, Glass, Bottle and Pop.
+WIN_SOUNDS = {"heard": "Windows Navigation Start.wav", "done": "Windows Navigation Start.wav", "needs": "Windows Notify System Generic.wav",
               "asleep": "Speech Sleep.wav", "awake": "Speech On.wav"}
 
 
