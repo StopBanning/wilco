@@ -195,13 +195,16 @@ let walkLimit = 400
 /// read for the 129 in view (187 ms, now 28), the end of such a page was never reached, and a list that scrolls in itself (mail, a chat) filled the list with rows nobody sees.
 /// VD_WHOLE_PAGE=1 goes through the page as before (to compare the two).
 let wholePage = ProcessInfo.processInfo.environment["VD_WHOLE_PAGE"] == "1"
-func inView(_ page: AXUIElement) -> [AXUIElement]? {
+func inView(_ page: AXUIElement, _ win: CGRect) -> [AXUIElement]? {
     // The first is Chrome's own, the second Safari's (its engine, macOS 27.2: a very long page 97 ms, now 27; rows behind the bars and in the scrolled part of a list no longer come up). Firefox: not tried.
     guard !wholePage, attr(page, "ChromeAXNodeId") != nil || attr(page, "AXCaretBrowsingEnabled") != nil else { return nil }
+        // A mail program may show a letter at its full height in a scroll area of the Mac's (25 Dec 2026, in a window of my own): the page knows nothing of that, all of it counts as being in view, and the
+        // end of a long one was cut off. There every place is the real one, so going through it leaves out what is outside the window, as before.
+        if let up = attr(page, kAXParentAttribute), let f = axFrame(up as! AXUIElement), f.height > win.height * 1.2 { return nil }
     var v: CFTypeRef?
     let ask: [String: Any] = ["AXSearchKey": "AXAnyTypeSearchKey", "AXDirection": "AXDirectionNext", "AXResultsLimit": 5000, "AXVisibleOnly": true]
     guard AXUIElementCopyParameterizedAttributeValue(page, "AXUIElementsForSearchPredicate" as CFString, ask as CFDictionary, &v) == .success,
-          let all = v as? [AXUIElement], !all.isEmpty else { return nil }
+          let all = v as? [AXUIElement], !all.isEmpty, all.count < 5000 else { return nil }      // 5000: there may be more, and the end is what would be missing
     return all
 }
 /// What to go through inside something that scrolls. A Mac app's list (mail, files, songs) has one child for every row, seen or not, and after them its columns and header; it can say which rows show.
@@ -237,7 +240,7 @@ func walk(_ root: AXUIElement, win: CGRect, scale: CGFloat) -> [Item] {
     }
     go(root, 0, page: false)
     for (el, depth) in pages {
-        guard let all = inView(el) else { go(el, depth, page: true); continue }
+        guard let all = inView(el, win) else { go(el, depth, page: true); continue }
         for k in all {
             if out.count >= walkLimit { lastWalkCut = true; break }
             if var it = readItem(k, Basics(k, kids: false), n: out.count + 1, win: win, scale: scale) { it.onPage = true; out.append(it) }
@@ -437,7 +440,7 @@ let riskyKeys: [String: String] = [
     "option+cmd+w": "closes every window", "option+cmd+escape": "force quit", "cmd+delete": "moves to the Trash",
     "shift+cmd+delete": "empties the Trash", "option+shift+cmd+delete": "empties the Trash", "ctrl+cmd+q": "locks the screen",
     "shift+cmd+q": "logs out", "option+shift+cmd+q": "logs out", "cmd+return": "often sends", "shift+cmd+d": "often sends mail",
-    "cmd+d": "can choose Don't Save", "ctrl+option+cmd+delete": "deletes",
+    "cmd+d": "can choose Don't Save", "ctrl+option+cmd+delete": "deletes", "option+cmd+delete": "deletes at once",
 ]
 
 /// The app in front. Asked of Accessibility, not NSWorkspace: a command-line run has no run loop, so NSWorkspace never sees
@@ -1013,11 +1016,19 @@ final class Session {
             expect(sure: bar || away, mayStay: !bar, form: sends)      // a link that leads nowhere else is one more button (href="#")
         }
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0.35) }
+        let window = focusedWindow()
         let err = AXUIElementPerformAction(item.el, kAXPressAction as CFString)
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0); usleep(150_000); live = [] }
         if item.role == "menu item" { usleep(280_000); live = [] }  // the menu takes a moment to close and apply the choice
-        let ok = err == .success || (opensMenu && err == .cannotComplete)
-        log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": ok])
+        // "Could not complete": the app got the press and is busy with it (a question came up in the middle of it). Any other error may be one, or a panel that closed itself during the press on its
+        // "Open": that one was done, too (25 Dec 2026, macOS 27.2.1). Until then the steps after it were left out, and the AI was told that nothing had been pressed.
+        var ok = err == .success || err == .cannotComplete
+        for _ in 0..<15 where !ok {
+            var role: CFTypeRef?
+            if AXUIElementCopyAttributeValue(item.el, kAXRoleAttribute as CFString, &role) == .invalidUIElement { ok = true }
+            else if let now = focusedWindow(), let was = window, !CFEqual(now, was) { ok = true } else { usleep(20_000) }
+        }
+        log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": ok, "answer": Int(err.rawValue)])
         let named = shows.map { "\"\(item.label)\", which says \"\($0)\"" } ?? "\"\(item.label)\""
         return (ok ? "pressed \(named)" : "the app did not accept a press on \(named)", ok)
     }
@@ -1025,14 +1036,20 @@ final class Session {
     func choose(_ item: Item) -> (String, Bool) {
         guard let c = screenCenter(item.el) else { return ("\"\(item.label)\" is gone from the window", false) }
         tellOverlay(["point": c, "press": true])
-        var child = item.el, how = "mouse"
-        for _ in 0..<4 {
-            guard let up = attr(child, kAXParentAttribute) else { break }
+        // Seen in the real Finder (25 Dec 2026, macOS 27.2): among icons there is a list in a list, and only the outer one lets itself be told, with the row of the inner one; in columns
+        // the list answers that it can't, and does it. So what counts is what is chosen afterwards.
+        var at = item.el, row: AXUIElement?, how = "mouse"
+        for _ in 0..<6 {
+            guard let up = attr(at, kAXParentAttribute) else { break }
             let list = up as! AXUIElement, role = str(list, kAXRoleAttribute) ?? ""
-            guard ["AXOutline", "AXTable", "AXList"].contains(role) else { child = list; continue }
-            let which = (role == "AXList" ? "AXSelectedChildren" : "AXSelectedRows") as CFString
+            guard ["AXOutline", "AXTable", "AXList"].contains(role) else { if row != nil { break }; at = list; continue }
+            let child = row ?? at, which = (role == "AXList" ? "AXSelectedChildren" : "AXSelectedRows") as CFString
+            row = child; at = list
+            var can = DarwinBoolean(false)
+            guard AXUIElementIsAttributeSettable(list, which, &can) == .success, can.boolValue else { continue }
             func chosen() -> Bool { let all = attr(list, which as String) as? [AXUIElement] ?? []; return all.count == 1 && CFEqual(all[0], child) }
-            if chosen() { how = "was so" } else if AXUIElementSetAttributeValue(list, which, [child] as CFArray) == .success {
+            if chosen() { how = "was so" } else {
+                AXUIElementSetAttributeValue(list, which, [child] as CFArray)
                 for _ in 0..<15 where how == "mouse" { if chosen() { how = "its list" } else { usleep(20_000) } }
             }
             if how != "mouse" { AXUIElementSetAttributeValue(list, kAXFocusedAttribute as CFString, kCFBooleanTrue) }      // the next key is for it
@@ -1251,6 +1268,7 @@ final class Session {
         if !tabClose, let risk = riskyKeys[canon], let why = askOrRefuse("Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
             log("key", ["key": canon, "refused": "risky"]); return (why, false)
         }
+        if ["cmd+o", "cmd+down"].contains(canon), let no = wontOpenChosen() { log("key", ["key": canon, "refused": "runs"]); return (no, false) }
         if ["return", "enter", "space"].contains(k), let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
             let el = f as! AXUIElement
             // The name the list would give it: an empty title falls through to the description (Chrome names
@@ -1545,6 +1563,7 @@ final class Session {
         let greyed = (attr(item, kAXEnabledAttribute) as? Bool) == false
         if needsPerson(label) || closeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil,
            let why = askOrRefuse("Choose \u{201C}\(clip(label, 50))\u{201D}", at: nil, label: label) { log("menu", ["label": label, "refused": true]); return (why, false) }
+        if norm(path.last ?? "").hasPrefix("open") || (str(item, "AXMenuItemCmdChar") == "O" && attr(item, "AXMenuItemCmdModifiers") as? Int == 0), let no = wontOpenChosen() { log("menu", ["label": label, "refused": "runs"]); return (no, false) }
         wake(pid)
         var ok = false
         if greyed, let top = topItem[ObjectIdentifier(item)] {
@@ -1694,23 +1713,9 @@ final class Session {
             args = [w]
         } else if w.hasPrefix("/") || w.hasPrefix("~") {
             w = ((w as NSString).expandingTildeInPath as NSString).resolvingSymlinksInPath
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: w, isDirectory: &isDir) else { return ("no file or folder at \(w)", false) }
-            let ext = (w as NSString).pathExtension.lowercased()
-            // An app by its path goes through the same rules as an app by its name (never terminals or password
-            // managers; with a list, only the chosen apps).
-            if ext == "app" {
-                let name = Bundle(path: w)?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? ((w as NSString).lastPathComponent as NSString).deletingPathExtension
-                return open(name)
-            }
-            // Never a program or a script: opening one runs it (a .command file runs in Terminal).
-            let runs: Set<String> = ["command", "sh", "zsh", "bash", "csh", "tcsh", "ksh", "fish", "tool", "terminal", "workflow", "scpt",
-                                     "scptd", "applescript", "py", "rb", "pl", "php", "js", "jar", "pkg", "mpkg", "dmg", "action",
-                                     "osax", "prefpane", "bundle", "plugin", "kext", "webloc", "inetloc", "fileloc", "url"]
-            if runs.contains(ext) || (!isDir.boolValue && FileManager.default.isExecutableFile(atPath: w)) {
-                log("open", ["what": w, "refused": "runs"])
-                return ("Refused: opening \((w as NSString).lastPathComponent) would run it. Wilco opens documents, folders, websites and apps, never programs or scripts.", false)
-            }
+            guard FileManager.default.fileExists(atPath: w) else { return ("no file or folder at \(w)", false) }
+            if let no = wontOpen(w) { return (no, false) }
+            if let name = Session.appName(at: w) { return open(name) }
             args = [w]
         } else {
             if neverApp(w) { return ("Refused: Wilco never opens \(w) (terminals and password managers are the person's alone).", false) }
@@ -1725,6 +1730,62 @@ final class Session {
         live = []
         return p.terminationStatus == 0 ? ("opened \(w)", true) : ("could not open \(what)", false)
     }
+    /// Where a stand-in leads: a link, or a file the Finder made with "Make Alias".
+    static func real(_ path: String) -> String {
+        let p = URL(fileURLWithPath: (path as NSString).resolvingSymlinksInPath)
+        return (try? URL(resolvingAliasFileAt: p, options: [.withoutUI, .withoutMounting]))?.path ?? p.path
+    }
+    static func appName(at path: String) -> String? {
+        let p = real(path) as NSString
+        guard p.pathExtension.lowercased() == "app" else { return nil }
+        return Bundle(path: p as String)?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? (p.lastPathComponent as NSString).deletingPathExtension
+    }
+    /// Why Wilco doesn't open what lies there. By its path or by its name in the Finder: the rules are the same. nil: a document, a folder, or an app it may use.
+    func wontOpen(_ path: String) -> String? {
+        // An app by its path goes through the same rules as an app by its name (never terminals or password
+        // managers; with a list, only the chosen apps).
+        if let name = Session.appName(at: path) {
+            if neverApp(name) || neverApp((((Session.real(path)) as NSString).lastPathComponent as NSString).deletingPathExtension) { return "Refused: Wilco never opens \(name) (terminals and password managers are the person's alone)." }
+            return anyApp || shared.contains { $0.name.lowercased() == name.lowercased() } ? nil : "Refused: \(name) is not one of the apps the person chose."
+        }
+        // Never a program or a script: opening one runs it (a .command file runs in Terminal).
+        let runs: Set<String> = ["command", "sh", "zsh", "bash", "csh", "tcsh", "ksh", "fish", "tool", "terminal", "workflow", "scpt",
+                                 "scptd", "applescript", "py", "rb", "pl", "php", "js", "jar", "pkg", "mpkg", "dmg", "action",
+                                 "osax", "prefpane", "bundle", "plugin", "kext", "webloc", "inetloc", "fileloc", "url"]
+        let w = Session.real(path)
+        var isDir: ObjCBool = false
+        let there = FileManager.default.fileExists(atPath: w, isDirectory: &isDir)
+        guard runs.contains((w as NSString).pathExtension.lowercased()) || (there && !isDir.boolValue && FileManager.default.isExecutableFile(atPath: w)) else { return nil }
+        log("open", ["what": w, "refused": "runs"])
+        return "Refused: opening \((w as NSString).lastPathComponent) would run it. Wilco opens documents, folders, websites and apps, never programs or scripts."
+    }
+    /// What is chosen in the Finder's window opens with cmd+O, cmd+down or its menu, too: is there something among it that Wilco never opens?
+    func wontOpenChosen() -> String? {
+        guard inFinder, let w = focusedWindow() else { return nil }
+        var why: String?
+        func file(_ el: AXUIElement, _ depth: Int) {
+            if let u = attr(el, "AXURL") as? URL { why = why ?? wontOpen(u.path); return }
+            if depth < 4, why == nil { for k in attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] { file(k, depth + 1) } }
+        }
+        func go(_ el: AXUIElement, _ depth: Int) {
+            let role = str(el, kAXRoleAttribute) ?? ""
+            if ["AXOutline", "AXTable", "AXList"].contains(role) { for k in attr(el, role == "AXList" ? "AXSelectedChildren" : "AXSelectedRows") as? [AXUIElement] ?? [] { file(k, 0) }; return }
+            if depth < 12, why == nil { for k in attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] { go(k, depth + 1) } }
+        }
+        go(w, 0)
+        return why
+    }
+    /// Is this in one of the Mac's panels for opening and saving? (Asking whose process it is doesn't tell: its list says it belongs to the app itself. macOS 27.2.)
+    func inPanel(_ el: AXUIElement) -> Bool {
+        var at = el
+        for _ in 0..<16 {
+            if ["open-panel", "save-panel"].contains(str(at, kAXIdentifierAttribute) ?? "") { return true }
+            guard let up = attr(at, kAXParentAttribute) else { return false }
+            at = up as! AXUIElement
+        }
+        return false
+    }
+    var inFinder: Bool { NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder" }
     /// {"volume": "up" | "down" | "mute" | "unmute" | 0-100}
     func volume(_ v: String) -> (String, Bool) {
         let l = v.lowercased()
@@ -1753,7 +1814,7 @@ final class Session {
     }
 
     /// Where a right-click or double-click goes: [x, y] in picture pixels, or a label / id from the list.
-    var pointed: Item?      // what pointOf() found by its name
+    var pointed: Item?      // what pointOf() found by its name, or the file that lies at the place
     func pointOf(_ v: Any?) -> (CGPoint?, String, String?) {
         pointed = nil
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
@@ -1763,6 +1824,7 @@ final class Session {
             guard frame.contains(pt) else { return (nil, "", "that point is outside the app's window") }
             let hit = live.filter { $0.rect.contains(CGPoint(x: x, y: y)) }.min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
             if hit?.secure == true { return (nil, "", "Refused: that point is on a password field.") }
+            if hit?.role == "file" { pointed = hit }
             return (pt, hit?.label ?? "(\(Int(x)), \(Int(y)))", nil)
         }
         let (it, why) = find(v, words: true, place: true)
@@ -1896,10 +1958,19 @@ final class Session {
         guard let at = pt else { return (why ?? "nowhere to double-click", false) }
         if needsPerson(label), let w = askOrRefuse("Double-click \u{201C}\(clip(label, 40))\u{201D}", at: [Double(at.x), Double(at.y)], label: label) { return (w, false) }
         if let f = pointed, f.role == "file" {      // it opens without the mouse
+            // In a panel for choosing a file a double click only picks it, for the app that asks. Anywhere else it opens it, and there the rules of `open` count, by what the file is: its name may hide
+            // its ending. (The Finder gives the address in every view, 25 Dec 2026, macOS 27.2.)
+            if !inPanel(f.el) {
+                let place = (attr(f.el, "AXURL") as? URL).flatMap { $0.isFileURL ? $0.path : nil }
+                if let no = wontOpen(place ?? label) { return (no, false) }
+                if let p = place, Session.appName(at: p) != nil { return open(p) }
+                if place == nil, inFinder, let w = askOrRefuse("Open \u{201C}\(clip(label, 40))\u{201D}? Wilco can't see what kind of file it is", at: [Double(at.x), Double(at.y)], label: label) { return (w, false) }
+            }
             let app = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(app, 1); defer { AXUIElementSetMessagingTimeout(app, 0) }
             tellOverlay(["point": [Double(at.x), Double(at.y)], "press": true])
             let r = AXUIElementPerformAction(f.el, "AXOpen" as CFString)
-            if r == .success || r == .cannotComplete { log("double_click", ["on": label, "how": "open"]); live = []; return ("opened \"\(label)\"", true) }
+            // The Finder answers "attribute unsupported" and opens it (macOS 27.2.1). A real double click after that would hit whatever lies there by then.
+            if r != .actionUnsupported, r != .notImplemented { log("double_click", ["on": label, "how": "open", "answer": Int(r.rawValue)]); live = []; return ("opened \"\(label)\"", true) }
         }
         guard frontAt(at), mouse(at, right: false, clicks: 2) else { return (covered("that spot") + "; nothing was clicked", false) }
         log("double_click", ["on": label]); live = []
