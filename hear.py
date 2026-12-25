@@ -1407,9 +1407,16 @@ def larynx_ready():
 
 # Early send: a piece cut after a short quiet goes at once only when it reads as a finished sentence.
 UNFINISHED = {"and", "then", "so", "but", "or", "to", "the", "a", "an", "um", "uh", "with", "of", "for", "because",
-              "like", "plus", "minus", "times", "divided", "by", "into", "on", "in", "at", "my", "your", "is", "no",
+              "like", "about", "plus", "minus", "times", "divided", "by", "into", "on", "in", "at", "my", "your", "is", "no",
               "what's", "whats", "it's", "and,", "if", "that", "this", "open", "go", "search",
               "says", "say", "called", "named", "labeled", "labelled", "titled"}   # "the button that says ... Place order"
+# They do end a sentence after some words: "How much flour is that?", "Square root of that.", "Everything you filled in." These waited 2 s for
+# nothing (25 Dec: of 3,076 requests in the recorded tests 52; of those that did go on not one ended like this). Only with an end mark.
+ENDS_SO = re.compile(r"\b(?:(?:is|was|are|were|of|about|like|than|after|before|with|without|from|do|did|does|undo|redo|read|click|press|open|close|delete|remove|change"
+                     r"|keep|save|send|copy|paste|move|fix|play|pause|stop|skip|minimi[sz]e|say|see|use|need|want|mean|means) (?:that|this)"
+                     r"|(?:fill|filled|filling|type|typed|paste|pasted|log|logged|sign|signed|zoom|zoomed|turn|turned|switch|switched)(?: (?:it|that|this|them|me|you))? (?:in|on)"
+                     r"|(?:it|that|this|all|is|talk|talking|ask|asking|story|book|video|article|page|film|movie|song|email|letter) about)$")
+
 # A very short piece that opens with a question word ("What?", "How?", "Wait,") is almost always the start of a
 # longer sentence cut at a hesitation ("Um, what's, ... sixteen times three?"), not a request: it never goes early.
 OPENERS = {"what", "what's", "whats", "how", "how's", "why", "where", "where's", "who", "who's", "which", "when",
@@ -1423,6 +1430,11 @@ def names_a_field(text):
     last = re.split(r"(?<=[.?!])\s+", text.strip())[-1]
     return word_count(last) <= 3 and FIELD_NAME.fullmatch(last.strip()) is not None
 
+def leads_on(text):
+    """Its last word is one that more usually comes after: "Search for a", but not "Square root of that."."""
+    ws = [w for w in re.findall(r"[\w']+", text.lower()) if w not in ("um", "uh", "erm")]
+    return bool(ws) and ws[-1] in UNFINISHED and ENDS_SO.search(" ".join(ws)) is None
+
 def finished(text):
     if names_no_ai(text):                         # "Change the AI ..." "to Gemini."
         return False
@@ -1433,8 +1445,7 @@ def finished(text):
     ws = [w for w in ws if w not in ("um", "uh", "erm", "")]
     if len(ws) <= 2 and (not ws or ws[0] in OPENERS):
         return False
-    last = re.sub(r"[^\w']", "", t.split()[-1].lower())
-    return last not in UNFINISHED
+    return not leads_on(t)
 
 FILLER = re.compile(r"^(um+|uh+|hmm+|mm+|ah+|oh|okay|ok|so|yeah|and)\W*$", re.I)
 
@@ -1530,7 +1541,7 @@ def choppy(text):
 WHOLE = re.compile(r"(?:undo|redo|pause)(?: it| that)?|zoom (?:in|out)|bigger|smaller|close (?:it|that)"
                    r"|submit(?: it| that)?|(?:next|previous) page|(?:press|hit) (?:enter|return)|select all", re.I)
 def whole_command(text):
-    return WHOLE.fullmatch(text.strip(" .!?,")) is not None or mine.find(text) is not None or plain_command(text) is not None
+    return WHOLE.fullmatch(text.strip(" .!?,")) is not None or mine.find(text) is not None or (plain_command(text) is not None and not leads_on(text))
 
 agent_asked = [0.0]           # when the agent last ended what it said with a question
 
@@ -1548,7 +1559,7 @@ def sure_done(text):
         return True
     if not finished(text):
         return False
-    if word_count(text) >= 3:
+    if word_count(text) >= (4 if re.search(r"\b(?:that|this|in|on|about)\W*$", text.lower()) else 3):      # "What is this?" ... "button for?"
         return True
     try:
         hit = plain_command(text)
