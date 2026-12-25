@@ -13,6 +13,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import ImageIO
+import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -33,6 +34,31 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
     var pt = CGPoint.zero, sz = CGSize.zero
     guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
     return CGRect(origin: pt, size: sz)
+}
+/// Several attributes of one element in a single question to its app, instead of one question each: every question is a trip to the other
+/// program and back, and a full page has thousands. nil for one it doesn't have. If the app can't answer them together, they are asked one by one.
+/// VD_ONE_BY_ONE=1 always asks one by one (to compare the two).
+let oneByOne = ProcessInfo.processInfo.environment["VD_ONE_BY_ONE"] == "1"
+func attrs(_ el: AXUIElement, _ names: [String]) -> [AnyObject?] {
+    var got: CFArray?
+    guard !oneByOne, AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(), &got) == .success,
+          let all = got as [AnyObject]?, all.count == names.count else { return names.map { attr(el, $0) } }
+    return all.map { v in      // what is missing comes as an error in its place, or as null
+        if v is NSNull { return nil }
+        if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
+        return v
+    }
+}
+/// What the walk needs to know of every element, whether it ends up in the list or not.
+struct Basics {
+    let role: String, sub: String, frame: CGRect?, kids: [AXUIElement]
+    init(_ el: AXUIElement) {
+        let a = attrs(el, [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute])
+        role = a[0] as? String ?? ""; sub = a[1] as? String ?? ""; kids = a[4] as? [AXUIElement] ?? []
+        var pt = CGPoint.zero, sz = CGSize.zero
+        if let p = a[2], let s = a[3], CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
+           AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) { frame = CGRect(origin: pt, size: sz) } else { frame = nil }
+    }
 }
 
 struct Item {
@@ -105,16 +131,16 @@ let roleMap: [String: String] = [
 ]
 let chromeSubroles: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
 
-func readItem(_ el: AXUIElement, n: Int, win: CGRect, scale: CGFloat) -> Item? {
-    let role = str(el, kAXRoleAttribute) ?? ""
-    guard let short = roleMap[role], let fr = axFrame(el), fr.width > 1, fr.height > 1, win.intersects(fr) else { return nil }
-    let sub = str(el, kAXSubroleAttribute) ?? ""
+func readItem(_ el: AXUIElement, _ b: Basics, n: Int, win: CGRect, scale: CGFloat) -> Item? {
+    let role = b.role, sub = b.sub
+    guard let short = roleMap[role], let fr = b.frame, fr.width > 1, fr.height > 1, win.intersects(fr) else { return nil }
     if chromeSubroles.contains(sub) { return nil }
     let secure = role == "AXSecureTextField" || sub == "AXSecureTextField"
-    var label = str(el, kAXTitleAttribute) ?? ""
-    if label.isEmpty { label = str(el, kAXDescriptionAttribute) ?? "" }
+    let words = attrs(el, [kAXTitleAttribute, kAXDescriptionAttribute] + (secure ? [] : [kAXValueAttribute]))  // a password field's value is never asked for
+    var label = words[0] as? String ?? ""
+    if label.isEmpty { label = words[1] as? String ?? "" }
     var value: String?
-    if !secure, let v = attr(el, kAXValueAttribute) {  // a password field's value is never read
+    if !secure, let v = words[2] {
         if let s = v as? String { value = s } else if let num = v as? NSNumber { value = num.stringValue }
     }
     if short == "text" { if label.isEmpty || label == value { label = value ?? label; value = nil } }
@@ -154,12 +180,12 @@ func walk(_ root: AXUIElement, win: CGRect, scale: CGFloat) -> [Item] {
     lastWalkCut = false
     func go(_ el: AXUIElement, _ depth: Int, page: Bool) {
         if depth > 40 || seen > 6000 || out.count >= walkLimit { lastWalkCut = lastWalkCut || depth <= 40; return }
-        let role = str(el, kAXRoleAttribute) ?? ""
-        if !page && role == "AXWebArea" { pages.append((el, depth)); return }
+        let b = Basics(el)
+        if !page && b.role == "AXWebArea" { pages.append((el, depth)); return }
         seen += 1
-        if let it = readItem(el, n: out.count + 1, win: win, scale: scale) { out.append(it) }
-        if depth > 1, roleMap[role] == nil, let fr = axFrame(el), fr.width > 1, fr.height > 1, !win.intersects(fr) { return }
-        if let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids { go(k, depth + 1, page: page) } }
+        if let it = readItem(el, b, n: out.count + 1, win: win, scale: scale) { out.append(it) }
+        if depth > 1, roleMap[b.role] == nil, let fr = b.frame, fr.width > 1, fr.height > 1, !win.intersects(fr) { return }
+        for k in b.kids { go(k, depth + 1, page: page) }
     }
     go(root, 0, page: false)
     for (el, depth) in pages { go(el, depth, page: true) }
@@ -213,7 +239,31 @@ func clearLeftPictures() {
     }
 }
 
+/// The window's picture straight from macOS (ScreenCaptureKit): no other program is started and nothing is written to the
+/// disk. nil if that doesn't work or takes over a second: then `screencapture` does it, as before. VD_OLD_PICTURE=1 always takes that way (to compare the two).
+let oldPicture = ProcessInfo.processInfo.environment["VD_OLD_PICTURE"] == "1"
+var pictureMisses = 0      // after three in a row this way isn't tried any more
+func directPicture(windowID: CGWindowID) -> CGImage? {
+    guard !oldPicture, pictureMisses < 3 else { return nil }
+    final class Box: @unchecked Sendable { let lock = NSLock(); var img: CGImage? }
+    let box = Box(), done = DispatchSemaphore(value: 0)
+    Task.detached {
+        defer { done.signal() }
+        guard let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+              let w = c.windows.first(where: { $0.windowID == windowID }) else { return }
+        let f = SCContentFilter(desktopIndependentWindow: w), q = SCStreamConfiguration()
+        // Every pixel the window has; jpeg() makes it smaller. Asked for in the small size, macOS makes small letters blurry (24 Dec 2026).
+        q.width = max(1, Int(f.contentRect.width * CGFloat(f.pointPixelScale))); q.height = max(1, Int(f.contentRect.height * CGFloat(f.pointPixelScale)))
+        q.showsCursor = false; q.ignoreShadowsSingleWindow = true; q.captureResolution = .best
+        let img = try? await SCScreenshotManager.captureImage(contentFilter: f, configuration: q)
+        box.lock.withLock { box.img = img }
+    }
+    let img = done.wait(timeout: .now() + 1) == .success ? box.lock.withLock { box.img } : nil
+    pictureMisses = img == nil ? pictureMisses + 1 : 0
+    return img
+}
 func capture(windowID: CGWindowID, size: CGSize) -> Data? {
+    if let img = directPicture(windowID: windowID) { return jpeg(img, size: size) }
     let tmp = NSTemporaryDirectory() + "vd-\(getpid())-\(windowID).png"
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -224,6 +274,9 @@ func capture(windowID: CGWindowID, size: CGSize) -> Data? {
     guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: tmp) as CFURL, nil),
         let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
     else { return nil }
+    return jpeg(img, size: size)
+}
+func jpeg(_ img: CGImage, size: CGSize) -> Data? {
     let w = Int(size.width.rounded()), h = Int(size.height.rounded())
     guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
@@ -582,7 +635,7 @@ final class Session {
                 return (nil, "\(hits.count) elements are labelled \"\(raw)\": \(hits.map { "e\($0.n)" }.joined(separator: ", ")). Use the id of the one you mean (the picture and centre points tell them apart).")
             }
             if let hit = hits.first {
-                guard let now = readItem(hit.el, n: hit.n, win: frame, scale: scale), now.role == hit.role, now.label == hit.label else { continue }
+                guard let now = readItem(hit.el, Basics(hit.el), n: hit.n, win: frame, scale: scale), now.role == hit.role, now.label == hit.label else { continue }
                 if let why = gate(now) { return (nil, why) }
                 return (now, nil)
             }
@@ -590,7 +643,7 @@ final class Session {
         let digits = raw.lowercased().hasPrefix("e") || raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
         guard let n = Int(digits) else { return (nil, "nothing in the window is labelled \"\(raw)\"") }
         guard let saved = items.first(where: { $0.n == n }) else { return (nil, "There is no element e\(n) in the list you were last shown.") }
-        guard let now = readItem(saved.el, n: n, win: frame, scale: scale), now.role == saved.role, now.label == saved.label else {
+        guard let now = readItem(saved.el, Basics(saved.el), n: n, win: frame, scale: scale), now.role == saved.role, now.label == saved.label else {
             return (nil, "Element e\(n) changed since you last saw the window. It was not used.")
         }
         if let why = gate(now) { return (nil, why) }
