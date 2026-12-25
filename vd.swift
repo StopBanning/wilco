@@ -198,9 +198,9 @@ let wholePage = ProcessInfo.processInfo.environment["VD_WHOLE_PAGE"] == "1"
 func inView(_ page: AXUIElement, _ win: CGRect) -> [AXUIElement]? {
     // The first is Chrome's own, the second Safari's (its engine, macOS 27.2: a very long page 97 ms, now 27; rows behind the bars and in the scrolled part of a list no longer come up). Firefox: not tried.
     guard !wholePage, attr(page, "ChromeAXNodeId") != nil || attr(page, "AXCaretBrowsingEnabled") != nil else { return nil }
-        // A mail program may show a letter at its full height in a scroll area of the Mac's (25 Dec 2026, in a window of my own): the page knows nothing of that, all of it counts as being in view, and the
-        // end of a long one was cut off. There every place is the real one, so going through it leaves out what is outside the window, as before.
-        if let up = attr(page, kAXParentAttribute), let f = axFrame(up as! AXUIElement), f.height > win.height * 1.2 { return nil }
+    // A mail program may show a letter at its full height in a scroll area of the Mac's (25 Dec 2026, in a window of my own): the page knows nothing of that, all of it counts as being in view, and the
+    // end of a long one was cut off. There every place is the real one, so going through it leaves out what is outside the window, as before.
+    if let up = attr(page, kAXParentAttribute), let f = axFrame(up as! AXUIElement), f.height > win.height * 1.2 { return nil }
     var v: CFTypeRef?
     let ask: [String: Any] = ["AXSearchKey": "AXAnyTypeSearchKey", "AXDirection": "AXDirectionNext", "AXResultsLimit": 5000, "AXVisibleOnly": true]
     guard AXUIElementCopyParameterizedAttributeValue(page, "AXUIElementsForSearchPredicate" as CFString, ask as CFDictionary, &v) == .success,
@@ -1475,13 +1475,63 @@ final class Session {
             if let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute), ["AXTextField", "AXTextArea", "AXComboBox"].contains(str(f as! AXUIElement, kAXRoleAttribute) ?? "") {
                 return ("the keyboard is in a text box", false)
             }
-            let r = key(up ? "cmd+up" : "cmd+down")
-            log("scroll", ["dir": dir.lowercased(), "how": "key"])
+            let marks = placesNow(), r = key(up ? "cmd+up" : "cmd+down"), inside = r.1 && !moved(marks) && scrollInside(up: up, end: true)
+            log("scroll", ["dir": dir.lowercased(), "how": inside ? "inside" : "key"])
             return ("scrolled to the \(dir)", r.1)
         }
-        let r = key(up ? "pageup" : "pagedown")
-        log("scroll", ["dir": up ? "up" : "down", "how": "page key"])
+        let marks = placesNow(), r = key(up ? "pageup" : "pagedown"), inside = r.1 && !moved(marks) && scrollInside(up: up, end: false)
+        log("scroll", ["dir": up ? "up" : "down", "how": inside ? "inside" : "page key"])
         return ("scrolled \(dir) one page", r.1)
+    }
+    /// Everything on the page in its order, which of it shows, and the largest part that shows in one piece.
+    func mainPart() -> (all: [AXUIElement], shows: [Bool], part: Range<Int>)? {
+        guard let p = pageNow(), let showing = inView(p.el, frame) else { return nil }
+        struct Ref: Hashable { let el: AXUIElement; static func == (a: Ref, b: Ref) -> Bool { CFEqual(a.el, b.el) }; func hash(into h: inout Hasher) { h.combine(CFHash(el)) } }
+        let all = onPage(nil, most: 5000), seen = Set(showing.map { Ref(el: $0) }), shows = all.map { seen.contains(Ref(el: $0)) }
+        var best: (Range<Int>, CGFloat)?, i = 0
+        while i < all.count {
+            guard shows[i] else { i += 1; continue }
+            var j = i, area: CGFloat = 0
+            while j < all.count, shows[j] {
+                let b = Basics(all[j], kids: false)
+                if ["AXStaticText", "AXButton", "AXImage", "AXLink"].contains(b.role), let f = b.frame { area += f.width * f.height }
+                j += 1
+            }
+            if best == nil || area > best!.1 { best = (i..<j, area) }
+            i = j
+        }
+        return best.map { (all, shows, $0.0) }
+    }
+    /// Where some of the things on the page are that show (a dozen of them, from all over it).
+    func placesNow() -> [(AXUIElement, CGRect)] {
+        guard let p = pageNow(), let all = inView(p.el, frame), all.count > 1 else { return [] }
+        return stride(from: 0, to: all.count, by: max(1, all.count / 12)).compactMap { i in axFrame(all[i]).map { (all[i], $0) } }
+    }
+    /// Has the page moved since? It begins to within 20 ms.
+    func moved(_ marks: [(AXUIElement, CGRect)]) -> Bool {
+        guard !marks.isEmpty else { return true }
+        let until = Date().addingTimeInterval(0.15)
+        repeat { usleep(8_000); if marks.contains(where: { m in axFrame(m.0).map { $0 != m.1 } ?? true }) { return true } } while Date() < until
+        return false
+    }
+    /// The page's keys move the page. In many sites something in it scrolls instead (a mail list, a chat, the text of a dialog), and then nothing had happened at all. So: to what comes next in there.
+    /// What shows stands together in the page's order; the largest such part is what they look at, and what comes right after it (or before it) is out of sight in the same list.
+    func scrollInside(up: Bool, end: Bool) -> Bool {
+        guard let (all, shows, part) = mainPart() else { return false }
+        let to = up ? (end ? 0 : part.lowerBound - part.count) : (end ? all.count - 1 : part.upperBound + part.count - 1)
+        var k = up ? part.lowerBound - 1 : part.upperBound
+        guard all.indices.contains(k), !shows[k] else { return false }
+        // Does that belong to what they look at? A menu beside the text that comes next to it in the page's order has a place of its own: at the end of a page it stays where it is.
+        let leaf: (AXUIElement) -> CGRect? = { let b = Basics($0, kids: false); return ["AXStaticText", "AXButton", "AXImage", "AXLink"].contains(b.role) ? b.frame : nil }
+        let next = (up ? Array(all[max(0, k - 40)...k]) : Array(all[k...min(all.count - 1, k + 40)])).compactMap(leaf).reduce(CGRect.null) { $0.union($1) }
+        let there = all[part].compactMap(leaf), same = there.filter { $0.midX > next.minX && $0.midX < next.maxX }, box = same.reduce(CGRect.null) { $0.union($1) }
+        func size(_ f: [CGRect]) -> CGFloat { f.reduce(0) { $0 + $1.width * $1.height } }
+        guard size(same) > size(there) * 0.4 else { return false }
+        // And it goes on below when they want to go down: a menu that waits above the window's edge ("Skip to the text") comes last in some pages, and would pull them back to the top.
+        guard up ? next.minY <= box.minY + 4 : next.maxY >= box.maxY - 4 else { return false }
+        // Only as far as what is out of sight goes on.
+        while up ? k > max(0, to) : k < min(all.count - 1, to), !shows[k + (up ? -1 : 1)] { k += up ? -1 : 1 }
+        return bringIntoView(all[k])
     }
     /// A click lands on the listed element under that point when there is one (pressed the reliable way, and held
     /// to the same rules as a press); only a point with nothing listed under it gets a real mouse click.
@@ -2308,7 +2358,7 @@ final class Session {
     func shows(_ f: CGRect, in seen: CGRect) -> Bool { f.width > 1 && f.height > 1 && seen.intersects(f) }
     /// "Search for electric wheelchairs.": in the search box of the page they are on, or of the app (Mail, Music). nil: it has none (25 Dec: until then it always opened Google in another
     /// tab, and Wikipedia, or a map, was left behind). `wait`: a page that was only just asked for may not be there yet, and many build that box last.
-    func searchHere(_ text: String, wait: Double) -> (String, Bool)? {
+    func searchHere(_ text: String, wait: Double, tries: Int = 3) -> (String, Bool)? {
         let until = Date().addingTimeInterval(wait)
         var box: AXUIElement?, seen = CGRect.null, lookedWide = Date.distantPast
         while true {
@@ -2327,11 +2377,14 @@ final class Session {
             let asked = Date()
             repeat { usleep(15_000) } while !(axFrame(b).map { shows($0, in: seen) } ?? false) && Date().timeIntervalSince(asked) < 1 && !stopped(since: began)      // some pages glide there
         }
-        guard let item = readItem(b, Basics(b), n: 1, win: frame, scale: scale), !item.secure else { return nil }
-        live = [item]; items = live; liveAt = Date()
+        let item = readItem(b, Basics(b), n: 1, win: frame, scale: scale)
+        if item?.secure == true { return nil }
         defer { live = []; items = [] }
-        let typed = type("e1", text)
-        guard typed.1 else { return typed }
+        var typed = ("", false)
+        if let it = item { live = [it]; items = live; liveAt = Date(); typed = type("e1", text) }
+        // Gone in that moment: it was the old page's, and the new one has just come (25 Dec 2026, in Chrome: with 4 s left it gave up after 0.01).
+        if !typed.1, axFrame(b) == nil, tries > 1, !stopped(since: began) { return searchHere(text, wait: max(1, until.timeIntervalSinceNow), tries: tries - 1) }
+        guard typed.1 else { return item == nil ? nil : typed }
         did = 1
         return key("return")
     }
