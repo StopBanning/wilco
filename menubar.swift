@@ -147,9 +147,9 @@ tell() { printf '{"jsonrpc":"2.0","id":%s,"method":"%s","params":{%s}}\n' "$@"; 
 { tell 1 initialize '"protocolVersion":1,"clientInfo":{"name":"wilco","version":"1"},"clientCapabilities":{}'
   tell 2 session/new '"cwd":"'"$d"'","mcpServers":[]'
   for i in {1..60}; do sleep .5; grep -q '"id": *2' out || [ -e ended ] && break; done; [ -e ended ] || sleep 4; } |
-{ exec 3<&0; "$1" acp --disable-telemetry --include-default-customizations=false --gemini-dir "$d/google" --app-data-dir wilco <&3 > out & agy=$!
+{ exec 3<&0; set -m; "$1" acp --disable-telemetry --include-default-customizations=false --gemini-dir "$d/google" --app-data-dir wilco <&3 > out & agy=$!
   for i in $(seq ${VD_GOOGLE_WAIT:-80}); do sleep .5; kill -0 $agy || break; done       # it hangs: 40 s, and it is ended
-  kill -9 $agy && touch hung; touch ended; } 2> /dev/null
+  kill -9 $agy && touch hung; kill -9 -- -$agy; touch ended; } 2> /dev/null      # and what it had started itself: set -m gives it a group of its own
 [ ! -e hung ] && grep -q modelId out && ! grep -rqs 'persist disabled telemetry' google; well=$?
 cd /; rm -rf "$d"; exit $well
 """#
