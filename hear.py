@@ -670,12 +670,11 @@ class NextVoice:
         self.p, self.since, self.proof, self.proven, self.lock = None, 0.0, False, 0.0, threading.Lock()
         self.say = shutil.which("say") or ""
         self.tries = 3 if SPEAK and not plat.WINDOWS and (os.environ.get("VD_SAY_INTO") or self.say == "/usr/bin/say") else 0
-        self.wanted = True                # not while VoiceOver does the talking
 
     def warm(self):
         """They begin to talk, or it does: one is there, or on its way. Gone, or old: another one."""
         with self.lock:
-            if self.tries < 1 or not self.wanted or a.dry or ending.is_set() or (self.p is not None and self.p.poll() is None and time.time() - self.since < self.OLD):
+            if self.tries < 1 or a.dry or ending.is_set() or (self.p is not None and self.p.poll() is None and time.time() - self.since < self.OLD):
                 return
             old, self.p, self.since = self.p, None, time.time()
             if old is not None and old.poll():                   # it can't, three times: `say` it is
@@ -752,7 +751,7 @@ def say_one(text, n):
         time.sleep(0.2)
         return
     vo = voiceover_on()
-    next_voice.wanted, by = not vo, None
+    by = None
     t0 = time.time()
     log(event="speak_start", text=text, how="voiceover" if vo else "say")
     if vo:

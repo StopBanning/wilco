@@ -750,6 +750,8 @@ if __name__ == "__main__":
            "Give me a blank page.": "'make': 'document'", "Open another window.": "'make': 'window'", "Reopen the closed tab.": "cmd+shift+t", "Bring that tab back.": "cmd+shift+t",
            "Search for the Golden Gate Bridge.": "{'search': 'Golden Gate Bridge', 'else': [{'key': 'cmd+t'}", "And search for The Who.": "{'search': 'The Who', 'else'",
            "Search for shoes on this site.": "[{'search': 'shoes'}]", "Search for a reading stand here.": "[{'search': 'reading stand'}]", "Google red pandas.": "[{'key': 'cmd+t'}", "Search for salt and pepper shakers.": "[{'search': 'salt and pepper shakers'", "Google Bonnie and Clyde.": "google.com/search?q=bonnie+and+clyde", "Look up genes.": "[{'key': 'cmd+t'}",
+           "Search the web for red pandas.": "[{'key': 'cmd+t'}", "Search Google for red pandas.": "[{'key': 'cmd+t'}", "Do a web search for red pandas.": "[{'key': 'cmd+t'}",
+           "Next, click.": "[{'tap': ['Next']}]", "Calculator, open it.": "'open': 'Calculator'", "Close, close tab.": "cmd+w", "Back, back.": "cmd+[", "Press the, the tab key.": "[{'key': 'tab'}]", "Zoom zoom in.": "'zoom': 'in'",
            "Go to Wikipedia and look up red pandas.": "en.wikipedia.org/w/index.php?search=red+pandas", "Open YouTube, then search for seated yoga.": "youtube.com/results?search_query=seated+yoga",
            "Go to YouTube. And search for seated yoga.": "youtube.com/results?search_query=seated+yoga", "Search for red pandas on Wikipedia.": "[{'key': 'cmd+t'}, {'key': 'cmd+l'}, {'type': 'Address and search bar', 'text': 'en.wikipedia.org/w/index.php?search=red+pandas'}",
            # how people wrap it, and how they say it

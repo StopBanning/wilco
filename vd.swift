@@ -793,7 +793,8 @@ final class Session {
             let takes = plain.filter { controlOf($0.el) != nil || pressOf($0.el) != nil }
             if takes.count == 1 { return clickOn(takes[0], place: place) }
             // It isn't in the window. Further up or down the page?
-            let inView = !plain.isEmpty || (typing && live.contains { $0.role == "text" && asSaid($0.label) == asSaid(raw) })      // the box beside "Email" has no name: not another one far away
+            // A heading says what a part of the page is about: "Contact" up here, and the link "Contact" down there is what they mean.
+            let inView = plain.contains { !isTitle($0.el) } || (typing && live.contains { $0.role == "text" && asSaid($0.label) == asSaid(raw) })      // the box beside "Email" has no name: not another one far away
             if !brought, !number, !inView {
                 let away = further(raw, typing: typing)
                 if let el = away.first, bringIntoView(el) {
@@ -843,6 +844,15 @@ final class Session {
         return nil
     }
     var shows: String?      // find() gave back the button around the words that were asked for: these are the words
+    func isTitle(_ words: AXUIElement) -> Bool {
+        var el = words
+        for _ in 0..<3 {
+            guard let up = attr(el, kAXParentAttribute) else { return false }
+            el = up as! AXUIElement
+            if str(el, kAXRoleAttribute) == "AXHeading" { return true }
+        }
+        return false
+    }
     /// Words that are to be clicked: what takes the click, once the person's yes is there if it needs one.
     func clickOn(_ it: Item, place: Bool) -> (Item?, String?) {
         guard let c = controlOf(it.el), let now = readItem(c, Basics(c), n: it.n, win: frame, scale: scale) else { return gateWords(it).map { (nil, $0) } ?? (it, nil) }
