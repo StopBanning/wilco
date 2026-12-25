@@ -1767,19 +1767,25 @@ func questionAnswered() -> Bool {
 }
 let textScale = CGFloat(ProcessInfo.processInfo.environment["VD_TEXT_SCALE"].flatMap { Double($0) } ?? 1)
 
-/// The mark (assets/mark.svg) as the overlay's living status light. Its colour and motion say the state at a glance:
+/// The mark (the W of assets/mark.svg) as the overlay's living status light. Its colour and motion say the state at a glance:
 /// green and swelling with your voice while it hears you, blue and bobbing while it works, amber and pulsing when it
 /// needs you, grey when asleep. VD_MARK: top (a glowing circle above the pill, the default),
 /// badge (beside it), pill (inside it), none (the old dot). Reduce Motion keeps the colours and drops the movement.
 let markStyle = ProcessInfo.processInfo.environment["VD_MARK"] ?? "top"
-let markImage: CGImage? = {
-    let dir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
-    let found = [dir, dir.deletingLastPathComponent(), dir.deletingLastPathComponent().deletingLastPathComponent()]
-        .map { $0.appendingPathComponent("assets/mark.svg") }.first { FileManager.default.fileExists(atPath: $0.path) }
-    guard let url = found, let img = NSImage(contentsOf: url) else { return nil }
-    var r = NSRect(x: 0, y: 0, width: img.size.width * 8, height: img.size.height * 8)   // its own shape, sharp
-    return img.cgImage(forProposedRect: &r, context: nil, hints: nil)
-}()
+var markImage: CGImage? { Mark.image }
+/// Drawn here and not read from the file: the app people download never had that file, so its pill had a dot and no W
+/// (found 25 Dec 2026). And only when the overlay asks for it: a plain global is made at every start of vd, also for one key.
+enum Mark {
+    static let image: CGImage? = {
+        let k: CGFloat = 8                                                  // 88 x 62 units, sharp at any size of the pill
+        guard let c = CGContext(data: nil, width: Int(88 * k), height: Int(62 * k), bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        c.translateBy(x: 0, y: 62 * k); c.scaleBy(x: k, y: -k); c.translateBy(x: -7, y: -17)      // the drawing's own corner, downwards
+        c.addLines(between: [(14, 41), (30.5, 72), (47, 46), (63.5, 72), (88, 24)].map { CGPoint(x: $0.0, y: $0.1) })
+        c.setStrokeColor(CGColor(gray: 1, alpha: 1)); c.setLineWidth(13); c.setLineCap(.round); c.setLineJoin(.round); c.strokePath()
+        return c.makeImage()
+    }()
+}
 let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 func moodColour(_ mood: String) -> NSColor {
     switch mood {
