@@ -746,6 +746,7 @@ def arm_stop_key():
 # sentence says nothing else. The same goes for a no: "No, send it to Bob instead." is a new request, and nothing is pressed.
 CONFIRM_FILE = os.path.join(plat.run_dir(), "vd-confirm-" + a.overlay_id) if a.overlay_id else None
 ANSWER_FILE = os.path.join(plat.run_dir(), "vd-answer-" + a.overlay_id) if a.overlay_id else None
+SAID_FILE = os.path.join(plat.run_dir(), "vd-said-" + a.overlay_id) if a.overlay_id else None
 confirm = [None]                     # the question waiting for an answer: {"nonce", "question"}
 making = [None]                      # a new command: (what it has asked for: "say", "do" or "sure", the words, what to do, when, the question, what they had said)
 YES = {"yes", "yeah", "yep", "yup", "yes please", "yes do it", "yes go ahead", "do it", "go ahead", "go for it", "sure",
@@ -955,15 +956,44 @@ def said_with_step(m):
             continue
         if b.get("type") == "tool_use" and isinstance(b.get("input"), dict) and b["input"].get("say"):
             with_step[b.get("id")] = " ".join(str(b["input"]["say"]).split())
-        elif b.get("type") == "tool_result" and b.get("tool_use_id") in with_step:
-            said, c = with_step.pop(b["tool_use_id"]), b.get("content")
+            if SAID_FILE:
+                threading.Thread(target=wait_for_said, args=(b.get("id"), with_step[b.get("id")]), daemon=True).start()
+        elif b.get("type") == "tool_result" and b.get("tool_use_id"):
+            said, c = with_step.pop(b["tool_use_id"], None), b.get("content")
             text = c if isinstance(c, str) else next((x.get("text") or "" for x in c or [] if isinstance(x, dict) and x.get("type") == "text"), "")
-            if text.startswith(HEARD_LINE) and not stop_seen[0]:
-                told_early[0] = said
-                busy_now()
-                log(event="said", text=said)
-                out("  ", said)
-                speak(said, answer=True)
+            if said and text.startswith(HEARD_LINE):
+                say_it_now(said)
+
+def say_it_now(said):
+    if stop_seen[0]:
+        return
+    told_early[0] = said
+    busy_now()
+    log(event="said", text=said)
+    out("  ", said)
+    speak(said, answer=True)
+
+def wait_for_said(id, said):
+    """The page they asked for is there, but the AI's answer waits until all of it has come: vd leaves a file as soon as the page has
+    its name (25 Dec: on Wikipedia 1.5 s sooner). Who takes the words out of with_step says them, here or when the answer comes."""
+    while id in with_step:
+        try:
+            with open(SAID_FILE, encoding="utf-8") as f:
+                there = " ".join(str(json.load(f).get("say")).split()) == said
+        except (OSError, ValueError, AttributeError):
+            there = False
+        if there and with_step.pop(id, None):
+            try:
+                os.remove(SAID_FILE)
+            except OSError:
+                pass
+            say_it_now(said)
+            return
+        time.sleep(0.03)
+    try:
+        os.remove(SAID_FILE)                     # its answer came first
+    except OSError:
+        pass
 
 def still_to_say(said):
     """What of its last words they haven't heard yet: "Bold now. The title is, too." after "Bold now." is only the second half."""
@@ -1219,7 +1249,7 @@ def close_question():
     pill(json=json.dumps({"confirm": ""}))
 
 def forget_question():
-    for f in filter(None, (CONFIRM_FILE, ANSWER_FILE)):
+    for f in filter(None, (CONFIRM_FILE, ANSWER_FILE, SAID_FILE)):
         try:
             os.remove(f)
         except OSError:

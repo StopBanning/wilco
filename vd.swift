@@ -267,8 +267,8 @@ func directPicture(windowID: CGWindowID) -> CGImage? {
     pictureMisses = img == nil ? pictureMisses + 1 : 0
     return img
 }
-func capture(windowID: CGWindowID, size: CGSize) -> Data? {
-    if let img = directPicture(windowID: windowID) { return jpeg(img, size: size) }
+/// The same picture by macOS's own small program, for when that didn't work.
+func screencapture(windowID: CGWindowID, size: CGSize) -> Data? {
     let tmp = NSTemporaryDirectory() + "vd-\(getpid())-\(windowID).png"
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -280,6 +280,17 @@ func capture(windowID: CGWindowID, size: CGSize) -> Data? {
         let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
     else { return nil }
     return jpeg(img, size: size)
+}
+/// A window's picture, taken on the side. `directPicture` ends after a second at the latest; what is left to do then is done here, by the one who asks.
+final class Picture: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0), windowID: CGWindowID, size: CGSize
+    private var data: Data?
+    init(windowID: CGWindowID, size: CGSize) {
+        self.windowID = windowID; self.size = size
+        _ = CGMainDisplayID()      // ScreenCaptureKit ends the whole program when it is asked on the side before the window system was ever used (25 Dec 2026)
+        DispatchQueue.global(qos: .userInteractive).async { self.data = directPicture(windowID: windowID).flatMap { jpeg($0, size: size) }; self.done.signal() }
+    }
+    func get() -> Data? { done.wait(); return data ?? screencapture(windowID: windowID, size: size) }
 }
 func jpeg(_ img: CGImage, size: CGSize) -> Data? {
     let w = Int(size.width.rounded()), h = Int(size.height.rounded())
@@ -425,8 +436,26 @@ final class ChangeNotices {
     func startOver() { listen(0.001); count = 0; last = .distantPast }
 }
 
+/// What the browser shows: its page's own element, its address, and whether it says that it has loaded.
+struct Page { let el: AXUIElement; let at: String; let loaded: Bool }
+/// A page may be on its way: an address was opened, a link pressed. `from`, `page`: what was there before. `sure`: something was asked
+/// for that does bring another page; after Return in a search box or a button it may also stay the same one. `had`: what was in the window
+/// when a link or a button was pressed. It may open something right there, and then no other page is waited for.
+struct Due { let from: String; let page: AXUIElement?; let sure: Bool; let since = Date(); var blankToo = false; var had: Set<String>? = nil; var form = false
+    /// How long it is waited for: a new tab is empty until then; a link may have been a download; a button may do nothing to be seen, but
+    /// one that sends off what was just filled in, or that is called "Search", mostly does bring a page.
+    var most: Double { sure ? (had == nil ? 5 : 2.5) : form ? 2 : 0.8 }
+}
+let bringsPage = try! NSRegularExpression(pattern: #"^\W*(search|go|find|look ?up|submit|next|previous|prev|continue|sign in|log ?in|apply|show|view|see|load|filter|results|\d+)\b"#, options: [.caseInsensitive])
+
 final class Session {
     var notices: ChangeNotices?
+    var due: Due?
+    var byMouse = false                // the last press was a click on words
+    var typedHere = false              // the last run put text in a box
+    var arrived: Bool?                 // the last run asked for another page: did it come?
+    var whenThere: (() -> Void)?       // to be told as soon as the new page has its name (runMCP)
+    var lastDone = Date.distantPast    // when a step was last done
     /// The listener's own hands (runHands): they never ask the person anything. What needs a yes is not done, and the AI takes it.
     var quick = false
     var tapped: String?        // the name of what tap() pressed
@@ -438,6 +467,7 @@ final class Session {
     var title = ""          // and the title of that window
     var asked = false       // the last run wanted the person's yes for something
     var live: [Item] = []   // the window as last read: labels are found here, so a do needs no look before it
+    var liveOf: AXUIElement?, liveFrame = CGRect.zero      // the window it was read from, and where that was
     var scale: CGFloat = 1
     var frame = CGRect.zero
     var axOn: Set<pid_t> = []
@@ -580,16 +610,21 @@ final class Session {
         scale = pictureScale(t.frame.size)
         frame = t.frame
         let t0 = Date()
-        items = walk(t.ax, win: t.frame, scale: scale)
-        live = items
+        let size = CGSize(width: t.frame.width * scale, height: t.frame.height * scale)
+        let picture = Picture(windowID: t.id, size: size)      // taken while the list is read
+        // settle() read this window a moment ago, and it was at rest then.
+        if live.isEmpty || t0.timeIntervalSince(liveAt) > 0.1 || liveOf.map({ !CFEqual($0, t.ax) }) ?? true || liveFrame != t.frame { live = walk(t.ax, win: t.frame, scale: scale) }
+        items = live
         title = t.title
         let t1 = Date()
-        let size = CGSize(width: t.frame.width * scale, height: t.frame.height * scale)
-        let jpeg = capture(windowID: t.id, size: size)
+        let jpeg = picture.get()
         let t2 = Date()
         var text = "App: \(appName). Window: \"\(t.title)\". Picture: \(Int(size.width)) x \(Int(size.height)) pixels.\n"
         if anyApp { text += "You may use any app on this Mac except terminals and password managers: give do (or look) its name to switch.\n" }
         else if shared.count > 1 { text += "Shared apps: " + shared.enumerated().map { $1.name + ($0 == current ? " (this one)" : "") }.joined(separator: ", ") + ". To act in another, give do its name (do with app and steps).\n" }
+        let onScreen = Set(items.map { $0.label.lowercased() })
+        let beyond = headings(most: 30).map(\.name).filter { !onScreen.contains($0.lowercased()) }
+        if beyond.count > 1 { text += "Headings elsewhere on this page (scroll takes such words): " + String(beyond.map { clip($0, 50) }.joined(separator: "; ").prefix(500)) + "\n" }
         var count: [String: Int] = [:]
         for it in items where it.role != "text" { count[it.label.lowercased(), default: 0] += 1 }
         text += "Elements (kind, label, centre point in picture pixels). Name one by its label; an [id] is given only where labels repeat:\n"
@@ -618,7 +653,7 @@ final class Session {
         frame = t.frame
         scale = pictureScale(t.frame.size)
         live = walk(t.ax, win: t.frame, scale: scale)
-        liveAt = Date()
+        liveAt = Date(); liveOf = t.ax; liveFrame = t.frame
     }
     func gate(_ it: Item) -> String? {
         // A tab only shows a page: its name can hold any word ("httpbin.org/forms/post", "The Washington Post").
@@ -662,7 +697,8 @@ final class Session {
     /// The element a step names, as it is NOW, or why it may not be used.
     /// A label is looked up on the live window (read again if the label is not there, or the element is gone).
     /// "e14" is an id from the list the agent was last shown, refused if that element has changed since.
-    func find(_ v: Any?, typing: Bool = false) -> (Item?, String?) {
+    /// `words`: for something that is clicked. Then words that are only text will do too, when nothing else is called so.
+    func find(_ v: Any?, typing: Bool = false, words: Bool = false) -> (Item?, String?) {
         var raw = (v as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
         if let n = v as? NSNumber { raw = "e\(n.intValue)" }
         guard !raw.isEmpty else { return (nil, "that step names no element") }
@@ -681,13 +717,16 @@ final class Session {
            let q = raw.firstIndex(of: "\""), Set(roleMap.values).union(["tab", "password field"]).contains(String(raw[..<q]).trimmingCharacters(in: .whitespaces)) {
             raw = String(raw[raw.index(after: q)..<raw.index(before: raw.endIndex)])
         }
-        for attempt in 0..<2 {
-            if live.isEmpty || attempt == 1 { reread() }
+        let digits = raw.lowercased().hasPrefix("e") || raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
+        var attempt = 0, brought = false, last = 2, since: Date?
+        while attempt < last {
+            defer { attempt += 1 }
+            if live.isEmpty || attempt >= 1 { reread() }
             var hits = live.filter { $0.role != "text" && $0.label.lowercased() == raw.lowercased() }
             // Text goes into the box, not the button beside it with the same name ("font size", "Search").
             let boxes = hits.filter { $0.role == "field" || $0.role == "time field" }
             if typing && boxes.count == 1 { hits = boxes }
-            if hits.isEmpty, attempt == 1, let known = byPlainName(raw) { hits = [known] }     // only after a fresh look
+            if hits.isEmpty, attempt >= 1, let known = byPlainName(raw) { hits = [known] }     // only after a fresh look
             if hits.isEmpty, maxBytes != nil { hits = live.filter { $0.role != "text" && $0.isCalled(raw, cut: true) } }     // a name it was shown cut short
             if hits.count > 1 {
                 items = live
@@ -698,8 +737,38 @@ final class Session {
                 if let why = gate(now) { return (nil, why) }
                 return (now, nil)
             }
+            guard attempt == last - 1, Int(digits) == nil, !stopped(since: began) else { continue }
+            // Only words are called so. Many websites make their menus and choices like that, and a Mac app's list has its rows as text.
+            let plain = words && raw.count <= 80 ? live.filter { $0.role == "text" && $0.label.lowercased() == raw.lowercased() } : []
+            if plain.isEmpty { since = nil } else if since == nil { since = Date() }
+            let takes = plain.filter { pressOf($0.el) != nil }
+            if takes.count == 1 { return gate(takes[0]).map { (nil, $0) } ?? (takes[0], nil) }
+            // It isn't in the window. Further up or down the page?
+            if !brought {
+                let away = further(raw, typing: typing)
+                if let el = away.first, bringIntoView(el) {
+                    brought = true; usleep(40_000); reread()
+                    log("further", ["found": away.count])
+                    if away.count > 1 {
+                        items = live
+                        return (nil, "\(away.count) things further on the page are called \"\(raw)\". It was scrolled to the first one: name the one you mean by its id.")
+                    }
+                    last += 5; continue      // some pages glide there
+                }
+            }
+            if brought { usleep(60_000); continue }
+            // Nothing says that they take a click, and no button with that name has come up beside them: clicked all the same.
+            if let s = since, Date().timeIntervalSince(s) > 0.25 || Date().timeIntervalSince(lastDone) > 1 {
+                if plain.count == 1 { return gate(plain[0]).map { (nil, $0) } ?? (plain[0], nil) }
+                items = live
+                return (nil, "\(plain.count) places in the window say \"\(raw)\": \(plain.map { "e\($0.n)" }.joined(separator: ", ")). Use the id of the one you mean (the picture and centre points tell them apart).")
+            }
+            // Just after a step something may still be coming up, and asking the AI again takes longer than that.
+            if Date().timeIntervalSince(lastDone) < 1 || (pageNow().map { !$0.loaded } ?? false && Date().timeIntervalSince(began) < 3) {
+                if let n = notices, n.pid == pid { n.listen(0.08) } else { usleep(80_000) }
+                last += 1
+            }
         }
-        let digits = raw.lowercased().hasPrefix("e") || raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
         guard let n = Int(digits) else { return (nil, "nothing in the window is labelled \"\(raw)\"") }
         guard let saved = items.first(where: { $0.n == n }) else { return (nil, "There is no element e\(n) in the list you were last shown.") }
         guard let now = readItem(saved.el, Basics(saved.el), n: n, win: frame, scale: scale), now.role == saved.role, now.label == saved.label else {
@@ -708,9 +777,39 @@ final class Session {
         if let why = gate(now) { return (nil, why) }
         return (now, nil)
     }
+    /// What takes the click on these words, when the page says that something does: they, or a box close around them, have a press of their own. (A page
+    /// can also listen on the whole of itself: then everything on it would seem to.)
+    func pressOf(_ words: AXUIElement) -> AXUIElement? {
+        guard let own = axFrame(words) else { return nil }
+        var el = words
+        for _ in 0..<4 {
+            var names: CFArray?
+            AXUIElementCopyActionNames(el, &names)
+            if (names as? [String] ?? []).contains(kAXPressAction) { return el }
+            guard let up = attr(el, kAXParentAttribute) else { return nil }
+            el = up as! AXUIElement
+            guard str(el, kAXRoleAttribute) == "AXGroup", let f = axFrame(el), f.height <= max(60, own.height * 3) else { return nil }
+        }
+        return nil
+    }
     func press(_ v: Any?) -> (String, Bool) {
-        let (it, why) = find(v)
+        let (it, why) = find(v, words: true)
+        byMouse = false
         guard let item = it else { log("press", ["asked": "\(v ?? "")", "refused": why ?? ""]); return (why!, false) }
+        if item.role == "text" {
+            guard let c = screenCenter(item.el) else { return ("\"\(item.label)\" is gone from the window", false) }
+            if browserNames.contains(appName.lowercased()) { expect(sure: false, mayStay: true, form: typedHere) }
+            tellOverlay(["point": c, "press": true])
+            if let own = pressOf(item.el), AXUIElementPerformAction(own, kAXPressAction as CFString) == .success {
+                log("press", ["element": item.n, "label": item.label, "role": "text", "ok": true, "how": "its box"])
+            } else {      // the way a person does it: a real click on the words
+                let at = CGPoint(x: c[0], y: c[1])
+                guard frontAt(at) else { return ("another window is on top of \"\(item.label)\" and \(appName) could not be brought forward; nothing was clicked", false) }
+                mouse(at, right: false, clicks: 1); byMouse = true
+                log("press", ["element": item.n, "label": item.label, "role": "text", "ok": true, "how": "mouse"])
+            }
+            return ("clicked on the words \"\(item.label)\"", true)
+        }
         if item.role == "field", !insideWebPage(item.el) { return putCursor(in: item) }   // a Mac app's box takes no press
         // A popup or menu button runs its menu inside the press, so the call would not come back until the menu
         // closes: give it a short limit and take "no answer" as "the menu is open".
@@ -724,6 +823,12 @@ final class Session {
         }
         let opensMenu = item.role == "popup" || item.role == "menu button"
         let app = AXUIElementCreateApplication(pid)
+        if ["link", "button"].contains(item.role), browserNames.contains(appName.lowercased()) {
+            let bar = item.role == "button" && ["back", "forward", "reload"].contains(item.label.lowercased()) && !insideWebPage(item.el)
+            let away = item.role == "link" && leadsAway(item.el)
+            let sends = typedHere || bringsPage.firstMatch(in: item.label, range: NSRange(item.label.startIndex..., in: item.label)) != nil
+            if bar || away || item.role == "button" { expect(sure: bar || away, mayStay: !bar, form: sends) }
+        }
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0.35) }
         let err = AXUIElementPerformAction(item.el, kAXPressAction as CFString)
         if opensMenu { AXUIElementSetMessagingTimeout(app, 0); usleep(150_000); live = [] }
@@ -972,6 +1077,16 @@ final class Session {
             }
         }
         keyboardHere()
+        if due == nil, browserNames.contains(appName.lowercased()) {
+            if ["cmd+[", "cmd+]", "cmd+r"].contains(canon) { expect(sure: true) }
+            else if canon == "cmd+t" { expect(sure: false, blankToo: true) }
+            else if canon == "return" || canon == "enter" {
+                let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+                let box = f.map { ["AXTextField", "AXSearchField", "AXComboBox"].contains(str($0, kAXRoleAttribute) ?? "") } ?? false, inside = f.map(insideWebPage) ?? false
+                if box, inside, live.isEmpty { reread() }
+                expect(sure: box && !inside && !(f.flatMap { str($0, kAXValueAttribute) } ?? "").isEmpty, mayStay: box && inside, form: true)
+            }
+        }
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
             e?.flags = flags
@@ -1245,10 +1360,20 @@ final class Session {
             if !shared.isEmpty, browsers.contains(appName.lowercased()), pid > 0 {
                 // In the browser window in use, by its own keys: `open -a` would hand it to whichever copy of the
                 // browser macOS picks, which may be another window or profile than the one shared.
-                _ = key("cmd+t"); usleep(350_000)
-                guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return ("could not reach the address bar", false) }
-                let ok = AXUIElementSetAttributeValue(f as! AXUIElement, kAXValueAttribute as CFString, w as CFTypeRef) == .success
+                let app = AXUIElementCreateApplication(pid), before = attr(app, kAXFocusedUIElementAttribute), was = pageNow()
+                _ = key("cmd+t")
+                // The new tab's address bar: empty, and not a box on the page that was there.
+                func bar() -> AXUIElement? {
+                    guard let f = attr(app, kAXFocusedUIElementAttribute) else { return nil }
+                    let el = f as! AXUIElement
+                    return str(el, kAXRoleAttribute) == "AXTextField" && (str(el, kAXValueAttribute) ?? "").isEmpty && !insideWebPage(el) ? el : nil
+                }
+                for _ in 0..<30 { usleep(20_000); if let b = bar(), before.map({ !CFEqual($0, b) }) ?? true || pageNow().map({ p in was.map { !CFEqual($0.el, p.el) } ?? true }) ?? true { break } }
+                guard let f = bar() ?? attr(app, kAXFocusedUIElementAttribute).map({ $0 as! AXUIElement }) else { return ("could not reach the address bar", false) }
+                due = Due(from: was?.at ?? "", page: was?.el, sure: true)
+                let ok = AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, w as CFTypeRef) == .success
                 usleep(60_000); _ = key("return")
+                if !ok { due = nil }
                 log("open", ["what": w, "how": "address bar", "ok": ok]); live = []
                 return ok ? ("opened \(w) in a new tab", true) : ("could not type the address", false)
             }
@@ -1324,7 +1449,7 @@ final class Session {
             if hit?.secure == true { return (nil, "", "Refused: that point is on a password field.") }
             return (pt, hit?.label ?? "(\(Int(x)), \(Int(y)))", nil)
         }
-        let (it, why) = find(v)
+        let (it, why) = find(v, words: true)
         guard let item = it, let c = screenCenter(item.el) else { return (nil, "", why ?? "no such element") }
         if item.secure { return (nil, "", "Refused: \"\(item.label)\" is a password field.") }
         return (CGPoint(x: c[0], y: c[1]), item.label, nil)
@@ -1481,19 +1606,26 @@ final class Session {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
         var lines: [String] = []
-        did = 0; asked = false
+        did = 0; asked = false; due = nil; arrived = nil; typedHere = false
         var good = true
         var async = false  // key presses and clicks are delivered after we return; pressing a button is not
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
         // Time has passed since the agent last saw the window: read it afresh. The hands read it a moment ago, to see whether there is such a button.
         if !quick || Date().timeIntervalSince(liveAt) > 1 { live = [] }
         for (i, st) in steps.prefix(60).enumerated() {
+            // The step before opened a page: this one is for that page, not for the one that is still there.
+            if due?.sure == true, ["wait", "open", "volume", "window"].allSatisfy({ st[$0] == nil }) {
+                let name = (st["press"] ?? st["type"] ?? st["right_click"] ?? st["double_click"]) as? String
+                arrive(due!.most, enough: name.map { n in { self.reread(); return self.live.contains { $0.role != "text" && $0.label.lowercased() == n.lowercased() } } })
+                due = nil
+            }
             if stopped(since: began) { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
+            let onlyWaits = steps[(i + 1)...].allSatisfy { $0["wait"] != nil }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
-            if st["press"] != nil { r = press(st["press"]) }
-            else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? "") }
+            if st["press"] != nil { r = press(st["press"]); if byMouse { pause = max(pause, 40_000); async = true } }
+            else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? ""); typedHere = typedHere || r.1 }
             else if let t = st["text"] as? String {
                 let waited = awaitFocus ? waitForFocusMove() : nil
                 r = typeHere(t, focusWaitMs: waited); pause = max(pause, 40_000); async = true
@@ -1506,7 +1638,10 @@ final class Session {
                 if r.1 && movesFocus(k) { focusBeforeKey = before; armed = true }
             }
             else if let c = st["click"] as? [Any], c.count == 2, let x = num(c[0]), let y = num(c[1]) { r = click(x, y); pause = max(pause, 40_000); async = true }
-            else if let d = st["scroll"] as? String { r = scroll(d); pause = max(pause, 60_000); async = true }
+            else if let d = st["scroll"] as? String {
+                r = ["down", "up", "top", "bottom"].contains(d.lowercased()) ? scroll(d) : scrollTo(d)      // some write "down a bit"
+                pause = max(pause, 60_000); async = true
+            }
             else if let o = st["open"] as? String { r = open(o); pause = max(pause, 400_000); async = true }
             else if let v = st["volume"] { r = volume("\(v)") }
             else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000) }
@@ -1515,6 +1650,12 @@ final class Session {
             else if quick, let names = st["tap"] as? [String] { r = tap(names, on: st["on"] as? Bool); async = true }
             else if quick, st["copy"] != nil { r = copy(); async = true }
             else if quick, st["paste"] != nil { r = NSPasteboard.general.types?.isEmpty ?? true ? ("there is nothing to paste", false) : key("cmd+v"); async = true }
+            else if let w = num(st["wait"]), due != nil {
+                let most = min(max(w, 0), 3000) / 1000, t = Date(), sure = due!.sure
+                let there = arrive(most, tell: onlyWaits)
+                r = (there ? String(format: "waited %.1f s, then the page was there", Date().timeIntervalSince(t)) : "waited", true); pause = 0
+                if !there, !sure { due = nil }
+            }
             else if let w = num(st["wait"]) {
                 let until = Date() + min(max(w, 0), 3000) / 1000
                 while Date() < until && !stopped(since: began) { usleep(UInt32(max(1, min(50_000, until.timeIntervalSinceNow * 1_000_000)))) }
@@ -1524,23 +1665,151 @@ final class Session {
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
             did += 1
-            if st["wait"] == nil { awaitFocus = armed }
-            if settles || i + 1 < min(steps.count, 60) { usleep(pause) }
+            if st["wait"] == nil { awaitFocus = armed; lastDone = Date() }
+            if (settles || i + 1 < min(steps.count, 60)), due?.sure != true { usleep(pause) }
         }
-        if settles { settle(async: async) } else { live = [] }
+        // A page is on its way: the answer shows that page. After a button nobody knows: a moment for its page to begin, or for anything to change.
+        var there = false
+        if settles, good, let d = due, d.sure || d.had != nil { there = arrive(d.most, tell: true) }
+        due = nil
+        if there { live = [] } else if settles { settle(async: async) } else { live = [] }
         return (lines.joined(separator: "\n"), good)
     }
     /// May the person hear the agent's closing words before it has seen the result? Only when the window is no longer as the agent saw it last (`was`,
     /// `named`), nothing was asked, and nothing new in it sounds like trouble or like a question. Otherwise it is for the agent to look first.
     func wentWell(was: [Item], named: String) -> Bool {
-        guard !asked, !stopped(since: began) else { return false }
+        guard !asked, arrived != false, !stopped(since: began) else { return false }
         let key = { (i: Item) in i.sig + "|" + (i.value ?? "") }
         let old = Set(was.map(key)), new = items.filter { !old.contains(key($0)) }
         if new.isEmpty && old.count == Set(items.map(key)).count && title == named { return false }
-        if title != named { return !soundsBad(title) }      // another page or window: any page may have "please" somewhere in it
+        if title != named { return !soundsBad(title) && !Session.failed(pageNow()?.at ?? "") }      // another page or window: any page may have "please" somewhere in it
         let before = Set(was.map(\.label))
         return !new.contains { !before.contains($0.label) && $0.label.count <= 160 && (soundsBad($0.label) || ($0.role == "text" && $0.label.hasSuffix("?"))) }
     }
+    // ---- pages (25 Dec 2026). The AI used to guess how long a page takes: `wait` 3000 after each address, also for one that was there after 0.6 s, and a
+    // page that took longer was read half empty. The browser knows: another address, "loaded", and then no more change notices.
+    func pageNow() -> Page? {
+        guard browserNames.contains(appName.lowercased()), pid > 0 else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        guard let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) else { return nil }
+        var left = 600
+        func go(_ e: AXUIElement, _ d: Int) -> AXUIElement? {
+            left -= 1
+            if d > 30 || left < 0 { return nil }
+            let v = attrs(e, [kAXRoleAttribute, kAXChildrenAttribute]), role = v[0] as? String ?? ""
+            if role == "AXWebArea" { return e }
+            if ["AXToolbar", "AXButton", "AXTextField", "AXRadioButton", "AXPopUpButton", "AXStaticText", "AXImage"].contains(role) { return nil }
+            for k in v[1] as? [AXUIElement] ?? [] { if let f = go(k, d + 1) { return f } }
+            return nil
+        }
+        guard let el = go(w as! AXUIElement, 0) else { return nil }
+        let v = attrs(el, ["AXURL", "AXLoaded"])
+        return Page(el: el, at: (v[0] as? URL)?.absoluteString ?? "", loaded: v[1] as? Bool ?? true)
+    }
+    static func blank(_ address: String) -> Bool { address.isEmpty || ["about:", "chrome://new", "edge://new", "brave://new", "vivaldi://new", "favorites://", "topsites://"].contains { address.hasPrefix($0) } }
+    /// The browser's own page that says that there is none. It is named after the address.
+    static func failed(_ address: String) -> Bool { address.hasPrefix("chrome-error") || address.hasPrefix("about:neterror") || address.hasPrefix("safari-resource:/ErrorPage") }
+    func expect(sure: Bool, blankToo: Bool = false, mayStay: Bool = false, form: Bool = false) {
+        guard browserNames.contains(appName.lowercased()) else { return }
+        let p = pageNow()
+        due = Due(from: p?.at ?? "", page: p?.el, sure: sure, blankToo: blankToo, had: mayStay ? words() : nil, form: form)
+    }
+    /// What the window's list says, without where it stands and without what is in the boxes.
+    func words() -> Set<String> { Set(live.map { $0.role + "|" + $0.label + ($0.role == "field" ? "" : "|" + ($0.value ?? "")) }) }
+    /// Pressing this link leads to another page (not only to another place on this one).
+    func leadsAway(_ link: AXUIElement) -> Bool {
+        guard let to = (attr(link, "AXURL") as? URL)?.absoluteString, to.hasPrefix("http"), let here = pageNow()?.at else { return false }
+        let bare = { (s: String) in s.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? s }
+        return bare(to) != bare(here)
+    }
+    /// Until the page that is on its way is there: another one than before, it says it has loaded, and nothing has changed in it for half a second. At most
+    /// `most` seconds. `enough`: what the next step needs is there already. True: a new page has come.
+    @discardableResult
+    func arrive(_ most: Double, enough: (() -> Bool)? = nil, tell: Bool = false) -> Bool {
+        guard let d = due else { return false }
+        let start = Date()
+        var came: Date?, looked = Date.distantPast, stayed = false
+        while Date().timeIntervalSince(start) < most, !stopped(since: began) {
+            if let n = notices, n.pid == pid { n.listen(0.03) } else { usleep(30_000) }
+            let quiet = Date().timeIntervalSince(max(notices?.last ?? .distantPast, came ?? start))
+            guard let p = pageNow(), came != nil || ((d.blankToo || !Session.blank(p.at)) && (p.at != d.from || d.page.map { !CFEqual($0, p.el) } ?? true)) else {
+                // It opened something on the same page: that has come, and all is quiet.
+                if came == nil, let had = d.had, Date().timeIntervalSince(d.since) > (d.sure ? 0.5 : 0.1), quiet > 0.1, Date().timeIntervalSince(looked) > 0.15 {
+                    looked = Date(); reread()
+                    let new = words().subtracting(had), only = new.count == 1 && new.first!.hasPrefix("text|")
+                    if !new.isEmpty, !only { stayed = true; break }
+                    if only, Date().timeIntervalSince(d.since) > 1.5 { break }      // one text may be a clock
+                }
+                continue
+            }
+            if came == nil { came = Date() }
+            if tell, whenThere != nil, p.loaded || Date().timeIntervalSince(came!) > 0.4, let name = targetWindow(pid: pid)?.title, Session.isName(name, of: p.at) {
+                if !soundsBad(name) && !Session.failed(p.at) { whenThere?() }
+                whenThere = nil
+            }
+            if let e = enough, Date().timeIntervalSince(looked) > 0.12 { looked = Date(); if e() { due = nil; return true } }
+            if quiet >= (p.loaded ? 0.5 : 1) { due = nil; break }      // some never say that they have loaded
+        }
+        if d.sure || d.had != nil { arrived = came != nil || stayed }
+        log("arrive", ["took": Int(Date().timeIntervalSince(start) * 1000), "new": came != nil, "sure": d.sure])
+        if came != nil { due = nil; lastDone = Date() }       // what isn't on it yet is waited for a moment longer (find)
+        return came != nil
+    }
+    /// The window is named after the page by now, not after its address or after nothing.
+    static func isName(_ title: String, of address: String) -> Bool {
+        let t = title.replacingOccurrences(of: #" [-\u2013\u2014] (Google Chrome|Microsoft\W*Edge|Brave|Vivaldi|Arc|Opera|Mozilla Firefox)( [-\u2013\u2014] .*)?$"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        guard t.count > 1, !["untitled", "new tab", "start page", "loading", "loading\u{2026}", "loading..."].contains(t.lowercased()) else { return false }
+        return !(!t.contains(" ") && (t.contains("/") || address.contains(t)))
+    }
+    /// Things on the page called by these words, wherever on it they are: the browser is asked, which takes it a few ms on a long page too.
+    func onPage(_ words: String?, _ kind: String = "AXAnyTypeSearchKey", most: Int = 60) -> [AXUIElement] {
+        guard let p = pageNow() else { return [] }
+        var ask: [String: Any] = ["AXSearchKey": kind, "AXDirection": "AXDirectionNext", "AXResultsLimit": most]
+        if let w = words { ask["AXSearchText"] = w }
+        var v: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(p.el, "AXUIElementsForSearchPredicate" as CFString, ask as CFDictionary, &v) == .success else { return [] }
+        return v as? [AXUIElement] ?? []
+    }
+    func nameOf(_ el: AXUIElement) -> String {
+        for a in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute] { if let s = str(el, a), !s.isEmpty { return s } }
+        return ""
+    }
+    /// What is called so further up or down the page, where the window doesn't show it.
+    func further(_ name: String, typing: Bool) -> [AXUIElement] {
+        let want = name.lowercased().trimmingCharacters(in: .whitespaces)
+        var found: [AXUIElement] = []
+        for el in onPage(name) {
+            guard let role = str(el, kAXRoleAttribute), let kind = roleMap[role], kind != "text", !typing || kind == "field" || kind == "time field",
+                  nameOf(el).lowercased().trimmingCharacters(in: .whitespaces) == want, !found.contains(where: { CFEqual($0, el) }) else { continue }
+            found.append(el)
+        }
+        return found
+    }
+    func bringIntoView(_ el: AXUIElement) -> Bool { AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success }
+    func headings(most: Int = 40) -> [(name: String, el: AXUIElement)] {
+        onPage(nil, "AXHeadingSearchKey", most: most).map { (nameOf($0).split(whereSeparator: \.isWhitespace).joined(separator: " "), $0) }.filter { !$0.0.isEmpty }
+    }
+    /// {"scroll": "Personal life"}: straight to a heading, or to the first place where these words are.
+    func scrollTo(_ words: String) -> (String, Bool) {
+        let want = words.replacingOccurrences(of: #"^\s*((down|up)\s+)?to\s+(the\s+)?"#, with: "", options: [.regularExpression, .caseInsensitive]).lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \"'.\u{201C}\u{201D}"))
+        guard !want.isEmpty, pageNow() != nil else {
+            if let way = ["down", "up"].first(where: { words.lowercased().hasPrefix($0) }) { return scroll(way) }
+            log("scroll", ["how": "words", "ok": false])
+            return ("scroll takes down, up, top or bottom here", false)
+        }
+        let heads = onPage(want, "AXHeadingSearchKey").map { (nameOf($0).lowercased(), $0) }
+        let el = heads.first { $0.0 == want }?.1 ?? heads.first { $0.0.hasPrefix(want) }?.1 ?? heads.first?.1 ?? onPage(want).first
+        guard let to = el, bringIntoView(to) else {
+            let all = headings().map(\.name)
+            log("scroll", ["how": "words", "ok": false])
+            return ("the page has no \"\(words)\" on it" + (all.isEmpty ? "" : ". Its headings: " + String(all.joined(separator: "; ").prefix(600))), false)
+        }
+        live = []
+        log("scroll", ["how": "words", "ok": true])
+        return ("scrolled to \"\(words)\"", true)
+    }
+
     /// Wait until the window reads the same twice in a row (at most about half a second), so the answer shows the result.
     func settle(async: Bool) {
         if fixedSettle > 0 { usleep(fixedSettle); return }
@@ -1568,28 +1837,30 @@ func soundsBad(_ s: String) -> Bool {
 }
 
 // ---------------------------------------------------------------- MCP over stdio (newline-delimited JSON-RPC)
+/// In the same order at every start: a dictionary comes out in another one each time, and the agent writes its calls in the order it reads here.
 func send(_ obj: [String: Any]) {
-    guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
-    print(s)
+    guard let d = try? JSONSerialization.data(withJSONObject: obj, options: .sortedKeys), let s = String(data: d, encoding: .utf8) else { return }
+    print(s.replacingOccurrences(of: "\"\(sayKey)\":{", with: "\"say\":{"))
 }
+let sayKey = "steps~say"      // stands after "steps" that way: first what is done, then the words for it
 let stepSchema: [String: Any] = [
     "type": "object",
     "properties": [
         "press": ["anyOf": [["type": "string"], ["type": "array", "items": ["type": "string"]]],
-                  "description": "The usual way to use a button, link, checkbox, tab or menu item: its exact label (\"Save\", \"7\", \"Go to page two\"), or its id (\"e14\") where a label repeats. A list presses several in order: [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]"],
+                  "description": "The usual way to use a button, link, checkbox, tab or menu item: its exact label (\"Save\", \"7\", \"Go to page two\"), or its id (\"e14\") where a label repeats. On a web page also one further down or one that is still to come: it is scrolled to, or waited for. Words that are only text are clicked. A list presses several in order: [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]"],
         "type": ["type": "string", "description": "The field to put text in, by label or id (give text too). It replaces what the field had; to add to a document, use key cmd+down and then text"],
         "text": ["type": "string", "description": "With type: what to put in that field. Alone: typed key by key wherever the keyboard is now (after a click on a box, in a dialog, a timecode)"],
         "key": ["type": "string", "description": "Any key or shortcut: return, tab, escape, space, delete, arrows, pageup, f1-f12, letters, with cmd/ctrl/option/shift: cmd+t, ctrl+cmd+f, option+left, cmd+shift+]. Quit, close, send and delete shortcuts ask the person first"],
         "click": ["type": "array", "items": ["type": "number"], "description": "[x, y] in picture pixels. Last resort, only for something you can see in the picture that has no line in the element list. Never click a thing that has a label: press it"],
-        "scroll": ["type": "string", "enum": ["down", "up"]],
+        "scroll": ["type": "string", "description": "down or up one page, top, bottom, or words that are somewhere on the web page (a heading, a name): straight to them"],
         "menu": ["type": "string", "description": "A command from the app's menu bar, by its name or path: \"Move Tab to New Window\", \"View > Zoom In\", \"Format > Font > Bold\". Most things done by dragging or right-clicking have a menu command: try this first"],
         "window": ["type": "string", "enum": ["left", "right", "fill", "center", "next display", "full screen", "exit full screen", "minimize"], "description": "Move or size the app's front window: half the screen, fill the screen, macOS full screen, or onto the next display (monitor)"],
         "right_click": ["description": "A label, id or [x, y] in picture pixels: opens its right-click menu and lists the commands; then choose one with menu"],
         "double_click": ["description": "A label, id or [x, y] in picture pixels"],
-        "open": ["type": "string", "description": "A website (bbc.co.uk), a file or folder (~/Documents/report.pdf), or an app by name"],
+        "open": ["type": "string", "description": "A website (bbc.co.uk), a file or folder (~/Documents/report.pdf), or an app by name. The next step and the answer wait until the page is there"],
         "volume": ["type": "string", "description": "up, down, mute, unmute, or 0-100"],
         "drag": ["type": "array", "items": ["type": "number"], "description": "[x1, y1, x2, y2] in picture pixels: a real mouse drag inside the window. Only when no menu command does it"],
-        "wait": ["type": "integer", "description": "milliseconds"],
+        "wait": ["type": "integer", "description": "milliseconds; rarely needed: a page that opens and a button that comes up are waited for"],
     ],
 ]
 let toolList: [[String: Any]] = [
@@ -1597,7 +1868,7 @@ let toolList: [[String: Any]] = [
      "description": "See the app the person shared: a picture of its window plus a list of its buttons, fields and text, each with an id. Use it when you have not seen this app yet, or when what you will press depends on what is on screen now.",
      "inputSchema": ["type": "object", "properties": ["app": ["type": "string", "description": "Optional: which shared app to look at (it is switched to first). Without it, the app last used."]]]],
     ["name": "do",
-     "description": "Do one or more steps in the app, strictly in the order you list them, in ONE call. Put the whole sequence here instead of making several calls. Steps: {\"press\": \"Save\"}, or a list to press several in a row {\"press\": [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]}; {\"type\": \"Search\", \"text\": \"...\"} (no click needed first); {\"key\": \"return\"}; {\"scroll\": \"down\"}; {\"wait\": 300}; and, only for something that has no line in the list, {\"click\": [x, y]}. Name things by their exact label; it is looked up on the window as it is right now, so once you know an app's labels you can call do without looking first. Use an id (\"e14\") only where a label repeats. It stops at the first step that fails. The result shows the window as it is afterwards, so you rarely need to look again. \(confirmOn ? "Things that spend, send or delete wait for the person to say yes out loud; if they do not, the step is refused." : "Things that spend, send or delete are refused and need the person.")",
+     "description": "Do one or more steps in the app, strictly in the order you list them, in ONE call. Put the whole sequence here instead of making several calls. Steps: {\"press\": \"Save\"}, or a list to press several in a row {\"press\": [\"1\", \"2\", \"Multiply\", \"3\", \"Equals\"]}; {\"type\": \"Search\", \"text\": \"...\"} (no click needed first); {\"key\": \"return\"}; {\"scroll\": \"down\"}; and, only for something that has no line in the list, {\"click\": [x, y]}. Name things by their exact label; it is looked up on the window as it is right now, so once you know an app's labels you can call do without looking first. Use an id (\"e14\") only where a label repeats. It stops at the first step that fails. The result shows the window as it is afterwards, so you rarely need to look again. \(confirmOn ? "Things that spend, send or delete wait for the person to say yes out loud; if they do not, the step is refused." : "Things that spend, send or delete are refused and need the person.")",
      "inputSchema": ["type": "object", "properties": [
         "app": ["type": "string", "description": "Optional: a shared app to switch to first, so switching and the steps are one call (no use_app needed when you already know its labels)"],
         "steps": ["type": "array", "items": stepSchema]], "required": ["steps"]]],
@@ -1612,7 +1883,7 @@ let heardLine = "The person has heard: "      // hear.py says the words when an 
 let closingWords: [String: Any] = ["type": "string", "description": "The closing words, said out loud the moment these steps have worked, in two to five words (\"Bold now.\", \"Added apples.\", \"The article is open.\"), so that the person doesn't wait for your answer. \"\" when more is to do after these steps, when the answer still has to be read in the window, or when you have a question."]
 func withClosingWords(_ tool: [String: Any]) -> [String: Any] {
     guard saysEarly, tool["name"] as? String == "do", var schema = tool["inputSchema"] as? [String: Any], var props = schema["properties"] as? [String: Any] else { return tool }
-    props["say"] = closingWords
+    props[sayKey] = closingWords
     schema["properties"] = props; schema["required"] = ["steps", "say"]
     return tool.merging(["inputSchema": schema]) { $1 }
 }
@@ -1672,16 +1943,20 @@ func runMCP(_ s: Session) {
                 if let app = a["app"] as? String, !app.isEmpty, app.lowercased() != s.appName.lowercased() {
                     if let why = s.useApp(app) { content.append(["type": "text", "text": why + " Nothing was done."]); isError = true; break }
                 }
+                let say = saysEarly ? (a["say"] as? String ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ") : ""
+                let mayTell = !say.isEmpty && say.count <= 200 && !say.contains("?")
+                var told = false
+                s.whenThere = mayTell ? { told = true; tellListener(say); tellOverlay(["answer": say]) } : nil
                 let (report, good) = s.run(steps)
+                s.whenThere = nil
                 if CommandLine.arguments.contains("--do-text-only"), let (text, _) = s.look() {
                     content.append(["type": "text", "text": report + "\n\nThe window now (call look for a picture):\n" + text])
                 } else { addLook(report + "\n\nThe window now:\n") }
                 if !good { isError = true }
-                let say = saysEarly ? (a["say"] as? String ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ") : ""
-                if !isError, !say.isEmpty, say.count <= 200, !say.contains("?"), s.wentWell(was: was, named: named), let i = content.lastIndex(where: { $0["text"] != nil }) {
+                if told || (!isError && mayTell && s.wentWell(was: was, named: named)), let i = content.lastIndex(where: { $0["text"] != nil }) {
                     content[i]["text"] = heardLine + "\"\(say)\" If the window below shows that it isn't so, tell them in a few words what is different. If it is so, reply with just -.\n\n" + (content[i]["text"] as? String ?? "")
-                    tellOverlay(["answer": say])
-                    s.log("said", ["chars": say.count])
+                    if !told { tellOverlay(["answer": say]) }
+                    s.log("said", ["chars": say.count, "early": told])
                 }
             case "use_app":
                 if let why = s.useApp(a["name"] as? String ?? "") { content.append(["type": "text", "text": why]); isError = true }
@@ -1837,6 +2112,11 @@ func tellOverlay(_ d: [String: Any]) {
     guard !overlayId.isEmpty, let data = try? JSONSerialization.data(withJSONObject: d), let s = String(data: data, encoding: .utf8) else { return }
     DistributedNotificationCenter.default().postNotificationName(Notification.Name("vd.overlay." + overlayId), object: s, userInfo: nil, deliverImmediately: true)
 }
+/// Closing words that the person may hear now, before the AI has its answer: the page they asked for is there. hear.py waits for this file.
+func tellListener(_ say: String) {
+    guard !overlayId.isEmpty, let d = try? JSONSerialization.data(withJSONObject: ["say": say]) else { return }
+    try? d.write(to: URL(fileURLWithPath: (NSTemporaryDirectory() as NSString).appendingPathComponent("vd-said-" + overlayId)), options: .atomic)
+}
 func clip(_ s: String, _ n: Int) -> String {
     let one = s.split(whereSeparator: { $0.isNewline }).joined(separator: " ").trimmingCharacters(in: .whitespaces)
     return one.count > n ? String(one.prefix(n - 1)).trimmingCharacters(in: .whitespaces) + "…" : one
@@ -1855,7 +2135,7 @@ func stepsInWords(_ steps: [[String: Any]]) -> String {
         else if let ps = st["press"] as? [Any] { presses += ps.map { "\($0)" } }
         else if let t = st["text"] as? String, st["type"] != nil { other.append("Typing \u{201C}\(clip(t, 28))\u{201D}") }
         else if let k = st["key"] as? String { if let w = keyWords[k.lowercased().replacingOccurrences(of: " ", with: "")] { other.append(w) } }
-        else if let d = st["scroll"] as? String { other.append("Scrolling \(d)") }
+        else if let d = st["scroll"] as? String { other.append(["down", "up"].contains(d.lowercased()) ? "Scrolling \(d)" : "Scrolling to \u{201C}\(clip(d, 28))\u{201D}") }
         else if st["click"] != nil { other.append("Clicking") }
     }
     // Calculator keys read as the sum: ["1","2","Multiply","1","2","Equals"] -> "Working out 12 × 12".
