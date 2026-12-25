@@ -3242,6 +3242,12 @@ def run_instant(hit, text, more=False):
         elif quick:
             done_without_ai(f'the answer {quick} to "{text}" was already said out loud')
         return False if started else None
+    report = str(r.get("report"))
+    stays = "nothing moved" in report and next((s["scroll"] for s in reversed(steps) if "scroll" in s), None)
+    if stays:                                                   # they see nothing happen, and the soft tick would say it was done
+        said = "Nothing moved" if "can't be told" in report else "That's the top" if stays in ("up", "top") else "That's the end"
+    elif "the page is busy" in report:                          # it hasn't seen to the key yet
+        stays = said = "The page is still busy"
     if said is None:                                            # a sum: Calculator now shows it
         m = re.search(r'"Edit field" value "([^"]*)"', r.get("text") or "")
         said = ("It's " + m.group(1)) if m else "Done"
@@ -3263,7 +3269,7 @@ def run_instant(hit, text, more=False):
         pill(state="ready", status=said)
         # What they can see for themselves gets the soft tick, not a sentence: the microphone is shut while Wilco talks, so "Scrolled
         # down." took longer than the scrolling, and the next "Scroll down." wasn't heard (25 Dec). With VoiceOver it is said.
-        if not is_said(hit):
+        if not is_said(hit) and not stays:
             more or earcon("done")                              # one for the whole sentence
         else:
             speak(said + ("" if said.endswith(".") else "."))

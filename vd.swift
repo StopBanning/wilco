@@ -189,6 +189,13 @@ func readItem(_ el: AXUIElement, _ b: Basics, n: Int, win: CGRect, scale: CGFloa
     return Item(n: n, el: el, role: kind, label: String(label.prefix(160)), value: value, rect: r, secure: secure)
 }
 
+/// Where the first n letters of a text on a page really stand, also where they are out of sight; nil if the browser doesn't say (Safari's engine: there the text's own frame is the real one).
+func lettersFrame(_ e: AXUIElement, _ n: Int) -> CGRect? {
+    var r = CFRange(location: 0, length: max(1, n)), v: CFTypeRef?, f = CGRect.zero
+    guard let ask = AXValueCreate(.cfRange, &r), AXUIElementCopyParameterizedAttributeValue(e, kAXBoundsForRangeParameterizedAttribute as CFString, ask, &v) == .success,
+          let v = v, CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetValue(v as! AXValue, .cgRect, &f), f.height > 0 else { return nil }
+    return f
+}
 let walkLimit = 400
 /// What a page shows right now, asked of the browser in one go; nil if it can't say (then the page is gone through). Chrome and the apps built on it say of everything out of sight
 /// that it is a strip of a point or two at the edge, so no container ever counted as outside the window. 25 Dec 2026, in Chrome 159: on a long article 6000 things were
@@ -528,6 +535,15 @@ final class Session {
     var due: Due?
     var before: [Item] = [], titleBefore = ""      // the window as it was before the first step of the last run
     var liveTitle = ""                             // what the window was called when it was last read
+    var overIt: AXUIElement?                       // what lies over the page where they look (`liesOver`)
+    var listIn: AXUIElement?                       // the page in which the last "scroll" moved a list, and not the page itself
+    var rolls: AXUIElement?                        // a page that has moved as a whole: so it is longer than the window
+    var seenBefore: Set<Ref>?                      // the words they saw before the page itself moved a little
+    var listAt: (el: AXUIElement, when: Date)?     // and what of that list it brought into view: the next one goes on from there
+    var overAt: (box: AXUIElement?, el: AXUIElement)?      // that list lay over the page, in this box: as long as it is there, the next one is for it too
+    var keyed = false                              // a key was pressed for something in the page that scrolls by itself
+    var unseen = false                             // the page has not yet seen to what was asked of it last: it is at work since, and longer than one can wait
+    var tireless: Set<pid_t> = []                 // programs of the browser that never paused while something was waited for: another page's, most likely. Until one is seen to pause, it isn't waited for
     var wantsWords = false                         // the agent gave its closing words along (runMCP)
     var byMouse = false                // the last press was a click on words
     var floating = ""        // whose window lay over the place of the last click, one that floats above all normal ones
@@ -1213,14 +1229,13 @@ final class Session {
     }
     /// True when the element sits inside a web page's content, not in the browser's own bars (Find, address).
     func insideWebPage(_ el: AXUIElement) -> Bool {
-        var cur: AXUIElement? = el
-        for _ in 0..<40 {
-            guard let c = cur, let p = attr(c, kAXParentAttribute) else { return false }
-            let parent = p as! AXUIElement
-            if str(parent, kAXRoleAttribute) == "AXWebArea" { return true }
-            cur = parent
+        var cur = el
+        for _ in 0..<200 {
+            guard let p = attr(cur, kAXParentAttribute) else { return false }
+            cur = p as! AXUIElement
+            if str(cur, kAXRoleAttribute) == "AXWebArea" { return true }
         }
-        return false
+        return true      // so deep lies nothing in a browser's own bars
     }
     /// True when the element's form holds only buttons that never commit anything, so Return there just runs the
     /// form's own harmless action (20 Dec: OpenStreetMap's directions form, "Close" and "Reverse Directions", made
@@ -1445,12 +1460,30 @@ final class Session {
         shared.append(Shared(name: name, pid: p))
         return take(shared.count - 1)
     }
-    /// Scrolls the biggest scrolling area of the window by its own scroll bar; a page without one gets Page Down/Up.
+    /// What became of a scroll. part: towards the end, as far as the page has come by now. no: nothing moved, and that it is the end isn't known. blind: a key was pressed, and what it did can't be told from here.
+    enum Went { case yes, part, end, no, busy, blind }
+    /// One page further or back, to the top or to the bottom. In a Mac app by the bar of its largest scrolling area; on a web page by `scrollPage`.
     func scroll(_ dir: String) -> (String, Bool) {
-        if frame.width <= 0 { reread() }
-        guard frame.width > 0, let t = targetWindow(pid: pid) else { return ("look first", false) }
-        let end = ["top": 0.0, "bottom": 1.0][dir.lowercased()]
-        let up = dir.lowercased() == "up" || end == 0
+        guard let t = targetWindow(pid: pid) else { return ("look first", false) }
+        nowAt(t)
+        let way = dir.lowercased(), end = way == "top" || way == "bottom", up = way == "up" || way == "top"
+        for _ in 0..<3 where !tireless.isEmpty { tireless = tireless.filter(Self.atWork); usleep(2_000) }      // before a key gives it work again
+        unseen = false
+        func told(_ w: Went, _ how: String, _ to: Double? = nil) -> (String, Bool) {
+            log("scroll", ["dir": way, "how": how, "moved": w == .yes || w == .part, "busy": w == .busy])
+            switch w {
+            case .yes: return ((end ? "scrolled to the \(way)" : "scrolled \(way) one page") + (to.map { " (now \(Int(($0 * 100).rounded()))% of the way down)" } ?? ""), true)
+            case .part: return ("scrolled toward the \(way), as far as the page has loaded: there may be more", true)
+            case .end: return ("nothing moved: it may be at the \(up ? "top" : "end") already", true)      // hear.py knows these by their first words, and this one by "at the"
+            case .no: return ("nothing moved, and why can't be told", true)
+            case .busy: return ("the page is busy and has not moved yet: look again before scrolling further", true)
+            case .blind: return ("pressed \(up ? "Page Up" : "Page Down"): whether it moved can't be told here", true)
+            }
+        }
+        if let page = webPage(), attr(page, "ChromeAXNodeId") != nil || attr(page, "AXCaretBrowsingEnabled") != nil {
+            let r = scrollPage(page, up: up, end: end)
+            return r.went.map { told($0, r.how, r.to) } ?? ("the keyboard is in a text box", false)
+        }
         var best: (AXUIElement, CGFloat)?
         var seen = 0
         func go(_ el: AXUIElement, _ depth: Int) {
@@ -1463,75 +1496,872 @@ final class Session {
             for k in shownKids(el, role) { go(k, depth + 1) }
         }
         go(t.ax, 0)
-        if let area = best, let bar = attr(area.0, kAXVerticalScrollBarAttribute), let v = attr(bar as! AXUIElement, kAXValueAttribute) as? NSNumber {
-            let next = end ?? min(1, max(0, v.doubleValue + (up ? -0.25 : 0.25)))
-            if AXUIElementSetAttributeValue(bar as! AXUIElement, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
-                log("scroll", ["dir": up ? "up" : "down", "how": "bar", "to": next])
-                return ("scrolled \(dir) (now \(Int(next * 100))% of the way down)", true)
+        if let area = best?.0, let bar = attr(area, kAXVerticalScrollBarAttribute).map({ $0 as! AXUIElement }), let v = attr(bar, kAXValueAttribute) as? NSNumber {
+            if !end, let now = pageButton(bar, up: up, was: v.doubleValue) { return told(now == v.doubleValue ? .end : .yes, "page button", now) }
+            if let r = byBar(area, up: up, end: end) { return told(r.far > 0 ? .yes : .end, "bar", r.now) }
+        }
+        if end {        // the keys for it move the cursor instead where text is being written, and open a file in Finder
+            guard browserNames.contains(appName.lowercased()) else { return ("nothing here has a scroll bar to go to the \(way) with", false) }
+            if writing { return ("the keyboard is in a text box", false) }
+        }
+        let r = key(end ? (up ? "cmd+up" : "cmd+down") : up ? "pageup" : "pagedown")
+        return r.1 ? told(.blind, "key") : r
+    }
+    /// Where the window is now: what was read last may be another app's window, or this one before it was moved (25 Dec 2026: "scrolled", and nothing had moved).
+    func nowAt(_ t: Target) { frame = t.frame; scale = pictureScale(t.frame.size) }
+    /// The web page in the window: a browser's, or the one page that an app built on Chrome consists of (Slack, Discord, VS Code: until 25 Dec 2026 "scrolled" was said there whatever happened).
+    func webPage() -> AXUIElement? {
+        if let p = pageNow() { return p.el }
+        guard !browserNames.contains(appName.lowercased()), pid > 0, let w = focusedWindow() else { return nil }
+        // Such a window holds nothing but boxes in boxes, down to its page. A Mac app's lists and letters aren't gone through for it: a list of 8000 mails hands over all of its rows.
+        var left = 150
+        func go(_ e: AXUIElement, _ d: Int) -> AXUIElement? {
+            left -= 1
+            if d > 30 || left < 0 { return nil }
+            let role = str(e, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" { return attr(e, "ChromeAXNodeId") == nil ? nil : e }
+            guard ["AXWindow", "AXGroup", "AXSplitGroup"].contains(role) else { return nil }
+            for k in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] { if let f = go(k, d + 1) { return f } }
+            return nil
+        }
+        return go(w, 0)
+    }
+    /// The page itself first, in Chrome by its own key, in Safari by its bar. When that moves nothing, or only a few points, what they look at in it: a list, a chat, a letter that scrolls by itself (`ownWay`). That one first, and never the page,
+    /// when it lies over the page. Until 0.2.1 it said "scrolled" there, and nothing had moved (25 Dec 2026, in Chrome 159: mail lists, chats, frames, PDFs). went nil: they write, and nothing goes there without the keyboard.
+    func scrollPage(_ page: AXUIElement, up: Bool, end: Bool) -> (went: Went?, how: String, to: Double?) {
+        let chrome = attr(page, "ChromeAXNodeId") != nil, see = seeing(page), name = end ? (up ? "cmd+up" : "cmd+down") : (up ? "pageup" : "pagedown")
+        let spots = self.spots(see), words = self.words(page), marks = placesNow(page, spots), write = writing
+        var how = "inside"
+        func own(_ k: String?) -> Went? {
+            let main = chrome ? nil : areas(around: page).last, was = main.flatMap(barAt)
+            keyed = false
+            let w = ownWay(page, spots, words, up: up, end: end, key: k, &how)
+            // Safari moves the page behind a pop-up with a key that was meant for that pop-up.
+            if keyed, let m = main, let v = was, let bar = attr(m, kAXVerticalScrollBarAttribute), let now = barAt(m), now != v { AXUIElementSetAttributeValue(bar as! AXUIElement, kAXValueAttribute as CFString, NSNumber(value: v)) }
+            if how == "inside", w == .yes || w == .part { listIn = page }      // the next "scroll" begins with it
+            return w
+        }
+        // They read on in a long text that they are writing. In a small box (a message below a chat) the key would only move that.
+        var skip = false
+        if !end, write, let box = keyboardIn(["AXTextArea"]), let f = axFrame(box), textGoesOn(box, f, up: up), let m = Place(box) {
+            if f.contains(CGPoint(x: see.midX, y: see.midY)) || f.width * f.height > see.width * see.height * 0.25 {
+                if key(name).1, moved([m], up: up) { return (.yes, "key in their text", nil) }
+                if unseen { return (.busy, "key in their text", nil) }
+            } else { skip = true }
+        }
+        let over = liesOver(page, spots.first?.el, words, see), again = listIn.map { CFEqual($0, page) } ?? false
+        var tried = false, w: Went?
+        listIn = nil
+        if over || again || skip {
+            w = own(write || again && !end ? nil : name); tried = true
+            if w == .no, again, !end, !write, !unseen { w = own(name) }
+            if over, w == .yes || w == .part, let l = listAt { overAt = (overIt, l.el) } else { overAt = nil }
+            if w == .yes || w == .part { return (w, how, nil) }
+            if unseen { return (.busy, how, nil) }
+            if over, overIt != nil, w == nil { overIt = nil; tried = false }      // nothing scrolls in what lies there (a question about cookies): then the page, as with anybody's Page Down
+            else if over, w != nil { return (w, how, nil) }
+        }
+        if end, write {      // the keys for it would move their cursor
+            if !tried { w = own(nil) }
+            return (w, how, nil)
+        }
+        // How far the page itself went.
+        var far: CGFloat = 0, to: Double?
+        if chrome {
+            how = "key"
+            guard let d = pageKey(page, name, marks, up: up) else { return (.blind, how, nil) }
+            if unseen { return (.busy, how, nil) }
+            far = d
+        } else {
+            how = "bar"
+            for a in areas(around: spots.first { $0.el != nil }?.el ?? page) {      // the site in a frame has one of its own
+                guard let r = byBar(a, up: up, end: end, marks) else { continue }
+                far += r.far; to = r.now
+                if far >= see.height * 0.15 { break }
             }
         }
-        if end != nil {        // the keys for it move the cursor instead where text is being written, and open a file in Finder
-            guard browserNames.contains(appName.lowercased()) else { return ("nothing here has a scroll bar to go to the \(dir.lowercased()) with", false) }
-            if let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute), ["AXTextField", "AXTextArea", "AXComboBox"].contains(str(f as! AXUIElement, kAXRoleAttribute) ?? "") {
-                return ("the keyboard is in a text box", false)
-            }
-            let marks = placesNow(), r = key(up ? "cmd+up" : "cmd+down"), inside = r.1 && !moved(marks) && scrollInside(up: up, end: true)
-            log("scroll", ["dir": dir.lowercased(), "how": inside ? "inside" : "key"])
-            return ("scrolled to the \(dir)", r.1)
+        if far > 3 { rolls = page }
+        if far >= see.height * 0.15 { return (.yes, how, to) }
+        // A document that the site draws itself may well have moved: nothing of it can be told.
+        let picture = drawn(spots, see)
+        if !tried, !(picture && write) {
+            let first = how
+            // The page went its last bit: a list on it goes on at once only if that bit brought up nothing new of it (25 Dec 2026: two lines of one were passed over).
+            seenBefore = far > 3 ? Set(words.map { Ref(el: $0.el) }) : nil; defer { seenBefore = nil }
+            w = own(write ? nil : name)
+            if w == .yes || w == .part { return (w, how, nil) }
+            if unseen { return (.busy, how, nil) }
+            how = first
         }
-        let marks = placesNow(), r = key(up ? "pageup" : "pagedown"), inside = r.1 && !moved(marks) && scrollInside(up: up, end: false)
-        log("scroll", ["dir": up ? "up" : "down", "how": inside ? "inside" : "page key"])
-        return ("scrolled \(dir) one page", r.1)
+        if far > 3 { return (.yes, how, to) }
+        if picture, w == nil || w == .no { return (chrome || key(name).1 ? .blind : .no, "key", nil) }
+        return (w ?? .end, how, nil)
     }
-    /// Everything on the page in its order, which of it shows, and the largest part that shows in one piece.
-    func mainPart() -> (all: [AXUIElement], shows: [Bool], part: Range<Int>)? {
-        guard let p = pageNow(), let showing = inView(p.el, frame) else { return nil }
-        struct Ref: Hashable { let el: AXUIElement; static func == (a: Ref, b: Ref) -> Bool { CFEqual(a.el, b.el) }; func hash(into h: inout Hasher) { h.combine(CFHash(el)) } }
-        let all = onPage(nil, most: 5000), seen = Set(showing.map { Ref(el: $0) }), shows = all.map { seen.contains(Ref(el: $0)) }
-        var best: (Range<Int>, CGFloat)?, i = 0
-        while i < all.count {
-            guard shows[i] else { i += 1; continue }
-            var j = i, area: CGFloat = 0
-            while j < all.count, shows[j] {
-                let b = Basics(all[j], kids: false)
-                if ["AXStaticText", "AXButton", "AXImage", "AXLink"].contains(b.role), let f = b.frame { area += f.width * f.height }
-                j += 1
-            }
-            if best == nil || area > best!.1 { best = (i..<j, area) }
-            i = j
+    /// What shows of the page itself, without the browser's bars. In Safari the page is as high as all of it, and stands in a scroll area.
+    func seeing(_ page: AXUIElement) -> CGRect {
+        let up = attr(page, kAXParentAttribute).map { $0 as! AXUIElement }, around = up.flatMap { str($0, kAXRoleAttribute) == "AXScrollArea" ? axFrame($0) : nil }
+        return ((axFrame(page) ?? frame).intersection(around ?? frame)).intersection(frame)
+    }
+    /// The page's own key. How far it went, in points; nil: nothing here can tell.
+    /// When nothing moves: the same key once the page in the page has the keyboard (a PDF in Chrome, a site in a frame).
+    func pageKey(_ page: AXUIElement, _ name: String, _ marks: [Place], up: Bool) -> CGFloat? {
+        guard key(name).1, !marks.isEmpty else { return nil }
+        if moved(marks, up: up) { return far(marks, up: up) }
+        if unseen || writing { return 0 }      // unseen: it will come, and a second way now would take them past what they haven't seen
+        // In the browser's own bar the keyboard is no use to them now.
+        let has = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }, bar = keyboardIn(textBoxes).map { !insideWebPage($0) } ?? false
+        for to in [bar ? (page: page, box: page) : nil, innerPage(page)].compactMap({ $0 }) where !(has.map { inside($0, to.page) } ?? false) || CFEqual(to.page, page) {
+            guard keyboardTo(to) else { continue }
+            if went(marks, up: up) { rest(marks, up: up); return far(marks, up: up) }      // it was only slow to begin
+            if key(name).1, moved(marks, up: up) { return far(marks, up: up) }
+            if unseen { return 0 }
         }
-        return best.map { (all, shows, $0.0) }
+        return went(marks, up: up) ? far(marks, up: up) : 0
     }
-    /// Where some of the things on the page are that show (a dozen of them, from all over it).
-    func placesNow() -> [(AXUIElement, CGRect)] {
-        guard let p = pageNow(), let all = inView(p.el, frame), all.count > 1 else { return [] }
-        return stride(from: 0, to: all.count, by: max(1, all.count / 12)).compactMap { i in axFrame(all[i]).map { (all[i], $0) } }
+    /// They see mostly one big picture there (a document drawn by the site itself, a map): what moves in it can't be told from its things.
+    func drawn(_ spots: [Spot], _ see: CGRect) -> Bool {
+        spots.contains { s in s.el.map { str($0, kAXRoleAttribute) == "AXImage" && axFrame($0).map { $0.width * $0.height > see.width * see.height * 0.4 } ?? false } ?? false }
     }
-    /// Has the page moved since? It begins to within 20 ms.
-    func moved(_ marks: [(AXUIElement, CGRect)]) -> Bool {
-        guard !marks.isEmpty else { return true }
-        let until = Date().addingTimeInterval(0.15)
-        repeat { usleep(8_000); if marks.contains(where: { m in axFrame(m.0).map { $0 != m.1 } ?? true }) { return true } } while Date() < until
+    var textBoxes: [String] { ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXIncrementor", "AXDateTimeArea"] }
+    /// They write in a box on the page: then the keyboard stays there.
+    var writing: Bool {
+        guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map({ $0 as! AXUIElement }) else { return false }
+        return (textBoxes.contains(str(f, kAXRoleAttribute) ?? "") || takesText(f)) && insideWebPage(f)
+    }
+    /// What has the keyboard, if it is one of these.
+    func keyboardIn(_ roles: [String]) -> AXUIElement? {
+        attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }.flatMap { roles.contains(str($0, kAXRoleAttribute) ?? "") ? $0 : nil }
+    }
+    /// The text in this box goes on that way, out of sight. (Safari says it of what stands in the box.)
+    func textGoesOn(_ box: AXUIElement, _ f: CGRect, up: Bool) -> Bool {
+        let all = attr(box, "ChromeAXNodeId") != nil ? whole(box, f) : (attr(box, kAXChildrenAttribute) as? [AXUIElement] ?? []).compactMap { axFrame($0) }.reduce(CGRect.null) { $0.union($1) }
+        return !all.isNull && (up ? all.minY < f.minY - 4 : all.maxY > f.maxY + 4)
+    }
+    func inside(_ e: AXUIElement, _ box: AXUIElement) -> Bool {
+        var e = e
+        for _ in 0..<200 { if CFEqual(e, box) { return true }; guard let up = attr(e, kAXParentAttribute) else { return false }; e = up as! AXUIElement }
         return false
     }
-    /// The page's keys move the page. In many sites something in it scrolls instead (a mail list, a chat, the text of a dialog), and then nothing had happened at all. So: to what comes next in there.
-    /// What shows stands together in the page's order; the largest such part is what they look at, and what comes right after it (or before it) is out of sight in the same list.
-    func scrollInside(up: Bool, end: Bool) -> Bool {
-        guard let (all, shows, part) = mainPart() else { return false }
-        let to = up ? (end ? 0 : part.lowerBound - part.count) : (end ? all.count - 1 : part.upperBound + part.count - 1)
-        var k = up ? part.lowerBound - 1 : part.upperBound
-        guard all.indices.contains(k), !shows[k] else { return false }
-        // Does that belong to what they look at? A menu beside the text that comes next to it in the page's order has a place of its own: at the end of a page it stays where it is.
-        let leaf: (AXUIElement) -> CGRect? = { let b = Basics($0, kids: false); return ["AXStaticText", "AXButton", "AXImage", "AXLink"].contains(b.role) ? b.frame : nil }
-        let next = (up ? Array(all[max(0, k - 40)...k]) : Array(all[k...min(all.count - 1, k + 40)])).compactMap(leaf).reduce(CGRect.null) { $0.union($1) }
-        let there = all[part].compactMap(leaf), same = there.filter { $0.midX > next.minX && $0.midX < next.maxX }, box = same.reduce(CGRect.null) { $0.union($1) }
-        func size(_ f: [CGRect]) -> CGFloat { f.reduce(0) { $0 + $1.width * $1.height } }
-        guard size(same) > size(there) * 0.4 else { return false }
-        // And it goes on below when they want to go down: a menu that waits above the window's edge ("Skip to the text") comes last in some pages, and would pull them back to the top.
-        guard up ? next.minY <= box.minY + 4 : next.maxY >= box.maxY - 4 else { return false }
-        // Only as far as what is out of sight goes on.
-        while up ? k > max(0, to) : k < min(all.count - 1, to), !shows[k + (up ? -1 : 1)] { k += up ? -1 : 1 }
-        return bringIntoView(all[k])
+    /// The innermost page in the page that fills most of it: the site in a frame, or a PDF in Chrome (a page in its viewer, which is a page in the page: the viewer has the keyboard at first and does nothing with
+    /// this key). `box`: what fills that page and takes the keyboard itself, as the PDF does; else the page.
+    func innerPage(_ page: AXUIElement) -> (page: AXUIElement, box: AXUIElement)? {
+        guard let whole = axFrame(page), let all = inView(page, frame) else { return nil }
+        func area(_ e: AXUIElement) -> CGFloat { axFrame(e).map { $0.width * $0.height } ?? 0 }
+        let inner = all.filter { str($0, kAXRoleAttribute) == "AXWebArea" && !CFEqual($0, page) }.map { ($0, area($0)) }.filter { $0.1 > whole.width * whole.height * 0.4 }
+        guard let (page, size) = inner.reversed().min(by: { $0.1 < $1.1 }) else { return nil }
+        let box = (inView(page, frame) ?? []).first { str($0, kAXRoleAttribute) == "AXGroup" && area($0) > size * 0.9 && takesKeyboard($0) }
+        return (page, box ?? page)
+    }
+    func takesKeyboard(_ e: AXUIElement) -> Bool {
+        var can: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(e, kAXFocusedAttribute as CFString, &can) == .success && can.boolValue
+    }
+    /// Gives it the keyboard and waits until it has it (15 ms, 0.3 s at most). First the box in that page, then the page: only so does Chrome hand it on to the PDF.
+    func keyboardTo(_ to: (page: AXUIElement, box: AXUIElement)) -> Bool {
+        if !CFEqual(to.page, to.box) { AXUIElementSetAttributeValue(to.box, kAXFocusedAttribute as CFString, kCFBooleanTrue) }
+        guard AXUIElementSetAttributeValue(to.page, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        return waits(0.3) { attr(app, kAXFocusedUIElementAttribute).map { CFEqual($0, to.box) } ?? false }
+    }
+    /// The scroll bar of a Mac app has two buttons of its own for one page further and one page back, and the app knows what a page is. Where it stands once it has begun to move, or where it was if that is the end already; nil if this
+    /// bar has none, or nothing moved. Until 0.2.1 it went a quarter of the whole length: 3 screens at once in a letter of 10 pages, 19 in a list of 2000 mails, 4 in Safari on a longer page (measured 25 Dec 2026).
+    func pageButton(_ bar: AXUIElement, up: Bool, was: Double) -> Double? {
+        guard let b = (attr(bar, kAXChildrenAttribute) as? [AXUIElement] ?? []).first(where: { str($0, kAXSubroleAttribute) == (up ? "AXDecrementPage" : "AXIncrementPage") }) else { return nil }
+        if up ? was <= 0 : was >= 1 { return was }      // there already
+        AXUIElementPerformAction(b, kAXPressAction as CFString)
+        let until = Date().addingTimeInterval(0.2)
+        repeat { if let v = attr(bar, kAXValueAttribute) as? NSNumber, v.doubleValue != was { return v.doubleValue }; usleep(8_000) } while Date() < until
+        return nil
+    }
+    func barAt(_ area: AXUIElement) -> Double? { attr(area, kAXVerticalScrollBarAttribute).flatMap { (attr($0 as! AXUIElement, kAXValueAttribute) as? NSNumber)?.doubleValue } }
+    /// The scroll areas with a bar around this, the innermost first. Safari has every page in one, also the one in a frame.
+    func areas(around e: AXUIElement) -> [AXUIElement] {
+        var l: [AXUIElement] = [], e = e
+        for _ in 0..<200 { guard let up = attr(e, kAXParentAttribute) else { break }; e = up as! AXUIElement; if str(e, kAXRoleAttribute) == "AXScrollArea", attr(e, kAXVerticalScrollBarAttribute) != nil { l.append(e) } }
+        return l
+    }
+    /// One page by the bar itself, where it has no such buttons (Safari), or to its end. A page is 0.8 of what shows, as Safari's own key has it (662 points of 828, 25 Dec 2026): so a heading and a line about cookies that stay
+    /// over the page hide nothing they haven't seen. How far it really went, in points, and where the bar stands now; nil: this bar can't be moved.
+    func byBar(_ area: AXUIElement, up: Bool, end: Bool, _ marks: [Place] = []) -> (far: CGFloat, now: Double)? {
+        guard let bar = attr(area, kAXVerticalScrollBarAttribute).map({ $0 as! AXUIElement }), let v = barAt(area) else { return nil }
+        let see = axFrame(area)?.height ?? 0, tall = (attr(area, kAXContentsAttribute) as? [AXUIElement] ?? []).compactMap { axFrame($0)?.height }.max() ?? 0
+        let next = end ? (up ? 0 : 1) : min(1, max(0, v + (up ? -1 : 1) * (see > 0 && tall > see + 1 ? Double(min(1, see * 0.8 / (tall - see))) : 0.25)))
+        if abs(next - v) <= 0.0002 || tall > 0 && see > 0 && tall <= see + 1 { return (0, v) }
+        guard AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next)) == .success else { return nil }
+        // What it says afterwards counts, not what was asked for.
+        var now = v; let until = Date().addingTimeInterval(0.2)
+        repeat { now = barAt(area) ?? v; if now != v { break }; usleep(8_000) } while Date() < until
+        if now != v, !marks.isEmpty { _ = moved(marks, up: up, most: 0.15) }
+        return (abs(now - v) <= 0.0002 ? 0 : tall > see + 1 ? CGFloat(abs(now - v)) * (tall - see) : max(1, see), now)
+    }
+    /// Something lies over the page where they look (the question about cookies, terms to accept): it says so itself, or words of the page stand behind its words. The page's own key would only move what is behind it.
+    /// overIt: the box of what lies there, where the browser knows one (Safari doesn't, for most).
+    func liesOver(_ page: AXUIElement, _ middle: AXUIElement?, _ words: [Word], _ see: CGRect) -> Bool {
+        let chrome = attr(page, "ChromeAXNodeId") != nil; var e = middle, boxes: [Word] = []
+        overIt = nil
+        // It was there a moment ago, and what they saw of it still lies on top.
+        if let o = overAt, let f = axFrame(o.el)?.intersection(see), f.width > 2, f.height > 2,
+           [0.5, 0.25, 0.75].contains(where: { y in truly(at: CGPoint(x: f.midX, y: f.minY + f.height * y), o.el).map { inside($0, o.el) || inside(o.el, $0) } ?? false }) { overIt = o.box; return true }
+        if chrome, middle == nil { return false }      // the very middle is the page's own
+        /// Of the boxes around the middle the largest one that doesn't hold the page's words behind it (one of these).
+        func found(_ words: AXUIElement...) -> Bool { overIt = words.compactMap { w in boxes.lastIndex { !inside(w, $0.el) } }.max().map { boxes[$0].el }; return true }
+        for _ in 0..<60 {
+            guard let x = e else { break }
+            let v = attrs(x, [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute])
+            if v[0] as? String == "AXWebArea" { break }
+            if ["AXApplicationDialog", "AXApplicationAlertDialog"].contains(v[1] as? String ?? "") { overIt = x; return true }
+            if let f = axFrame(x) { boxes.append((x, f)) }
+            e = v[2].map { $0 as! AXUIElement }
+        }
+        let middle = see.insetBy(dx: see.width * 0.2, dy: see.height * 0.2), words = words.filter { $0.f.intersects(middle) }
+        /// Two pieces of one paragraph: a link in the last line of a long text stands in the same place as that text's frame.
+        func together(_ a: AXUIElement, _ b: AXUIElement) -> Bool {
+            func near(_ e: AXUIElement) -> [AXUIElement] {
+                var l: [AXUIElement] = [], e = e
+                for _ in 0..<3 { guard let up = attr(e, kAXParentAttribute) else { break }; e = up as! AXUIElement; if str(e, kAXRoleAttribute) == "AXWebArea" { break }; l.append(e) }
+                return l
+            }
+            let n = near(b); return near(a).contains { x in n.contains { CFEqual($0, x) } }
+        }
+        var asked = 0
+        for j in words.indices where j > 0 {
+            for i in 0..<j {
+                let c = words[i].f.intersection(words[j].f), low = min(words[i].f.height, words[j].f.height)
+                // Close together in the page's order only when the one covers nearly all of the other (25 Dec 2026: one long text behind a question, and the page moved).
+                guard c.width > 8, j - i > 3 ? c.height > low / 2 : c.height > low * 0.8 && c.width > min(words[i].f.width, words[j].f.width) / 2 else { continue }
+                if !together(words[i].el, words[j].el) { return found(words[i].el, words[j].el) }
+                asked += 1; if asked > 12 { break }
+            }
+            if asked > 12 { break }
+        }
+        // The lines of the one may stand just between those of the other, or there are only pictures behind it. So: is there something else on top of them?
+        if chrome {
+            // The browser knows a box around what lies over the page: only what stands in its place and not in it can be under it. Of all that shows the nearest to the middle first.
+            let m = CGPoint(x: see.midX, y: see.midY); var asked = 0
+            func off(_ f: CGRect) -> CGFloat { hypot(max(f.minX - m.x, 0, m.x - f.maxX), max(f.minY - m.y, 0, m.y - f.maxY)) }
+            for w in (words + self.words(page, "AXGraphicSearchKey").filter { $0.f.intersects(middle) }).map({ (w: $0, off: off($0.f)) }).sorted(by: { $0.off < $1.off }).prefix(60).map(\.w) {
+                guard let b = boxes.first(where: { $0.f.intersects(w.f) && !inside(w.el, $0.el) }) else { continue }
+                let c = b.f.intersection(w.f)
+                asked += 1; if asked > 10 { break }
+                for y in [c.midY, c.minY + 2, c.maxY - 2] {
+                    guard let top = truly(at: CGPoint(x: c.midX, y: y), w.el) else { continue }
+                    if inside(top, w.el) { break }      // it lies free
+                    if !inside(w.el, top), !together(top, w.el) { return found(w.el) }
+                }
+            }
+            return false
+        }
+        // In Safari only words tell (what covers a whole card there may be the card's own link): a few from all over the middle.
+        var free: [Int] = [], under: [Int] = []
+        for i in stride(from: 0, to: words.count, by: max(1, words.count / 10)) {
+            let w = words[i]
+            // Words from another part of the page right above or below them, and where both stand: what lies over the page may cover only the end of a line.
+            let near = words.indices.first { j in
+                let v = words[j].f; return abs(j - i) > 3 && min(v.maxX, w.f.maxX) - max(v.minX, w.f.minX) > 8 && abs(v.midY - w.f.midY) < v.height + w.f.height && !together(words[j].el, w.el)
+            }.map { words[$0].f } ?? w.f
+            var own = 0, page = 0
+            for y in [w.f.midY, w.f.minY + 2, w.f.maxY - 2] {
+                guard see.minY < y, y < see.maxY, let top = lies(at: CGPoint(x: (min(near.maxX, w.f.maxX) + max(near.minX, w.f.minX)) / 2, y: y)) else { continue }
+                if inside(top, w.el) { own += 1; break }
+                let role = str(top, kAXRoleAttribute)
+                if role == "AXStaticText", !together(top, w.el) { return found(w.el) }
+                if role == "AXWebArea" { page += 1 }
+            }
+            if own > 0 { free.append(i) } else if page > 1 { under.append(i) }
+        }
+        // Between its words what lies there answers as if it were the page: then those behind it answer so too, all of them before its own in the page's order, or all after them.
+        if under.count > 1, let a = free.first(where: { $0 > under.last! || $0 < under.first! }), free.allSatisfy({ $0 > under.last! || $0 < under.first! || words[$0].f.minY > words[under.last!].f.maxY || words[$0].f.maxY < words[under.first!].f.minY }), !together(words[a].el, words[under[0]].el) { return found(words[under[0]].el) }
+        // Or a picture of the page is behind it, and nowhere to be reached.
+        for g in self.words(page, "AXGraphicSearchKey").filter({ $0.f.intersects(middle) }).prefix(6) {
+            let c = g.f.intersection(middle), tops = [0.5, 0.2, 0.8].compactMap { y in lies(at: CGPoint(x: c.midX, y: c.minY + c.height * y)) }
+            if tops.count == 3, !tops.contains(where: { inside($0, g.el) || inside(g.el, $0) && str($0, kAXRoleAttribute) != "AXWebArea" }), tops.contains(where: { str($0, kAXRoleAttribute) == "AXStaticText" && !together($0, g.el) }) { return found(g.el) }
+        }
+        return false
+    }
+    /// Asks the browser for the things in this part of the page, in the page's order: from its beginning, or from one of them on, that way or back (then the nearest first). 2000 of them take 3 ms (Chrome 159).
+    func ask(_ part: AXUIElement, _ kind: String = "AXAnyTypeSearchKey", most: Int, visible: Bool = false, from: AXUIElement? = nil, back: Bool = false) -> [AXUIElement] {
+        var q: [String: Any] = ["AXSearchKey": kind, "AXDirection": back ? "AXDirectionPrevious" : "AXDirectionNext", "AXResultsLimit": most], v: CFTypeRef?
+        if visible { q["AXVisibleOnly"] = true }
+        if let f = from { q["AXStartElement"] = f }
+        guard AXUIElementCopyParameterizedAttributeValue(part, "AXUIElementsForSearchPredicate" as CFString, q as CFDictionary, &v) == .success else { return [] }
+        return v as? [AXUIElement] ?? []
+    }
+    /// A place on the page and what lies on top there; nil where that is only the page itself, which in Safari moves also behind a pop-up that stays.
+    typealias Spot = (at: CGPoint, el: AXUIElement?)
+    /// The very middle of the page, then 16 points spread over it, the middle ones first.
+    func spots(_ see: CGRect) -> [Spot] {
+        guard see.width > 8, see.height > 8 else { return [] }
+        func thing(_ e: AXUIElement?) -> AXUIElement? { e.flatMap { ["AXWebArea", "AXScrollArea", "AXWindow"].contains(str($0, kAXRoleAttribute) ?? "") ? nil : $0 } }
+        let m = CGPoint(x: see.midX, y: see.midY), l = [5, 6, 9, 10, 1, 2, 4, 7, 8, 11, 13, 14, 0, 3, 12, 15].map { i in CGPoint(x: see.minX + see.width * (CGFloat(i % 4) + 0.5) / 4, y: see.minY + see.height * (CGFloat(i / 4) + 0.5) / 4) }
+        let rest: [Spot] = l.map { ($0, thing(lies(at: $0))) }
+        return [(m, thing(truly(at: m)))] + rest
+    }
+    /// What really lies on top there. Safari says it at once. Chrome answers from where it knows its boxes to be, and meanwhile asks the page itself: that answer is there a moment later, for the last point asked (2 to 6 ms). `if`: when it is this thing at once, that is enough.
+    func truly(at p: CGPoint, _ if: AXUIElement? = nil) -> AXUIElement? {
+        guard let e = lies(at: p) else { return nil }
+        if let i = `if`, CFEqual(i, e) { return e }
+        if attr(e, "ChromeAXNodeId") == nil { return e }
+        usleep(6_000); return lies(at: p) ?? e
+    }
+    typealias Word = (el: AXUIElement, f: CGRect)
+    /// The words that show on the page, and where; or the pictures.
+    func words(_ page: AXUIElement, _ kind: String = "AXStaticTextSearchKey") -> [Word] { ask(page, kind, most: 1000, visible: true).compactMap { x in axFrame(x).map { (x, $0) } }.filter { $0.f.height > 4 && $0.f.width > 8 } }
+    /// Something on the page and how far down it stands. Of a text the first letter counts: Chrome cuts everything off at the edge of what shows, and a long text that fills the window looks the same before and
+    /// after a step; but of every letter it says where it really stands, also far outside (Chrome 159, 25 Dec 2026; 0.1 ms).
+    struct Place {
+        let el: AXUIElement, letter: Bool, y: CGFloat
+        init?(_ e: AXUIElement) {
+            el = e
+            if ["AXStaticText", "AXTextArea"].contains(str(e, kAXRoleAttribute) ?? ""), let f = lettersFrame(e, 1) { letter = true; y = f.midY } else if let f = axFrame(e) { letter = false; y = f.midY } else { return nil }
+        }
+        var now: CGFloat? { letter ? lettersFrame(el, 1)?.midY : axFrame(el)?.midY }
+    }
+    /// What lies at the spots, so the large things are always among them; 40 of the things that show, from all over the page (of a PDF in the browser only 4 things move, its buttons and small pictures don't); and the next things out of sight on
+    /// both sides: they tell that the page went on where a part of it stays in its place for a while. (25 Dec 2026: beside 260 links one long text was the only thing that moved, none of the 40 was it, and a page went by unseen.)
+    func placesNow(_ page: AXUIElement, _ spots: [Spot]) -> [Place] {
+        guard let all = inView(page, frame), !all.isEmpty else { return [] }
+        var large: [AXUIElement] = []
+        for e in spots.compactMap(\.el) where !large.contains(where: { CFEqual($0, e) }) { large.append(e) }
+        func hidden(_ e: AXUIElement, _ back: Bool) -> [AXUIElement] { Array(ask(page, "AXStaticTextSearchKey", most: 3, from: e, back: back).prefix(2)) }
+        return (large + stride(from: 0, to: all.count, by: max(1, all.count / 40)).map { all[$0] } + hidden(all[all.count - 1], false) + hidden(all[0], true)).compactMap { Place($0) }
+    }
+    /// What the app says lies there. It is only a question: nothing happens by it.
+    func lies(at p: CGPoint) -> AXUIElement? {
+        var e: AXUIElement?
+        return AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(p.x), Float(p.y), &e) == .success ? e : nil
+    }
+    /// Has the page gone that way since? What lies in it moves the other way then, or isn't there any more. (Not everything that moves counts: a row of pictures goes sideways, a clock is drawn anew.)
+    func went(_ marks: [Place], up: Bool) -> Bool { far(marks, up: up) > 3 }
+    /// How far. Much that is gone means another page altogether.
+    func far(_ marks: [Place], up: Bool) -> CGFloat {
+        var gone = 0, most: CGFloat = 0
+        for m in marks {
+            guard let now = m.now else { gone += 1; continue }
+            most = max(most, up ? now - m.y : m.y - now)
+        }
+        return gone > max(1, marks.count / 10) ? .infinity : most
+    }
+    /// The same, with a moment to begin and to come to rest, so that the places told afterwards are the right ones. By the page's own key it begins 0.08 to 0.17 s later and glides for 0.15 s.
+    func moved(_ marks: [Place], up: Bool, most: Double = 0.3) -> Bool {
+        guard waits(most, { went(marks, up: up) }) else { return false }
+        rest(marks, up: up)
+        return true
+    }
+    /// Waits for what a key or an order does to the page: `most` seconds, but not before the page has seen to it, and a moment longer (it begins to glide 0.17 s after its key at the latest); 2 s at most.
+    /// A page that has much to do takes a key late (25 Dec 2026, Chrome 159: after 0.7 s; meanwhile it had been scrolled in a second way too, 1.8 screens in all, and "nothing moved" was said).
+    func waits(_ most: Double, _ done: () -> Bool) -> Bool {
+        let start = Date(), all = pagePrograms(); var late: [pid_t]?, free = start
+        unseen = false
+        while true {
+            if late?.isEmpty ?? true { nudge() }      // not while it is at work: it would have to see to all of these questions afterwards
+            usleep(12_000)
+            if done() { return true }
+            let now = Date(), gone = now.timeIntervalSince(start)
+            if gone > 0.04, late?.isEmpty != true {      // so long a key may be on its way
+                let first = late == nil
+                late = (late ?? all).filter(Self.atWork)
+                if !first, late!.isEmpty { free = now }
+            }
+            if gone >= 2 { tireless.formUnion(late ?? []); unseen = late?.isEmpty == false; return false }
+            if gone >= most, late?.isEmpty == true, now.timeIntervalSince(free) >= min(most, 0.2) { return false }
+        }
+    }
+    /// The programs that may be drawing this page, without those that never pause.
+    func pagePrograms() -> [pid_t] { programs().filter { !tireless.contains($0) } }
+    /// The browser's own program and one for each site, or in Safari the page's. Which of them this page has Chrome doesn't say: so all of them.
+    func programs() -> [pid_t] {
+        var kids = [pid_t](repeating: 0, count: 1024), its: pid_t = 0
+        let n = Int(proc_listchildpids(pid, &kids, Int32(kids.count * MemoryLayout<pid_t>.size)))
+        if let p = pageNow() { AXUIElementGetPid(p.el, &its) }
+        return [pid] + (its > 0 && its != pid ? [its] : []) + kids.prefix(max(0, min(n, kids.count)))
+    }
+    /// Is its first thread at work at this moment? That one does everything in turn, keys before all else: once it waits, what was asked of it has been seen to. (For 15 programs 0.05 ms.)
+    static func atWork(_ p: pid_t) -> Bool {
+        var first: UInt64 = 0, t = proc_threadinfo()
+        guard proc_pidinfo(p, PROC_PIDLISTTHREADS, 0, &first, Int32(MemoryLayout<UInt64>.size)) > 0,
+              proc_pidinfo(p, PROC_PIDTHREADINFO, first, &t, Int32(MemoryLayout<proc_threadinfo>.size)) > 0 else { return false }
+        return t.pth_run_state == TH_STATE_RUNNING
+    }
+    /// Until those of them that went stand still (at most half a second longer, or one second while the page is at work: it tells nothing new then, and glides on all the same). A row of pictures may go on sideways.
+    func rest(_ marks: [Place], up: Bool) {
+        let these = marks.filter { went([$0], up: up) && $0.now != nil }, all = pagePrograms()
+        var was = these.map(\.now), since = Date(), busy: [pid_t] = [], always = all; let start = since
+        while !these.isEmpty, Date().timeIntervalSince(start) < (busy.isEmpty ? 0.5 : 1), !busy.isEmpty || Date().timeIntervalSince(since) < 0.045 {
+            nudge(); usleep(12_000)
+            let now = these.map(\.now)
+            if now != was { was = now; since = Date() }
+            busy = all.filter(Self.atWork); always = always.filter(busy.contains)
+        }
+        if Date().timeIntervalSince(start) >= 1 { tireless.formUnion(always) }
+    }
+    /// Chrome says by itself only every half second where things are now. Asked what lies at some point, it says so at once (Chrome 159, 25 Dec 2026: after Page Down the right places after 0.25 s instead of 0.6).
+    func nudge() { if frame.width > 0 { _ = lies(at: CGPoint(x: frame.midX, y: frame.midY)) } }
+    /// Something in the page scrolls and not the page itself (a mail list, a chat, the text of a pop-up). What shows stands together in the page's order; the piece in the middle of what they see is what they look at, and what comes right after it
+    /// (or before it) is out of sight in the same list. A box that takes the keyboard itself goes one page by the browser's own key; any other can only be told "bring this into view", which puts it in the middle: so the thing that stands one page
+    /// further on. The last line they saw stays, now at the other end. (My first try went by the number of things: a page and a half, and 9 of 40 mails never came up.)
+    /// nil: nothing they look at scrolls in itself.
+    func ownWay(_ page: AXUIElement, _ spots: [Spot], _ words: [Word], up: Bool, end: Bool, key k: String?, _ how: inout String) -> Went? {
+        var looked: [Piece] = [], spots = spots
+        // First the list they moved last, if nothing lies over it: another one may be nearer to the middle.
+        if let l = listAt, Date().timeIntervalSince(l.when) < 60, let f = axFrame(l.el), f.width > 2, f.height > 2 {
+            let m = CGPoint(x: f.midX, y: f.midY)
+            if let top = truly(at: m, l.el), inside(top, l.el) || inside(l.el, top) { spots.insert((m, l.el), at: 0) }
+        }
+        if let o = overIt { spots = spots.filter { $0.el.map { inside($0, o) } ?? false } }
+        let see = seeing(page), long = rolls.map { CFEqual($0, page) } ?? false
+        for s in spots where looked.count < 6 {
+            guard let start = nearest(s, words), let f = leaf(start) else { continue }
+            var p: Piece
+            if let old = looked.first(where: { $0.index(of: start) != nil }), let i = old.index(of: start) {
+                // The same piece, but perhaps another column of it: the letters beside a photo.
+                if looked.contains(where: { q in q.index(of: start) != nil && q.line.maxX > f.minX && q.line.minX < f.maxX }) { continue }
+                p = old; p.start = i; p.line = f
+            } else if let new = piece(start, page) { p = new } else { continue }
+            // Not in the middle, and the window's edge cuts it off, or a heading that the site keeps there: the page has gone past that list, and by its own page lines would go by that nobody saw (25 Dec 2026).
+            let b = union(p.seen)
+            if long, !looked.isEmpty, b.height < see.height * 0.6, up ? b.maxY > see.maxY - see.height * 0.1 : b.minY < see.minY + see.height * 0.1 { continue }
+            looked.append(p)
+            if goesOn(p, up: up) { return go(p, page, up: up, end: end, key: k, &how) }
+            if let e = pictureAtEdge(p, see, up: up) { let marks = places(p); if bringIntoView(e), moved(marks, up: up, most: 0.15) { how = "inside"; listAt = (e, Date()); return .yes } }
+            if goesOn(p, up: !up) { return .end }      // it is at that end; a list beside it is none of their business now
+        }
+        // As far as can be told all of it shows. A list that makes only the rows that show can't tell of more, but knows it when it gets the key.
+        if overIt == nil, let k = k, let p = looked.first {
+            let marks = places(p), l = up ? p.seen.first! : p.seen.last!
+            if let b = around(p.all[l.at], union(p.seen)), keyboardTo((b, b)), boxKey(k), moved(marks, up: up) { how = "key in the box"; return .yes }
+            if !unseen, keyAt(p, k, union(p.seen), marks, up: up) { how = "key at a thing in the box"; return .yes }
+        }
+        return looked.isEmpty && overIt == nil ? .no : nil
+    }
+    func go(_ first: Piece, _ page: AXUIElement, up: Bool, end: Bool, key k: String?, _ how: inout String) -> Went {
+        var p = first, gone: CGFloat = 0, round = 0; let began = Date()
+        while true {
+            round += 1
+            // Where everything stands that shows, also what isn't part of this piece.
+            var was: [Ref: CGRect] = [:]
+            for l in p.seen { was[Ref(el: p.all[l.at])] = l.f }
+            for i in p.all.indices.filter({ p.shows[$0] && !p.part.contains($0) }).prefix(150) { was[Ref(el: p.all[i])] = axFrame(p.all[i]) }
+            let r = move(p, up: up, end: end, key: k, round, gone, &how)
+            if unseen { return gone > 0 ? .yes : .busy }
+            guard r.far > 3 else { return gone > 0 ? end ? .part : .yes : .no }      // there is more, and it can't be brought (in Safari a text that is higher than its box)
+            gone += r.far
+            let took = Date().timeIntervalSince(began)
+            if !end, gone >= r.box.height * 0.4 || took > 0.8 { return .yes }
+            // It hardly moved (only the rest of the last line was there), or they want to go to the end, and more has come since: again. Some lists make their rows only when they are needed, a moment later, and all of them anew.
+            func there() -> Piece? {
+                if let t = r.to, let q = piece(t, page) { return q }
+                let m = CGPoint(x: min(max(p.line.midX, r.box.minX + 4), r.box.maxX - 4), y: r.box.midY)
+                return nearest((m, lies(at: m)), []).flatMap { piece($0, page) }
+            }
+            var q = there()
+            if r.open { let until = Date().addingTimeInterval(0.25); while !(q.map { goesOn($0, up: up) } ?? false), Date() < until { usleep(30_000); q = there() } }
+            guard let next = q, goesOn(next, up: up) else { return .yes }
+            // What stood still in that round belongs to another list: this one is at its end (25 Dec 2026: two lists moved in one step).
+            if let e = ahead(next, up: up).map({ $0.step < 0 ? $0.same.first : $0.same.last }) ?? lastLine(next, up: up), let old = was[Ref(el: next.all[e.at])], let now = axFrame(next.all[e.at]),
+               abs(now.minY - old.minY) < 2, abs(now.maxY - old.maxY) < 2 { return .yes }
+            if end, took > 1.5 { return .part }
+            p = next
+        }
+    }
+    /// A thing on the page and what shows of it; not the boxes around things.
+    typealias Leaf = (at: Int, f: CGRect)
+    /// What shows of the page in one piece, in the page's order: the rows of a list that are in view, the lines of a letter. all: what stands before and after it too. start, line: the thing they look at. around: what that stands in, the innermost first.
+    struct Piece {
+        let page: AXUIElement, see: Set<Ref>, all: [AXUIElement], shows: [Bool], part: Range<Int>, seen: [Leaf], around: [AXUIElement]
+        var start: Int, line: CGRect
+        func index(of e: AXUIElement) -> Int? { seen.first { CFEqual(all[$0.at], e) }?.at }
+    }
+    struct Ref: Hashable { let el: AXUIElement; static func == (a: Ref, b: Ref) -> Bool { CFEqual(a.el, b.el) }; func hash(into h: inout Hasher) { h.combine(CFHash(el)) } }
+    /// A link only when nothing stands in it: else its words tell where it is.
+    func leaf(_ e: AXUIElement) -> CGRect? { let b = Basics(e); return ["AXStaticText", "AXButton", "AXImage"].contains(b.role) || b.role == "AXLink" && b.kids.isEmpty ? b.frame : nil }
+    func union(_ l: [Leaf]) -> CGRect { l.reduce(CGRect.null) { $0.union($1.f) } }
+    /// Where it really stands, out of sight too; of a picture Chrome says only on which side it is.
+    func whole(_ e: AXUIElement, _ f: CGRect) -> CGRect { (str(e, kAXValueAttribute)?.utf16.count).flatMap { $0 > 0 ? lettersFrame(e, $0) : nil } ?? f }
+    /// 30 of the things in it, and its last: they tell how far it went.
+    func places(_ p: Piece) -> [Place] { (stride(from: 0, to: p.seen.count, by: max(1, p.seen.count / 30)).map { p.seen[$0] } + p.seen.suffix(1)).compactMap { Place(p.all[$0.at]) } }
+    /// What lies at that spot may be a box and no words at that very point: then the nearest thing in it that shows. Or only the page itself, beside a short line or between two: then the nearest words that nothing covers.
+    func nearest(_ s: Spot, _ words: [Word]) -> AXUIElement? {
+        if let e = s.el {
+            if leaf(e) != nil { return e }
+            if !["AXWebArea", "AXScrollArea", "AXWindow"].contains(str(e, kAXRoleAttribute) ?? ""),
+               let n = ask(e, most: 80, visible: true).compactMap({ x in leaf(x).map { (el: x, far: abs($0.midY - s.at.y)) } }).min(by: { $0.far < $1.far }) { return n.el }
+        }
+        func far(_ f: CGRect) -> CGFloat { hypot(max(f.minX - s.at.x, 0, s.at.x - f.maxX), max(f.minY - s.at.y, 0, s.at.y - f.maxY)) }
+        return words.map { (el: $0.el, f: $0.f, far: far($0.f)) }.sorted { $0.far < $1.far }.prefix(4).first { w in
+            let there = truly(at: CGPoint(x: w.f.midX, y: w.f.midY), w.el); return there.map { inside($0, w.el) || inside(w.el, $0) } ?? false
+        }?.el
+    }
+    /// The piece around this thing. The site in a frame is a page of its own, and so is what lies over the page: in the page's order all of the page stands right before or after it.
+    func piece(_ start: AXUIElement, _ page: AXUIElement) -> Piece? {
+        guard let line = leaf(start) else { return nil }
+        var page = page, scope: AXUIElement?, e = start, around: [AXUIElement] = []
+        for _ in 0..<200 {
+            guard let up = attr(e, kAXParentAttribute) else { break }
+            e = up as! AXUIElement; if str(e, kAXRoleAttribute) == "AXWebArea" { page = e; break }
+            around.append(e); if let o = overIt, CFEqual(o, e) { scope = e }
+        }
+        let part = scope ?? page
+        guard let showing = inView(page, frame) else { return nil }      // of a box in the page Safari doesn't tell it
+        let see = Set(showing.map { Ref(el: $0) })
+        guard see.contains(Ref(el: start)) else { return nil }
+        let before = ask(part, most: 2000, from: start, back: true), all = Array(before.reversed()) + [start] + ask(part, most: 2000, from: start), shows = all.map { see.contains(Ref(el: $0)) }
+        /// Past what is out of sight only because it lies further to the side, level with what shows (the rest of a row in a wide table; nothing right before it stands in that column), or is only an empty box: the next thing that shows.
+        func past(_ i: Int, _ step: Int) -> Int? {
+            var j = i, k = i - step
+            while all.indices.contains(j), !shows[j] { j += step }
+            guard all.indices.contains(j) else { return nil }
+            var line: CGRect?, next: CGRect?, near: [CGRect] = []
+            while all.indices.contains(k), abs(k - i) < 14 { if shows[k], let f = leaf(all[k]) { line = line ?? f; near.append(f) }; k -= step }
+            guard let l = line else { return nil }
+            k = j; while next == nil, all.indices.contains(k), abs(k - j) < 8 { next = leaf(all[k]); k += step }
+            func level(_ a: CGRect, _ b: CGRect) -> Bool { let b = b.intersection(frame); return a.height > 2 && !b.isNull && a.minY < b.maxY && a.maxY > b.minY }      // Safari tells also of a letter in full how high it is
+            // All of it, 40 things at most: the last row of a table was passed over too, because the line under the table stands where that row would be (25 Dec 2026).
+            var n = i, many = 0
+            while n != j, many < 40 {
+                if let f = leaf(all[n]) {
+                    let real = whole(all[n], f); many += 1
+                    guard beside(real, f, l), level(real, l) || level(real, next ?? l), !near.contains(where: { min($0.maxX, real.maxX) - max($0.minX, real.minX) > 2 }) else { return nil }
+                }
+                n += step
+            }
+            return many == 0 && abs(j - i) > 8 ? nil : j
+        }
+        var lo = before.count, hi = lo + 1
+        while lo > 0 { if shows[lo - 1] { lo -= 1 } else if let j = past(lo - 1, -1) { lo = j } else { break } }
+        while hi < all.count { if shows[hi] { hi += 1 } else if let j = past(hi, 1) { hi = j + 1 } else { break } }
+        let seen: [Leaf] = (lo..<hi).compactMap { i in shows[i] ? leaf(all[i]).map { (at: i, f: $0) } : nil }
+        return seen.isEmpty ? nil : Piece(page: page, see: see, all: all, shows: shows, part: lo..<hi, seen: seen, around: around, start: before.count, line: line)
+    }
+    /// It stands beside this, not above or below it. (Chrome says of what lies out of sight to the side that it is a strip of a point at that edge, as high as it is.)
+    func beside(_ real: CGRect, _ f: CGRect, _ b: CGRect) -> Bool { real.width <= 2 || f.width <= 2 && f.height > 2 || real.maxX <= b.minX + 2 || real.minX >= b.maxX - 2 }
+    /// Not in view; or a box that shows by a line's breadth, as of a row at the edge, and none of its words: that doesn't end what is out of sight.
+    func hidden(_ p: Piece, _ i: Int) -> Bool { p.all.indices.contains(i) && (!p.shows[i] || leaf(p.all[i]) == nil) }
+    /// Of a picture or a button out of sight Chrome says only at which edge of its box it is. At the one they want to go to? What is still to come in a list lies at that list's lower edge, and that is the upper one of the letter under it.
+    func thatWay(_ e: AXUIElement, _ f: CGRect, _ p: Piece, up: Bool) -> Bool {
+        var e = e, box = CGRect.null
+        for _ in 0..<60 {
+            guard let x = attr(e, kAXParentAttribute) else { break }
+            e = x as! AXUIElement
+            let both = p.around.contains { CFEqual($0, e) }
+            if let g = axFrame(e), g.height > 8, !both || box.isNull { box = g }
+            if both { break }
+        }
+        return box.isNull || (f.midY - box.minY < box.maxY - f.midY) == up
+    }
+    /// The first thing out of sight next to this piece that stands further on that way in the column they look at, and in which direction of the page's order: in a chat that hangs from its end the older letters come after the newer ones.
+    /// A menu that waits above the window's edge ("Skip to the text") comes last in some pages, and would pull them back to the top; a menu beside the text has a place of its own.
+    func ahead(_ p: Piece, up: Bool) -> (at: Int, step: Int, same: [Leaf])? {
+        let b = union(p.seen)
+        for step in up ? [-1, 1] : [1, -1] {
+            guard let line = step < 0 ? p.seen.first?.f : p.seen.last?.f else { return nil }
+            // Against the page's order only where that runs upwards: then what comes first in it stands lowest.
+            if (step < 0) != up, let other = step < 0 ? p.seen.last?.f : p.seen.first?.f, up ? line.midY > other.midY - 4 : line.midY < other.midY + 4 { continue }
+            var i = step < 0 ? p.part.lowerBound - 1 : p.part.upperBound, looked = 0, aside = 0
+            while hidden(p, i), looked < 40, aside < 400 {
+                if !p.shows[i], let f = leaf(p.all[i]) {
+                    let real = whole(p.all[i], f), flat: CGFloat = real.height <= 2 ? 4 : 0
+                    if beside(real, f, b) { aside += 1 } else {
+                        looked += 1
+                        if up ? real.midY < line.minY + flat : real.midY > line.maxY - flat, flat == 0 || thatWay(p.all[i], f, p, up: up), let c = column(p, p.all[i], real), !elsewhere(p, i, step, line, f, real, c, up: up) {
+                            let same = p.seen.filter { $0.f.maxX > c.minX + 2 && $0.f.minX < c.maxX - 2 }
+                            if !same.isEmpty { return (i, step, same) }
+                        }
+                    }
+                }
+                i += step
+            }
+        }
+        return nil
+    }
+    /// It stands further on, and all the same it isn't what comes next: a row that went by at the upper edge of the list under this text, or one still to come in the list above it (25 Dec 2026: "down" brought the first kind back,
+    /// and moved the wrong list by the second). Chrome shows such a one as a strip at that edge. Safari tells where it would be: then the things that show around it in the page's order tell whose it is.
+    func elsewhere(_ p: Piece, _ i: Int, _ step: Int, _ line: CGRect, _ f: CGRect, _ real: CGRect, _ c: CGRect, up: Bool) -> Bool {
+        if f.height <= 2 {
+            if f.width <= 2 { return false }      // at the page's corner it says nothing
+            return (up ? f.midY > line.minY + 4 : f.midY < line.maxY - 4) || real.height > 2 && (up ? real.midY > f.midY : real.midY < f.midY)
+        }
+        // The next thing beyond it that shows in this column, and the last one before that which doesn't.
+        var j = i + step, edge = real, more = 0
+        while p.all.indices.contains(j) {
+            if let g = leaf(p.all[j]), g.maxX > c.minX + 2, g.minX < c.maxX - 2 {
+                if !p.shows[j] {
+                    // They run on from there past what they look at: a list that stands above it or below it, and nothing of it shows.
+                    if more == 0, g.minY < edge.maxY + 100, g.maxY > edge.minY - 100 { if up ? g.minY > line.maxY : g.maxY < line.minY { return true }; edge = g }
+                    j += step; continue
+                }
+                if up ? g.maxY <= real.minY + 4 : g.minY >= real.maxY - 4 { return !ownList(p, i, step, j) }
+                // Against the page's order: do those that are hidden go on right from there, from one of the next few that show? Then it is that list.
+                if (step < 0) == up { return false }
+                if up ? g.maxY > edge.maxY && g.minY - edge.maxY < 100 : g.minY < edge.minY && edge.minY - g.maxY < 100 { return true }
+                more += 1; if more > 4 { return false }
+            }
+            j += step
+        }
+        return false
+    }
+    /// Does the hidden thing i stand with the line at the edge of this piece, and not with j, which shows beyond it? The first box around it that holds one of them tells (the last row of a list, and a button right under that list: 25 Dec 2026, "that's the end" with a row to go).
+    func ownList(_ p: Piece, _ i: Int, _ step: Int, _ j: Int) -> Bool {
+        guard let line = step < 0 ? p.seen.first : p.seen.last else { return false }
+        func up(_ e: AXUIElement) -> [Ref] {
+            var l: [Ref] = [], e = e
+            while l.count < 60, let x = attr(e, kAXParentAttribute) { e = x as! AXUIElement; if str(e, kAXRoleAttribute) == "AXWebArea" { break }; l.append(Ref(el: e)) }
+            return l
+        }
+        let a = Set(up(p.all[line.at])), b = Set(up(p.all[j]))
+        guard let first = up(p.all[i]).first(where: { a.contains($0) || b.contains($0) }) else { return false }
+        return a.contains(first) && !b.contains(first)
+    }
+    /// The column of this thing and of what they look at, if it is one. What counts is the block of each within what both stand in: a short line under a wide table goes on from it, the letter beside a list of mails doesn't.
+    func column(_ p: Piece, _ e: AXUIElement, _ real: CGRect) -> CGRect? {
+        var e = e, its = real, n: Int?
+        for _ in 0..<60 {
+            guard let x = attr(e, kAXParentAttribute) else { break }
+            e = x as! AXUIElement
+            n = p.around.firstIndex { CFEqual($0, e) }
+            if n != nil || str(e, kAXRoleAttribute) == "AXWebArea" { break }
+            if let f = axFrame(e), f.width > 8 { its = its.union(CGRect(x: f.minX, y: real.minY, width: f.width, height: real.height)) }
+        }
+        let block = (n ?? p.around.count) - 1, mine = block >= 0 ? axFrame(p.around[block]).flatMap { $0.width > 8 ? $0.union(p.line) : nil } ?? p.line : p.line
+        return mine.maxX > its.minX + 2 && mine.minX < its.maxX - 2 ? mine.union(its) : nil
+    }
+    /// Of its last line only a part shows: up to where? In Chrome a text's frame ends there, and of the letters it says where they really stand; Safari tells a line in full.
+    func cut(_ e: AXUIElement, _ f: CGRect, up: Bool) -> Bool {
+        if attr(e, "ChromeAXNodeId") == nil { let to = showsTo(e, f, down: !up); return up ? to > f.minY + 4 : to < f.maxY - 4 }
+        let real = whole(e, f); return up ? real.minY < f.minY - 4 : real.maxY > f.maxY + 4
+    }
+    /// The one at the edge; or, a little before it, one that is cut off: there the list ends, and what stands below it (the button that agrees to the terms) isn't part of that.
+    func lastLine(_ p: Piece, up: Bool) -> Leaf? {
+        let all = p.seen.sorted { up ? $0.f.minY < $1.f.minY : $0.f.maxY > $1.f.maxY }
+        func under(_ l: Leaf) -> Bool { l.f.maxX > p.line.minX && l.f.minX < p.line.maxX }
+        // Also one beside the line they look at, in another row of the same list (they look at its photos: its words are cut off).
+        return all.prefix(12).first { cut(p.all[$0.at], $0.f, up: up) && (under($0) || column(p, p.all[$0.at], $0.f) != nil) } ?? all.first(where: under)
+    }
+    /// A picture right at the edge of a box that is higher: Chrome doesn't say whether that is all of the picture.
+    func pictureAtEdge(_ p: Piece, _ see: CGRect, up: Bool) -> AXUIElement? {
+        p.seen.sorted { up ? $0.f.minY < $1.f.minY : $0.f.maxY > $1.f.maxY }.prefix(12).first { l in
+            let e = p.all[l.at]; guard attr(e, "ChromeAXNodeId") != nil, str(e, kAXRoleAttribute) == "AXImage", up ? l.f.minY > see.minY + 2 : l.f.maxY < see.maxY - 2 else { return false }
+            var x = e
+            for _ in 0..<60 {
+                guard let a = attr(x, kAXParentAttribute) else { return false }
+                x = a as! AXUIElement; if str(x, kAXRoleAttribute) == "AXWebArea" { return false }
+                if let f = axFrame(x), f.height > l.f.height + 40 { return abs(up ? f.minY - l.f.minY : f.maxY - l.f.maxY) <= 1 && p.around.contains { CFEqual($0, x) } }      // and they look at something in that same box
+            }
+            return false
+        }.map { p.all[$0.at] }
+    }
+    func goesOn(_ p: Piece, up: Bool) -> Bool { ahead(p, up: up) != nil || lastLine(p, up: up).map { cut(p.all[$0.at], $0.f, up: up) } ?? false }
+    /// Moves what this piece belongs to by one page, or to its end as far as that is known by now. gone: so far already, in the rounds before. far: how far it went, in points; box: what shows of it; to: what was brought into view; open: there is still room after that.
+    func move(_ p: Piece, up: Bool, end: Bool, key k: String?, _ round: Int, _ gone: CGFloat, _ how: inout String) -> (far: CGFloat, box: CGRect, to: AXUIElement?, open: Bool) {
+        let marks = places(p), n = ahead(p, up: up), none = (far: CGFloat(0), box: CGRect.zero, to: AXUIElement?.none, open: false)
+        guard let edge = n.map({ $0.step < 0 ? $0.same.first : $0.same.last }) ?? lastLine(p, up: up) else { return none }
+        let same = n?.same ?? p.seen, last = p.all[edge.at]
+        var box = n.map { n -> CGRect in let far = further(p, n.at, n.step); return whatShows(of: last, edge.f, with: p.all[far], union(same), up: up, few: abs(far - n.at) < 10) } ?? union(same)
+        if attr(last, "ChromeAXNodeId") == nil, let a = same.min(by: { $0.f.minY < $1.f.minY }), let b = same.max(by: { $0.f.maxY < $1.f.maxY }) {
+            let top = showsTo(p.all[a.at], a.f, down: false), end = showsTo(p.all[b.at], b.f, down: true)
+            box = box.intersection(CGRect(x: box.minX, y: top, width: box.width, height: end - top))
+        }
+        if cut(last, edge.f, up: up) {      // it is the list's edge that cuts it off
+            let y = attr(last, "ChromeAXNodeId") == nil ? showsTo(last, edge.f, down: !up) : up ? edge.f.minY : edge.f.maxY
+            box = box.intersection(up ? CGRect(x: box.minX, y: y, width: box.width, height: 100_000) : CGRect(x: box.minX, y: y - 100_000, width: box.width, height: 100_000))
+        }
+        guard box.height > 8, seenBefore?.contains(Ref(el: last)) ?? true else { return none }
+        // In Chrome every box that scrolls and holds only text takes the keyboard (a chat, a letter), elsewhere where the site made it so; and so does the site in a frame.
+        if let k = k, let b = around(last, box) ?? (axFrame(p.page).map { $0.height < frame.height * 0.8 && $0.height < box.height * 1.3 } ?? false ? p.page : nil), keyboardTo((b, b)) {
+            if boxKey(k), moved(marks, up: up) {
+                how = "key in the box"; listAt = (last, Date())
+                let far = far(marks, up: up), see = seeing(p.page)
+                // The window's edge cuts that box off, and it went by all of itself: back, until the last line they saw shows.
+                if !end, far > box.height + 4, up ? box.maxY > see.maxY - 4 : box.minY < see.minY + 4, bringIntoView(last) { _ = moved(places(p), up: !up, most: 0.15); return (max(4, self.far(marks, up: up)), box, last, false) }
+                return (far, box, last, false)
+            }
+            if unseen { return none }      // it is too busy: then no other way is tried
+        }
+        func byKey() -> Bool {
+            guard let k = k, keyAt(p, k, box, marks, up: up) else { return false }
+            how = "key at a thing in the box"; return true
+        }
+        // Nothing is known to come after the line at the edge, or they want to go to the end and rows have come that weren't there: such a list makes its rows as it goes, and only the key knows where it ends.
+        if n == nil || end && round == 2, byKey() { return (far(marks, up: up), box, nil, false) }
+        if unseen { return none }
+        let stood = whole(last, edge.f)
+        guard var t = target(p, n.map { ($0.at, $0.step) }, edge, box, up: up, end: end, gone), let was = Place(last) else { return n != nil && gone == 0 && !unseen && byKey() ? (far(marks, up: up), box, nil, false) : none }
+        // What comes next may be too far, or nobody can say how far; and beside the last line something shows only in part (the photo of a card whose words stand at its top): first the rest of that.
+        if !end, gone == 0, let c = besideLast(p, edge, t, box, up: up), bringIntoView(c), moved(marks, up: up, most: 0.15) { t = c }
+        else { guard bringIntoView(t), moved(marks, up: up, most: 0.15) else { return n != nil && !unseen && byKey() ? (far(marks, up: up), box, nil, false) : none } }      // the browser may say yes, and all stays where it was
+        how = "inside"; listAt = (t, Date())
+        if !end, let f = axFrame(last) {
+            // What went along with that line is the list, whatever else stands above it in the same column (Safari knows no box around a list that scrolls). Is the line still in there?
+            let list = same.filter { x in axFrame(p.all[x.at]).map { $0.height <= 2 || abs(($0.minY - x.f.minY) - (f.minY - edge.f.minY)) < 2 } ?? true }.reduce(CGRect.null) { $0.union($1.f) }.intersection(box)
+            if let back = goneBy(p, n.map { ($0.at, $0.step) }, edge, f, stood, to: t, box, list.height > 8 ? list : box, up: up, gone) {      // it went too far after all
+                let now = places(p); if bringIntoView(back) { _ = moved(now, up: !up, most: 0.15) }
+            }
+            if list.height > 8 { box = list }
+        }
+        let there = whole(t, axFrame(t) ?? .null), room = up ? there.minY - box.minY : box.maxY - there.maxY
+        let far = was.now.map { up ? $0 - was.y : was.y - $0 } ?? self.far(marks, up: up)      // it is gone when all rows are made anew
+        return (max(far, CFEqual(t, last) ? 4 : 0), box, t, !there.isNull && room > box.height * 0.25)
+    }
+    /// Has something gone by that nobody saw? Its first: the rest of the last line (also what the round before had brought of it), or what came right after that.
+    func goneBy(_ p: Piece, _ n: (at: Int, step: Int)?, _ edge: Leaf, _ f: CGRect, _ stood: CGRect, to t: AXUIElement, _ box: CGRect, _ list: CGRect, up: Bool, _ gone: CGFloat) -> AXUIElement? {
+        let last = p.all[edge.at], now = whole(last, f)
+        guard !CFEqual(last, t), now.height <= 2 ? f.height <= 2 : up ? now.maxY > list.maxY + 1 : now.minY < list.minY - 1 else { return nil }      // the last line still shows, so nothing can have
+        if now.height > 2, stood.height > 2 {
+            let rest = up ? box.minY - stood.minY : stood.maxY - box.maxY, by = up ? now.minY - stood.minY : stood.minY - now.minY
+            if rest > (attr(last, "ChromeAXNodeId") == nil ? 4 : 1) ? stood.height <= box.height / 3 || by > box.height - 2 : gone > 4 && by > box.height - gone { return last }
+        }
+        guard let n = n else { return nil }
+        var i = n.at, beyond = 0
+        while abs(i - n.at) < 200, beyond < 12, p.all.indices.contains(i) {
+            // In the page's order what stands beside it comes after it: the first words of a card whose photo is higher than the list.
+            if beyond > 0 || CFEqual(p.all[i], t) { beyond += 1 }
+            if beyond != 1, !p.shows[i], let g = leaf(p.all[i]) {
+                let real = whole(p.all[i], g)
+                if real.height > 2 { if real.maxX > box.minX + 2, real.minX < box.maxX - 2, up ? real.minY > list.maxY - 1 : real.maxY < list.minY + 1 { return p.all[i] } }
+                else if g.width > 2, up ? g.midY > box.midY : g.midY < box.midY { return p.all[i] }      // Chrome says of a picture or a button only at which edge it is
+            }
+            i += n.step
+        }
+        return nil
+    }
+    func besideLast(_ p: Piece, _ edge: Leaf, _ next: AXUIElement, _ box: CGRect, up: Bool) -> AXUIElement? {
+        guard !CFEqual(next, p.all[edge.at]), let f = axFrame(next) else { return nil }
+        let real = whole(next, f), chrome = attr(next, "ChromeAXNodeId") != nil
+        guard real.height <= 2 || abs(real.midY - box.midY) > box.height - 20 else { return nil }
+        return p.seen.first { l in
+            guard l.at != edge.at, l.f.height > 8, l.f.height < box.height * 0.9, l.f.maxX > box.minX, l.f.minX < box.maxX, up ? l.f.minY < edge.f.minY : l.f.maxY > edge.f.maxY else { return false }
+            return chrome ? abs(up ? l.f.minY - box.minY : l.f.maxY - box.maxY) <= 2 : cut(p.all[l.at], l.f, up: up)
+        }.map { p.all[$0.at] }
+    }
+    /// What to bring into view, to go one page further or to the end: of what comes next the last thing that isn't too far. After a first round (only the rest of a high line was there) a line of what showed before it still has to show.
+    func target(_ p: Piece, _ n: (at: Int, step: Int)?, _ edge: Leaf, _ box: CGRect, up: Bool, end: Bool, _ gone: CGFloat) -> AXUIElement? {
+        let last = p.all[edge.at], it = whole(last, edge.f), shows = attr(last, "ChromeAXNodeId") == nil ? showsTo(last, edge.f, down: !up) : up ? edge.f.minY : edge.f.maxY
+        // So much of the last line is still to come. One that is higher than the box Safari brings to the upper edge with its beginning; Chrome would put its middle into the middle, and lines would go by.
+        let rest = up ? shows - it.minY : it.maxY - shows, line = rest > 4 && (it.height <= box.height * 0.9 || !up && attr(last, "ChromeAXNodeId") == nil && it.minY > box.minY + box.height * 0.1) ? last : nil
+        guard let n = n else { return line }
+        if end, let e = outermost(p, n, box, up: up) { return e }
+        let tall = edge.f.height > box.height / 3, far = min(box.height * 0.9, box.height - 20 - gone, tall ? .infinity : up ? box.maxY - edge.f.maxY : edge.f.minY - box.minY)
+        var i = n.at, to: Int?, here: Int?, aside = 0
+        while hidden(p, i), aside < 400 {      // the last one there is, or the last one that isn't too far; not the boxes around them
+            defer { i += n.step }
+            guard !p.shows[i], let f = leaf(p.all[i]) else { continue }
+            let real = whole(p.all[i], f), on = up ? box.midY - real.midY : real.midY - box.midY, flat = real.height <= 2
+            // What shows only by its edge to the side would be brought to the middle sideways too.
+            if beside(real, f, box) || min(real.maxX, box.maxX) - max(real.minX, box.minX) < min(real.width - 1, 32) { aside += 1; continue }
+            if !flat, on < 0 { break }      // no longer in this list
+            if !end {
+                if flat, to != nil || rest > box.height / 2 || gone > box.height * 0.15 { continue }      // a picture: Chrome says only on which side it is
+                // Even the next one is too far, and of the last line they saw only a part shows (long letters in a low list): then that one whole.
+                if to == nil, on > box.height - 20, rest > 4 { return line }
+                if to != nil || gone > box.height * 0.15, on > far { break }
+            }
+            to = i
+            if real.maxX > p.line.minX, real.minX < p.line.maxX { here = i }
+        }
+        // Right under what they look at rather than at the side: Safari doesn't say that the edge of the list cuts a thing off there.
+        if let t = to, let h = here, abs(h - t) < 60 { to = h }
+        return to.map { p.all[$0] } ?? line
+    }
+    /// The very last thing of the list they look at (or its first), however long it is: the last in the last of what this one and the next one stand in together.
+    func outermost(_ p: Piece, _ n: (at: Int, step: Int), _ box: CGRect, up: Bool) -> AXUIElement? {
+        var e = p.all[n.at]
+        for _ in 0..<60 { guard let x = attr(e, kAXParentAttribute) else { return nil }; e = x as! AXUIElement; if p.around.contains(where: { CFEqual($0, e) }) || str(e, kAXRoleAttribute) == "AXWebArea" { break } }
+        let both = axFrame(e).flatMap { $0.width > 8 ? $0 : nil } ?? box
+        func kids(_ e: AXUIElement) -> [AXUIElement] { let k = attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? []; return n.step > 0 ? k.reversed() : k }
+        var left = 150
+        /// The last thing in there that is out of sight, further on and in their column (in Safari the box to write in stands right after the last letter, and the letter beside the list after its last mail).
+        func last(_ e: AXUIElement) -> AXUIElement? {
+            for k in kids(e) {
+                left -= 1; if left < 0 { return nil }
+                if p.see.contains(Ref(el: k)) { if let x = last(k) { return x }; continue }
+                var d = k; for _ in 0..<60 { guard let x = kids(d).first else { break }; d = x }
+                if let f = axFrame(d) { let real = whole(d, f); if up ? real.midY < box.minY + 4 : real.midY > box.maxY - 4, !beside(real, f, both), column(p, d, real) != nil { return d } }
+            }
+            return nil
+        }
+        return last(e)
+    }
+    /// The key, once a link or a button of this list has the keyboard: so somebody without a mouse goes through such a list. Only where no other way is left, and afterwards the page has the keyboard again: with Return that link would open.
+    func keyAt(_ p: Piece, _ k: String, _ box: CGRect, _ marks: [Place], up: Bool) -> Bool {
+        func one(_ e: AXUIElement) -> AXUIElement? {
+            var e = e
+            for _ in 0..<4 {
+                if ["AXLink", "AXButton", "AXGroup", "AXCell", "AXRow"].contains(str(e, kAXRoleAttribute) ?? ""), takesKeyboard(e) { return e }
+                guard let x = attr(e, kAXParentAttribute) else { return nil }; e = x as! AXUIElement
+            }
+            return nil
+        }
+        let near = p.seen.filter { $0.f.midY > box.minY && $0.f.midY < box.maxY }.sorted { abs($0.at - p.start) < abs($1.at - p.start) }.prefix(12)
+        guard let e = near.lazy.compactMap({ one(p.all[$0.at]) }).first, keyboardTo((e, e)) else { return false }
+        defer { AXUIElementSetAttributeValue(p.page, kAXFocusedAttribute as CFString, kCFBooleanTrue) }
+        return boxKey(k) && moved(marks, up: up)
+    }
+    func boxKey(_ k: String) -> Bool { keyed = true; return key(k).1 }
+    /// Of what is out of sight at the same edge (in Safari: right on from there) the last one, 100 on at most. The line at the edge and the very next one often stand in one row, and the box around both is only what shows of that row (25 Dec 2026: 11 points of a mail; no step was small enough, and nothing moved).
+    func further(_ p: Piece, _ at: Int, _ step: Int) -> Int {
+        guard var f = axFrame(p.all[at]) else { return at }
+        let flat = f.height <= 2; var i = at, last = at
+        while hidden(p, i), abs(i - at) < 100 { if !p.shows[i], let g = leaf(p.all[i]), flat ? abs(g.midY - f.midY) <= 2 : g.minY < f.maxY + 100 && g.maxY > f.minY - 100 { last = i; if !flat { f = g } }; i += step }
+        return last
+    }
+    /// One row of several: right before or after it stands another just as wide, at the same place from the side. That isn't the list yet (its last row, of which a part shows: 25 Dec 2026, the rest of a list came in two small steps).
+    func oneOfMany(_ b: AXUIElement, _ f: CGRect) -> Bool {
+        guard let up = attr(b, kAXParentAttribute), let kids = attr(up as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement], let i = kids.firstIndex(where: { CFEqual($0, b) }) else { return false }
+        return [i - 1, i + 1].contains { k in kids.indices.contains(k) && axFrame(kids[k]).map { abs($0.minX - f.minX) <= 2 && abs($0.width - f.width) <= 2 } ?? false }
+    }
+    /// Of the list in which this line and the next one stand: how much of it shows. A heading, a clock or a row of offers above the list stands in the same column and isn't part of it (25 Dec 2026: with them it went 1.04 screens,
+    /// and a row was never seen): so not more than any box around both of them shows.
+    /// few: hardly anything of the list is out of sight any more: then a box around both may be only its last row. In Chrome what is out of sight waits at the list's own edge, and a row of it ends there too, but not what the list stands in.
+    func whatShows(of e: AXUIElement, _ line: CGRect, with next: AXUIElement, _ all: CGRect, up: Bool, few: Bool) -> CGRect {
+        func around(_ e: AXUIElement) -> [AXUIElement] {
+            var l: [AXUIElement] = [], e = e
+            while l.count < 60, let up = attr(e, kAXParentAttribute) { e = up as! AXUIElement; if str(e, kAXRoleAttribute) == "AXWebArea" { break }; l.append(e) }
+            return l
+        }
+        let other = around(next), high = max(line.height, whole(e, line).height), chrome = attr(e, "ChromeAXNodeId") != nil; var box = all
+        for b in around(e).drop(while: { b in !other.contains { CFEqual($0, b) } }) {
+            guard let f = axFrame(b) else { continue }
+            let c = box.intersection(f)
+            guard c.height > 8, c.minY <= line.minY + 2, c.maxY >= line.maxY - 2 else { continue }      // some boxes say that they have no height at all
+            // Chrome says exactly how much of a box shows, and in its last row there may be more than the column they look at (a photo beside the words).
+            if chrome {
+                let out = attr(b, kAXParentAttribute).flatMap { axFrame($0 as! AXUIElement) }
+                if !few || out.map({ abs(up ? $0.minY - f.minY : $0.maxY - f.maxY) > 1 }) ?? false || c.height > high * 2 && !oneOfMany(b, f) { return f.intersection(frame) }
+            } else if c.height > high * 2, !few || !oneOfMany(b, f) { box = c }
+        }
+        return box
+    }
+    /// Safari tells a line in full, also where the edge of its list cuts it off, and there is no box around such a list. So: how far up or down does that line itself lie there? (7 questions, 2 ms.)
+    func showsTo(_ e: AXUIElement, _ f: CGRect, down: Bool) -> CGFloat {
+        let around = attr(e, kAXParentAttribute).map { $0 as! AXUIElement }.flatMap { str($0, kAXRoleAttribute) == "AXWebArea" ? nil : $0 }
+        func there(_ y: CGFloat) -> Bool {      // that line, or what else stands in its row (the name of who wrote it)
+            var x = lies(at: CGPoint(x: f.minX + min(4, f.width / 2), y: y))
+            for _ in 0..<4 {
+                guard let at = x else { return false }
+                if CFEqual(at, e) || around.map({ CFEqual($0, at) }) ?? false { return true }
+                x = attr(at, kAXParentAttribute).map { $0 as! AXUIElement }
+            }
+            return false
+        }
+        var no = down ? f.maxY - 2 : f.minY + 2; let part = f.intersection(frame)      // of a long text the beginning may be out of sight as well
+        guard f.height > 8, !there(no), var yes = [down ? f.minY + 2 : f.maxY - 2, part.midY, part.midY + part.height / 4, part.midY - part.height / 4].first(where: there) else { return down ? f.maxY : f.minY }
+        while abs(no - yes) > 3 { let m = (yes + no) / 2; if there(m) { yes = m } else { no = m } }
+        return yes
+    }
+    /// The group around this that takes the keyboard and is about as high as what shows of it. (A list or a table that takes it keeps the key to itself: there it chooses a row.)
+    func around(_ e: AXUIElement, _ box: CGRect) -> AXUIElement? {
+        var e = e
+        for _ in 0..<30 {
+            guard let up = attr(e, kAXParentAttribute) else { return nil }
+            e = up as! AXUIElement
+            let b = Basics(e, kids: false)
+            if b.role == "AXWebArea" { return nil }
+            // Not a pop-up in Safari: it takes the keyboard, but the key then moves the page behind it (25 Dec 2026).
+            if b.role == "AXGroup", let f = b.frame, f.height > box.height * 0.9 {
+                if f.height > box.height * 1.3 + 16 || b.sub.hasSuffix("Dialog") && attr(e, "ChromeAXNodeId") == nil { return nil }
+                if takesKeyboard(e) { return e }
+            }
+        }
+        return nil
     }
     /// A click lands on the listed element under that point when there is one (pressed the reliable way, and held
     /// to the same rules as a press); only a point with nothing listed under it gets a real mouse click.
@@ -2107,6 +2937,7 @@ final class Session {
             let onlyWaits = steps[(i + 1)...].allSatisfy { $0["wait"] != nil }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
+            if ["scroll", "wait", "volume"].allSatisfy({ st[$0] == nil }) { listIn = nil; listAt = nil; overAt = nil }      // who presses or writes something looks there now
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
             if st["press"] != nil { r = press(st["press"]); if byMouse { pause = max(pause, 40_000); async = true } }
             else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? ""); if r.1 { typedHere = true; typedAt = Date() } }
@@ -2406,11 +3237,15 @@ final class Session {
         let heads = onPage(want, "AXHeadingSearchKey").map { (nameOf($0).lowercased(), $0) }
         if let w = way, !heads.contains(where: { $0.0 == want }) { return scroll(w) }
         let el = heads.first { $0.0 == want }?.1 ?? heads.first { $0.0.hasPrefix(want) }?.1 ?? heads.first?.1 ?? onPage(want).first
+        if let t = targetWindow(pid: pid) { nowAt(t) }
+        let marks = el == nil ? [] : webPage().map { placesNow($0, []) } ?? []
         guard let to = el, bringIntoView(to) else {
             let all = headings().map(\.name)
             log("scroll", ["how": "a place", "ok": false])
             return ("the page has no \"\(words)\" on it" + (all.isEmpty ? "" : ". Its headings: " + String(all.joined(separator: "; ").prefix(600))), false)
         }
+        // The places are told next: so not before the page has seen to it and stands still again. (25 Dec 2026, on a page that never pauses: those of the lines from before were told. Some sites glide there.) What shows already may stay where it is.
+        if waits(0.15, { far(marks, up: true) > 3 || far(marks, up: false) > 3 }) { rest(marks, up: far(marks, up: true) > far(marks, up: false)) }
         live = []
         log("scroll", ["how": "a place", "ok": true])
         return ("scrolled to \"\(words)\"", true)
