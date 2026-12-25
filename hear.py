@@ -906,6 +906,7 @@ def ask(text, source):
     if not (swapping.is_set() and claude is swapped[0]):     # the hands of the one that is being ended stay stopped until it is gone (claude_ended)
         clear_stop()
     agent_asked[0] = 0.0                    # whatever it asked has its answer now
+    told_early[0] = ""                      # and the next answer is one to this
     # "Go on?" is answered in many ways: "Yes, please.", "Continue.", "More." Miss one and the next part of a letter is
     # cut short without a word (21 Dec), so after that question anything counts. An answer that isn't a reading is
     # short anyway. A request made while one is being worked on joins it: a reading stays a reading.
@@ -938,8 +939,40 @@ def read_claude():
             return
         claude_ended(ours)
 
+# With VD_SAY=1 (talk.sh, with Claude) its closing words come with its last step, and are said as soon as that has worked: waiting until
+# it had looked at the result took 0.6 s more (25 Dec). It looks all the same: "-" then means "yes, so it is", and anything else is said, too.
+HEARD_LINE = "The person has heard: "        # vd.swift, heardLine: only then has it worked
+with_step = {}                   # the closing words that came with a step which is being done: by the call's id
+told_early = [""]                # what they have heard of the answer that is still to come
+
+def words_of(text):
+    return re.findall(r"[^\W_]+", text.lower())
+
+def said_with_step(m):
+    """From the agent's stream: a step with closing words begins, or has ended. Were they said?"""
+    for b in (m.get("message") or {}).get("content") or []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "tool_use" and isinstance(b.get("input"), dict) and b["input"].get("say"):
+            with_step[b.get("id")] = " ".join(str(b["input"]["say"]).split())
+        elif b.get("type") == "tool_result" and b.get("tool_use_id") in with_step:
+            said, c = with_step.pop(b["tool_use_id"]), b.get("content")
+            text = c if isinstance(c, str) else next((x.get("text") or "" for x in c or [] if isinstance(x, dict) and x.get("type") == "text"), "")
+            if text.startswith(HEARD_LINE) and not stop_seen[0]:
+                told_early[0] = said
+                busy_now()
+                log(event="said", text=said)
+                out("  ", said)
+                speak(said, answer=True)
+
+def still_to_say(said):
+    """What of its last words they haven't heard yet: "Bold now. The title is, too." after "Bold now." is only the second half."""
+    heard = words_of(told_early[0])
+    return " ".join(s for s in re.split(r"(?<=[.!?])\s+", said) if words_of(s) and words_of(s) != heard) if heard else said
+
 def read_answers(proc):
     signed_out = False
+    with_step.clear()
     for line in proc.stdout:
         last_out[0] = time.time()
         try:
@@ -948,6 +981,7 @@ def read_answers(proc):
             continue
         if m.get("type") in ("assistant", "user"):
             last_step[0] = time.time()
+            said_with_step(m)
         if m.get("type") == "user":              # a tool has answered: something was looked at, or done
             stepped[0] = True
         if m.get("error") == "authentication_failed":        # nobody signed in, or expired, or taken back: each has its own words
@@ -974,8 +1008,10 @@ def read_answers(proc):
                 if away.is_set():
                     claude_is_back(answered=True)
             signed_out = False
+            early, said = told_early[0], said if m.get("is_error") else still_to_say(said)
+            told_early[0] = ""
             if said in ("-", "…", "...", ""):
-                if not stop_seen[0]:
+                if not stop_seen[0] and not early:
                     # "-": not for it. "...": maybe the start of a request ("Rent is 1,450." ... "What's the total?"), so it
                     # listens on. Those don't count as not for it, but many of them with no request do put it to sleep.
                     silent_run[0] += 1

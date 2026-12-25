@@ -167,11 +167,13 @@ def date(now=None):
 def to_press(text):
     """What they want pressed, when that is all they say: "Click Sign in." -> ("Sign in", None). The second is for a box: ticked or not."""
     low = TAIL.sub("", LEAD.sub("", text.strip())).strip()
+    if re.search(r"\bthen\b", low.lower()):          # "Click Save and then go back.": two things
+        return None
     m = CLICK.fullmatch(low.lower()) and re.fullmatch(CLICK.pattern, low, re.I)
     if m and m.group(1).lower() not in PRESS_KEYS and len(m.group(1).split()) <= 8:
         return m.group(1), None
     m = re.fullmatch(TICK.pattern, low, re.I)
-    if m and len(m.group(2).split()) <= 8 and m.group(2).lower() not in ("all", "everything", "it all", "all of it", "it", "that", "this"):
+    if m and len(m.group(2).split()) <= 8 and not re.match(r"(?:all|everything|it|that|this|them|those|these)\b", m.group(2).lower()):
         return m.group(2), m.group(1).lower() not in ("untick", "uncheck")
     return None
 
@@ -196,7 +198,8 @@ def by_hand(t, low, apps, can_open):
     # A tab comes back ("Reopen the tab."), so this needs no yes, whoever does it. In any other app the same key closes the window: not here.
     if re.fullmatch(r"close (?:this |the |that |the current |my )?tab", low):
         return None, [{"key": "cmd+w"}], "Closed the tab", {**front, **web}
-    if re.fullmatch(r"(?:re-?open|bring back)(?: up)? (?:the |that |my )?(?:last |closed |last closed )?tab(?: again| i (?:just )?closed)?", low):
+    if re.fullmatch(r"(?:re-?open|bring back)(?: up)? (?:the |that |my )?(?:last |closed |last closed )?tab(?: again| i (?:just )?closed)?"
+                    r"|(?:bring|get) (?:the |that |my )(?:last |closed |last closed )?tab back", low):
         return None, [{"key": "cmd+shift+t"}], "The tab is back", {**front, **web}
     if re.fullmatch(r"minimi[sz]e(?: (?:it|this|that|the window|this window))?", low):
         return None, [{"window": "minimize"}], "Minimized", front
@@ -363,4 +366,28 @@ if __name__ == "__main__":
         r = match(t, apps)
         bad += r is not None
         print("no " if r is None else "WRONG", repr(t), r and r[1])
+    # With the hands that are kept ready (by_hand).
+    can = ["Calculator", "TextEdit", "Google Chrome", "Safari", "Notes", "Mail", "Finder", "Microsoft Word", "Books", "System Settings", "FaceTime"]
+    yes = {"Open calculator.": "Calculator", "Open text edit.": "TextEdit", "Go back to Chrome.": "Google Chrome", "Open up Word for me.": "Microsoft Word",
+           "Launch Face Time.": "FaceTime", "Zoom in.": "cmd+=", "Zoom out a bit.": "cmd+-", "Reset the zoom.": "cmd+0", "Scroll to the top.": "top",
+           "Go to the bottom of the page.": "bottom", "Scroll all the way down.": "bottom", "Select all.": "cmd+a", "Copy.": "copy", "Paste it here.": "paste",
+           "Press enter.": "return", "Press tab three times.": "'tab'}, {'key': 'tab'}, {'key': 'tab'}]", "Press the down arrow twice.": "down", "Turn it down.": "down",
+           "Set the volume to 40 percent.": "40", "Mute the sound.": "mute", "Pause the video.": "Pause", "Play.": "Play", "Skip the ad.": "Skip",
+           "Click sign in.": "sign in", "Click on the save button.": "'save'", "Select Other.": "Other", "Tick bacon.": "'on': True", "Uncheck mushroom.": "'on': False",
+           "Open my downloads.": "~/Downloads", "What time is it?": "[]", "What's today's date?": "[]", "Minimize the window.": "minimize", "Close this tab.": "cmd+w",
+           "Reopen the closed tab.": "cmd+shift+t", "Bring that tab back.": "cmd+shift+t"}
+    no = ["Open the book.", "Open my email.", "Open mail.", "Open settings.", "Undo that.", "Close the window.", "Delete it.", "Go back to the search results.",
+          "Click the first one and then go back.", "Press Save and then close it.", "Copy that.", "Copy the second paragraph.", "Pause the music on Spotify and open Mail.",
+          "Open Calculator and add 5 and 7.", "What time is it in Tokyo?", "What time is the meeting?", "Mute.", "Go to sleep.", "Make it bigger.", "Play the second video.",
+          "Select all of the pictures and move them.", "Quit Chrome.", "Start a new document.", "Turn it off.", "Zoom in on the picture.", "Open Notes and write milk.", "Click it.",
+          "Press that.", "Select it all and delete it.", "Close it.", "Send it."]
+    for t, want in yes.items():
+        r = match(t, ["Google Chrome", "TextEdit"], can)
+        ok = r is not None and want in str(r[1])
+        bad += not ok
+        print("YES" if ok else "MISS", repr(t), r and r[1:])
+    for t in no:
+        r = match(t, ["Google Chrome", "TextEdit"], can)
+        bad += r is not None
+        print("no " if r is None else "WRONG", repr(t), r and r[1:])
     print("failures:", bad)

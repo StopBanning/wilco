@@ -435,6 +435,8 @@ final class Session {
     var shared: [Shared]
     var current = 0
     var items: [Item] = []  // the list the agent was last shown: ids mean these
+    var title = ""          // and the title of that window
+    var asked = false       // the last run wanted the person's yes for something
     var live: [Item] = []   // the window as last read: labels are found here, so a do needs no look before it
     var scale: CGFloat = 1
     var frame = CGRect.zero
@@ -580,6 +582,7 @@ final class Session {
         let t0 = Date()
         items = walk(t.ax, win: t.frame, scale: scale)
         live = items
+        title = t.title
         let t1 = Date()
         let size = CGSize(width: t.frame.width * scale, height: t.frame.height * scale)
         let jpeg = capture(windowID: t.id, size: size)
@@ -626,6 +629,7 @@ final class Session {
     /// The yes comes from the person (said out loud, heard by hear.py, or clicked on the overlay), never from the agent.
     func askOrRefuse(_ what: String, at: [Double]?, label: String) -> String? {
         if quick { return "that needs the person's yes, which is asked for elsewhere" }
+        asked = true
         guard confirmOn else {
             return "Refused: \"\(label)\" can spend, send or delete, so it needs the person's own OK. It was not pressed. Tell the person what you wanted to press and stop."
         }
@@ -1477,7 +1481,7 @@ final class Session {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
         var lines: [String] = []
-        did = 0
+        did = 0; asked = false
         var good = true
         var async = false  // key presses and clicks are delivered after we return; pressing a button is not
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
@@ -1526,6 +1530,17 @@ final class Session {
         if settles { settle(async: async) } else { live = [] }
         return (lines.joined(separator: "\n"), good)
     }
+    /// May the person hear the agent's closing words before it has seen the result? Only when the window is no longer as the agent saw it last (`was`,
+    /// `named`), nothing was asked, and nothing new in it sounds like trouble or like a question. Otherwise it is for the agent to look first.
+    func wentWell(was: [Item], named: String) -> Bool {
+        guard !asked, !stopped(since: began) else { return false }
+        let key = { (i: Item) in i.sig + "|" + (i.value ?? "") }
+        let old = Set(was.map(key)), new = items.filter { !old.contains(key($0)) }
+        if new.isEmpty && old.count == Set(items.map(key)).count && title == named { return false }
+        if title != named { return !soundsBad(title) }      // another page or window: any page may have "please" somewhere in it
+        let before = Set(was.map(\.label))
+        return !new.contains { !before.contains($0.label) && $0.label.count <= 160 && (soundsBad($0.label) || ($0.role == "text" && $0.label.hasSuffix("?"))) }
+    }
     /// Wait until the window reads the same twice in a row (at most about half a second), so the answer shows the result.
     func settle(async: Bool) {
         if fixedSettle > 0 { usleep(fixedSettle); return }
@@ -1545,6 +1560,11 @@ final class Session {
             last = now
         }
     }
+}
+
+/// "Please enter a valid date.", "404 Not Found", "This site can't be reached".
+func soundsBad(_ s: String) -> Bool {
+    s.range(of: #"\b(errors?|sorry|oops|problem|invalid|incorrect|required|missing|fail(ed|ure)?|denied|expired|unavailable|unable|blocked|wrong|refused|warning|try again|please|not (found|allowed|available|valid|supported|saved|sent)|could not|cannot|(can|could|did|does|is|was|wo)n?['\u2019]t)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 // ---------------------------------------------------------------- MCP over stdio (newline-delimited JSON-RPC)
@@ -1585,6 +1605,17 @@ let toolList: [[String: Any]] = [
      "description": anyApp ? "Switch to any app on this Mac by its name: it is opened if needed and brought to the front, and you see it. Terminals and password managers are refused." : "Switch to another app the person shared: it is opened if needed and brought to the front, and you see it. Only apps on the shared list work.",
      "inputSchema": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"]]],
 ]
+/// VD_SAY=1 (talk.sh, hands-free with Claude): `do` takes the agent's closing words too, and the person hears them as soon as the steps have worked. Until
+/// the agent has looked at the result and says them itself, 0.6 s go by (25 Dec 2026). It looks all the same, and tells them when it isn't as it said.
+let saysEarly = ProcessInfo.processInfo.environment["VD_SAY"] == "1"
+let heardLine = "The person has heard: "      // hear.py says the words when an answer begins like this
+let closingWords: [String: Any] = ["type": "string", "description": "The closing words, said out loud the moment these steps have worked, in two to five words (\"Bold now.\", \"Added apples.\", \"The article is open.\"), so that the person doesn't wait for your answer. \"\" when more is to do after these steps, when the answer still has to be read in the window, or when you have a question."]
+func withClosingWords(_ tool: [String: Any]) -> [String: Any] {
+    guard saysEarly, tool["name"] as? String == "do", var schema = tool["inputSchema"] as? [String: Any], var props = schema["properties"] as? [String: Any] else { return tool }
+    props["say"] = closingWords
+    schema["properties"] = props; schema["required"] = ["steps", "say"]
+    return tool.merging(["inputSchema": schema]) { $1 }
+}
 let serverInstructions =
     "You are the person's hands on the Mac apps they shared with you. Look only when you need to see the window; once you know the labels, go straight to do, with ALL the steps in order in one call (give do the app's name to switch apps in the same call). Name things by their label. Never send two do calls at the same time. In a browser, open a website in a new tab (key cmd+t, then type the address into the address bar, then key return) so the page the person had open is not lost. When a tool refuses, do not try another way: tell the person."
 
@@ -1603,7 +1634,7 @@ func runMCP(_ s: Session) {
         case "tools/list":
             // The whole list of a window's elements has to arrive. Without this, Claude Code puts one that comes without a picture and has more
             // than 50,000 letters into a file, and Claude sees its first 2 KB. 400 elements make at most about 130,000.
-            ok(["tools": toolList.map { $0.merging(["_meta": ["anthropic/maxResultSizeChars": 200_000]]) { a, _ in a } }])
+            ok(["tools": toolList.map { withClosingWords($0).merging(["_meta": ["anthropic/maxResultSizeChars": 200_000]]) { a, _ in a } }])
         case "tools/call":
             s.began = Date()
             let a = params["arguments"] as? [String: Any] ?? [:]
@@ -1637,6 +1668,7 @@ func runMCP(_ s: Session) {
                 if steps.isEmpty, let str = a["steps"] as? String, let d = str.data(using: .utf8) { steps = (try? JSONSerialization.jsonObject(with: d) as? [[String: Any]]) ?? [] }
                 if steps.isEmpty { content.append(["type": "text", "text": "do needs a list of steps."]); isError = true; break }
                 if s.shared.isEmpty && ((a["app"] as? String) ?? "").isEmpty { content.append(["type": "text", "text": "Say which app: give do an app's name. Nothing was done."]); isError = true; break }
+                let was = s.items, named = s.title
                 if let app = a["app"] as? String, !app.isEmpty, app.lowercased() != s.appName.lowercased() {
                     if let why = s.useApp(app) { content.append(["type": "text", "text": why + " Nothing was done."]); isError = true; break }
                 }
@@ -1645,6 +1677,12 @@ func runMCP(_ s: Session) {
                     content.append(["type": "text", "text": report + "\n\nThe window now (call look for a picture):\n" + text])
                 } else { addLook(report + "\n\nThe window now:\n") }
                 if !good { isError = true }
+                let say = saysEarly ? (a["say"] as? String ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ") : ""
+                if !isError, !say.isEmpty, say.count <= 200, !say.contains("?"), s.wentWell(was: was, named: named), let i = content.lastIndex(where: { $0["text"] != nil }) {
+                    content[i]["text"] = heardLine + "\"\(say)\" If the window below shows that it isn't so, tell them in a few words what is different. If it is so, reply with just -.\n\n" + (content[i]["text"] as? String ?? "")
+                    tellOverlay(["answer": say])
+                    s.log("said", ["chars": say.count])
+                }
             case "use_app":
                 if let why = s.useApp(a["name"] as? String ?? "") { content.append(["type": "text", "text": why]); isError = true }
                 else { addLook("") }
@@ -2673,7 +2711,8 @@ case "show":
             d = ["state": "busy", "status": clip(said, 44), "answer": "", "reset": true]
         case "Stop":
             let said = plain(m["last_assistant_message"] as? String ?? "")
-            d = ["state": "ready", "status": "Ready", "answer": ["-", "…", "..."].contains(said) ? "" : said]
+            d = ["state": "ready", "status": "Ready"]
+            if !["-", "…", "...", ""].contains(said) { d["answer"] = said }      // else what it said with its last step stays (VD_SAY); a request has cleared the one before
         case "SessionEnd": d = ["quit": true]
         default: break
         }
