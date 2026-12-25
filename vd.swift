@@ -563,6 +563,8 @@ final class Session {
     var items: [Item] = []  // the list the agent was last shown: ids mean these
     var title = ""          // and the title of that window
     var asked = false       // the last run wanted the person's yes for something
+    var allSelected = false      // the step before was "select all"
+    let longText = 100      // letters: with more than that in it, deleting all of it needs the person's yes
     var live: [Item] = []   // the window as last read: labels are found here, so a do needs no look before it
     var liveOf: AXUIElement?, liveFrame = CGRect.zero      // the window it was read from, and where that was
     var scale: CGFloat = 1
@@ -1146,6 +1148,9 @@ final class Session {
             return ("\"\(item.label)\" did not take the keyboard, so nothing was typed. Use a menu command instead", false)
         }
         let had = str(item.el, kAXRoleAttribute) == "AXTextArea" ? ((attr(item.el, kAXValueAttribute) as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, had.count > longText, let why = askOrRefuse("Delete all the text", at: nil, label: "Delete all the text") {
+            log("type", ["element": n, "label": item.label, "refused": "everything"]); return (why, false)
+        }
         // A box that had to be clicked gets its text as keys: it uses only what is typed into it.
         var ok = keyboard == .there && AXUIElementSetAttributeValue(item.el, kAXValueAttribute as CFString, text as CFString) == .success
         var how = "set"
@@ -1270,6 +1275,28 @@ final class Session {
         guard walk(form, 0), !buttons.isEmpty else { return false }
         return buttons.allSatisfy { harmless.contains($0) }
     }
+    /// All of a longer text is about to go: what the person is asked, else nil. Colin, 25 Dec 2026: "Yes, ask first". A word, a sentence, a one-line box
+    /// or a short message goes at once, as ever. Where the app doesn't say what is selected, "select all" as the step before is the sign.
+    func wipes(_ canon: String) -> String? {
+        guard canon.hasSuffix("delete") else { return nil }
+        guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return allSelected ? "Delete everything that is selected" : nil }
+        let el = f as! AXUIElement, role = str(el, kAXRoleAttribute) ?? ""
+        if ["AXTextField", "AXComboBox", "AXSearchField"].contains(role) { return nil }
+        guard role == "AXTextArea" else { return allSelected ? "Delete everything that is selected" : nil }
+        let many = (attr(el, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue ?? (attr(el, kAXValueAttribute) as? String)?.count
+        // Google Docs draws its text itself: the box that has the keyboard there is empty.
+        guard let many, many > 1 else { return allSelected ? "Delete all the text" : nil }
+        guard many > longText else { return nil }
+        var tells = false
+        for i in 0..<(allSelected ? 6 : 1) {      // an app takes a moment to select it all
+            if i > 0 { usleep(40_000) }
+            guard let v = attr(el, kAXSelectedTextRangeAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { break }
+            var r = CFRange(); guard AXValueGetValue(v as! AXValue, .cfRange, &r) else { break }
+            tells = true
+            if r.length * 100 >= many * 98 { return "Delete all the text" }
+        }
+        return allSelected && !tells ? "Delete all the text" : nil
+    }
     func key(_ name: String) -> (String, Bool) {
         let k = name.lowercased().replacingOccurrences(of: " ", with: "")
         // Any key with any modifiers (18 Dec: full use of the Mac). The ones that quit, close, send or delete at once
@@ -1283,6 +1310,7 @@ final class Session {
         if !tabClose, let risk = riskyKeys[canon], let why = askOrRefuse("Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
             log("key", ["key": canon, "refused": "risky"]); return (why, false)
         }
+        if riskyKeys[canon] == nil, let all = wipes(canon), let why = askOrRefuse(all, at: nil, label: all) { log("key", ["key": canon, "refused": "everything"]); return (why, false) }
         if ["cmd+o", "cmd+down"].contains(canon), let no = wontOpenChosen() { log("key", ["key": canon, "refused": "runs"]); return (no, false) }
         if ["return", "enter", "space"].contains(k), let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
             let el = f as! AXUIElement
@@ -2937,7 +2965,7 @@ final class Session {
             let onlyWaits = steps[(i + 1)...].allSatisfy { $0["wait"] != nil }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
-            if ["scroll", "wait", "volume"].allSatisfy({ st[$0] == nil }) { listIn = nil; listAt = nil; overAt = nil }      // who presses or writes something looks there now
+            if ["scroll", "wait", "volume"].allSatisfy({ st[$0] == nil }) { listIn = nil; listAt = nil; overAt = nil; if st["key"] == nil { allSelected = false } }      // who presses or writes something looks there now
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
             if st["press"] != nil { r = press(st["press"]); if byMouse { pause = max(pause, 40_000); async = true } }
             else if st["type"] != nil { r = type(st["type"], st["text"] as? String ?? ""); if r.1 { typedHere = true; typedAt = Date() } }
@@ -2951,6 +2979,7 @@ final class Session {
             else if let k = st["key"] as? String {
                 let before = movesFocus(k) ? focused() : nil
                 r = key(k); pause = max(pause, 40_000); async = true
+                allSelected = r.1 && parseKey(k.lowercased().replacingOccurrences(of: " ", with: ""))?.2 == "cmd+a"
                 if r.1 && movesFocus(k) { focusBeforeKey = before; armed = true }
             }
             else if let c = st["click"] as? [Any], c.count == 2, let x = num(c[0]), let y = num(c[1]) { r = click(x, y); pause = max(pause, 40_000); async = true }
@@ -2960,7 +2989,7 @@ final class Session {
             }
             else if let o = st["open"] as? String { r = open(o, asSaid: st["asSaid"] as? Bool ?? false); pause = max(pause, 400_000); async = true }
             else if let v = st["volume"] { r = volume("\(v)") }
-            else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000) }
+            else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000); allSelected = r.1 && m.lowercased().hasSuffix("select all") }
             else if let w = st["window"] as? String { r = window(w); pause = max(pause, 150_000) }
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
             else if quick, let names = st["tap"] as? [String] { r = tap(names, on: st["on"] as? Bool); async = true }
