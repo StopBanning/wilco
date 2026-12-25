@@ -318,7 +318,7 @@ def by_hand(t, low, apps, can_open):
     # A tab comes back ("Reopen the tab."), so this needs no yes, whoever does it. In any other app the same key closes the window: not here.
     if full(rf"(?:close|shut|exit|remove|kill|lose|get rid of|dismiss)(?: down)? {THIS_TAB}(?: (?:that )?(?:i'm|i am) (?:on|in|at|looking at|reading))?(?: down)?|tab close|(?:i'm|i am) (?:done|finished) with (?:this|the) tab"):
         return None, [{"key": "cmd+w"}], "Closed the tab", web
-    if full(rf"(?:re-? ?open|restore|recover|un-? ?close|bring back)(?: up)? {LAST_TAB}{WE_CLOSED}?(?: again| back)?", rf"(?:bring|get|put|give me) {LAST_TAB}{WE_CLOSED}? back", rf"open (?:the |that |my )?(?:last )?closed tab(?: again)?|open {LAST_TAB}{WE_CLOSED}(?: again)?",
+    if full(rf"(?:re-? ?open|restore|recover|un-? ?close|bring back)(?: up)? {LAST_TAB}{WE_CLOSED}?(?: again| back)?", rf"(?:bring|get|put|give me) {LAST_TAB}{WE_CLOSED}? back", rf"open (?:the |that |my )?(?:last )?closed tab(?: again)?|(?:get|bring|give|show) me (?:back )?(?:the |that |my )?(?:last |recently |just )+closed (?:browser )?tab|open {LAST_TAB}{WE_CLOSED}(?: again)?",
             r"undo (?:the )?(?:close tab|tab close|closing (?:the|that|my) tab)"):
         return None, [{"key": "cmd+shift+t"}], "The tab is back", web
     if full(r"minimi[sz]e(?: (?:it|this|that|(?:the|this|my)(?: current)? window))?|mini mi[sz]e|put (?:this|the|my) window (?:away|in the dock)|send (?:it|this|(?:this|the) window) to the dock|collapse (?:this|the) window"):
@@ -632,6 +632,8 @@ KEY_WORDS = {"press", "hit", "push", "key", "button", "keystroke", "keyboard", "
 
 def in_few_words(low, apps):
     words = re.findall(r"[a-z']+", low)
+    if re.search(r"\btab (?:is |was |got )?(?:closed|shut)$", low) and not set(words) & {"back", "again", "reopen", "undo", "restore", "unclose", "open", "bring", "return", "last"}:
+        return None                                       # "That tab closed.": told, or a wish? The AI sees which
     if not 1 <= len(words) <= 7 or re.search(r"\d", low) or NOT_FEW.search(low) and not re.match(r"type (?:the )?(?:enter|escape|tab)\b", low):
         return None
     have = set(words)
@@ -658,8 +660,13 @@ def turned(t):
     return m["verb"] + " " + ("to " if m["verb"].lower() == "go" else "") + m["what"]
 
 
+WANT_SHUT = re.compile(rf"^(?:(?:i|i'd|i would) )?(?:just )?(?:want|need|like|get|have) ({THIS_TAB}) (?:closed|shut|gone)(?: now)?(?:,? please)?[.!]?$", re.I)
+
+
 def settled(t):
     """A restart, or a word said twice, counts once: "Cl, close tab.", "Close, close tab.", "Press the, the tab key.", "Zoom zoom in.". Three times may be meant: "Tab, tab, tab."."""
+    t = WANT_SHUT.sub(r"Close \1.", t.strip())           # not the tab that was closed
+    t = re.sub(r"^(\w+),? please, (?=\w)", r"\1 ", t, flags=re.I)
     if re.search(r"\b(\w+)(?:[,.]* \1\b){2,}", t, re.I):
         return t
     t = re.sub(r"\b(\w{1,5})(?:[,.…]+|-) +(?=\1\w)", "", t, flags=re.I)
@@ -718,7 +725,7 @@ if __name__ == "__main__":
            "Next. Tab.": "ctrl+tab", "Go. Back.": "cmd+[", "Scroll. Down.": "down", "Would you mind. Going back?": "cmd+[", "Open a new tab. Thanks.": "cmd+t", "Search. Red pandas.": "q=red+pandas",
            "Move one tab over to the right.": "ctrl+tab", "The tab before this one.": "ctrl+shift+tab", "Show me the tab to the left.": "ctrl+shift+tab", "Visit Wikipedia.": "wikipedia.org", "Put YouTube on.": "youtube.com", "YouTube.": "youtube.com",
            "Take me to Netflix, please.": "netflix.com", "Do a search for red pandas.": "q=red+pandas", "Refresh, please.": "cmd+r", "Take me back.": "cmd+["}
-    no = ["Now multiply that by 3.", "Hey, we're getting there, big dog.",
+    no = ["That tab closed.", "The tab was closed.", "My tab closed by itself.", "I want that tab closed and the next one open.", "Now multiply that by 3.", "Hey, we're getting there, big dog.",
           "Go to example.com and follow the more information link on it.", "Can you do 500 times 632 for me and then go to Wikipedia?",
           "What's 12 times 4, no, 5?", "Open the settings.", "Go back to the main agent.",
           "That was awesome, I went back to the main agent.", "Open my email and delete everything.", "Open a new tab and search for cats.",
@@ -751,7 +758,8 @@ if __name__ == "__main__":
            "Search for the Golden Gate Bridge.": "{'search': 'Golden Gate Bridge', 'else': [{'key': 'cmd+t'}", "And search for The Who.": "{'search': 'The Who', 'else'",
            "Search for shoes on this site.": "[{'search': 'shoes'}]", "Search for a reading stand here.": "[{'search': 'reading stand'}]", "Google red pandas.": "[{'key': 'cmd+t'}", "Search for salt and pepper shakers.": "[{'search': 'salt and pepper shakers'", "Google Bonnie and Clyde.": "google.com/search?q=bonnie+and+clyde", "Look up genes.": "[{'key': 'cmd+t'}",
            "Search the web for red pandas.": "[{'key': 'cmd+t'}", "Search Google for red pandas.": "[{'key': 'cmd+t'}", "Do a web search for red pandas.": "[{'key': 'cmd+t'}",
-           "Next, click.": "[{'tap': ['Next']}]", "Calculator, open it.": "'open': 'Calculator'", "Close, close tab.": "cmd+w", "Back, back.": "cmd+[", "Press the, the tab key.": "[{'key': 'tab'}]", "Zoom zoom in.": "'zoom': 'in'",
+           "I want that tab closed.": "cmd+w", "Get that tab closed.": "cmd+w", "I just need this tab closed.": "cmd+w", "I'd like that tab closed, please.": "cmd+w", "Get me the last closed tab.": "cmd+shift+t", "I want the closed tab back.": "cmd+shift+t", "That closed tab, open it again.": "cmd+shift+t",
+           "Search please, red pandas.": "'search': 'red pandas'", "Next, click.": "[{'tap': ['Next']}]", "Calculator, open it.": "'open': 'Calculator'", "Close, close tab.": "cmd+w", "Back, back.": "cmd+[", "Press the, the tab key.": "[{'key': 'tab'}]", "Zoom zoom in.": "'zoom': 'in'",
            "Go to Wikipedia and look up red pandas.": "en.wikipedia.org/w/index.php?search=red+pandas", "Open YouTube, then search for seated yoga.": "youtube.com/results?search_query=seated+yoga",
            "Go to YouTube. And search for seated yoga.": "youtube.com/results?search_query=seated+yoga", "Search for red pandas on Wikipedia.": "[{'key': 'cmd+t'}, {'key': 'cmd+l'}, {'type': 'Address and search bar', 'text': 'en.wikipedia.org/w/index.php?search=red+pandas'}",
            # how people wrap it, and how they say it
