@@ -3,7 +3,8 @@
 <img src="brand/logo.svg" alt="Wilco" height="84">
 </picture></p>
 
-<p align="center"><b>Use your Mac by voice.</b><br>Say what you want done, and Wilco clicks, types and scrolls for you.</p>
+<p align="center"><b>A free, open source Skydive alternative for people who can't use a mouse or keyboard.</b><br>Say what you want done, and Wilco clicks, types and scrolls for you.<br>
+<sub>Wilco is its own project and isn't connected to OpenAI, who make Skydive.</sub></p>
 
 <p align="center">
 <a href="https://github.com/StopBanning/wilco/releases/latest"><img src="https://img.shields.io/github/v/release/StopBanning/wilco?label=download&color=2ea043" alt="Latest release"></a>
