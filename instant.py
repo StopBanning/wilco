@@ -3,9 +3,12 @@ shortcuts, MIT). A whole message has to match; anything else, or anything that l
 that by 3"), goes to the agent as usual. The steps go through `vd do`, the same fence as the agent's own tool.
 
 match(text, apps) -> (app, steps, said) or None
+match(text, apps, can_open) -> the same, or (app, steps, said, what else `vd hands` has to know). can_open: the names of the
+apps it may open; given only when those hands are there.
 """
 import os
 import re
+import time
 from urllib.parse import quote_plus
 
 SITES = {"youtube": "youtube.com", "gmail": "mail.google.com", "google": "google.com", "wikipedia": "wikipedia.org",
@@ -123,7 +126,153 @@ def answer(text):
     return ("-" if neg else "") + f"{int(whole):,}" + ("." + frac if frac else "")
 
 
-def match(text, apps):
+# ---- more whole commands, for hands that are kept ready (vd hands, 25 Dec 2026). In the full test "Open Calculator." took 7.3 s, "Zoom
+# in." 4.1 and "Go back to Chrome." 3.2, all through the AI. None of these asks anything, closes, deletes, buys or sends: what does
+# is left to the AI, and so is everything the hands can't do for sure (two buttons of that name, nothing selected to copy).
+PRESS_KEYS = {"enter": "return", "return": "return", "escape": "escape", "tab": "tab", "space": "space", "space bar": "space", "spacebar": "space",
+              "up": "up", "down": "down", "left": "left", "right": "right", "page up": "pageup", "page down": "pagedown"}
+TIMES = {"once": 1, "twice": 2, **{w + " times": n for w, n in list(ONES.items())[2:11]}, **{str(n) + " times": n for n in range(2, 11)}}
+MEDIA = r"(?: it| this| that| the (?:video|music|song|movie|film|show|podcast|audio))?"
+OPENS = re.compile(r"(?:open(?: up)?|launch|start(?: up)?|bring up|pull up|switch(?: back| over)? to|go(?: back| over)? to|back to) (?:the |my )?(.+?)(?: app| application)?")
+CLICK = re.compile(r"(?:click|press|tap|hit|push)(?: on)?(?: the)? (?!(?:it|that|this|them|those|these|there)$)(.+?)")
+TICK = re.compile(r"(select|choose|pick|tick|check|untick|uncheck)(?: the)? (.+?)(?: box| check ?box| option)?")
+KIND = re.compile(r" (?:button|link|tab|icon|box|check ?box|option|menu)$")
+FOLDER = re.compile(r"open(?: up)? (?:the |my )?(downloads|documents|desktop|pictures|movies) folder|open(?: up)? my (downloads|documents|pictures|movies)")
+# Said to the AI as often as to an app of that name.
+VAGUE = {"mail", "maps", "phone", "files", "settings", "search", "home", "passwords"}
+
+
+def app_called(said, names):
+    """The app they mean: its name, however it is written ("text edit"), also without its maker's ("Chrome", "Word"). None: no app, or two."""
+    plain = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
+    want = plain(said)
+    if not want or said.lower() in VAGUE:
+        return None
+    exact = [n for n in names if plain(n) == want]
+    short = [n for n in names if plain(re.sub(r"^(?:google|microsoft|adobe|apple) ", "", n, flags=re.I)) == want]
+    hits = exact or short
+    return hits[0] if len(set(hits)) == 1 else None
+
+
+def clock(now=None):
+    now = now or time.localtime()
+    return "It's %d:%02d %s" % ((now.tm_hour + 11) % 12 + 1, now.tm_min, "AM" if now.tm_hour < 12 else "PM")
+
+
+def date(now=None):
+    now = now or time.localtime()
+    return "It's %s, %s %d" % (time.strftime("%A", now), time.strftime("%B", now), now.tm_mday)
+
+
+def to_press(text):
+    """What they want pressed, when that is all they say: "Click Sign in." -> ("Sign in", None). The second is for a box: ticked or not."""
+    low = TAIL.sub("", LEAD.sub("", text.strip())).strip()
+    m = CLICK.fullmatch(low.lower()) and re.fullmatch(CLICK.pattern, low, re.I)
+    if m and m.group(1).lower() not in PRESS_KEYS and len(m.group(1).split()) <= 8:
+        return m.group(1), None
+    m = re.fullmatch(TICK.pattern, low, re.I)
+    if m and len(m.group(2).split()) <= 8 and m.group(2).lower() not in ("all", "everything", "it all", "all of it", "it", "that", "this"):
+        return m.group(2), m.group(1).lower() not in ("untick", "uncheck")
+    return None
+
+
+def by_hand(t, low, apps, can_open):
+    br = browser_of(apps)
+    web, front = {"need": "browser"}, {"or": br or (apps[0] if apps else None)}
+    if re.fullmatch(r"(?:what time is it|what's the time|what is the time|tell me the time)(?: right)?", low):
+        return None, [], clock()
+    if re.fullmatch(r"(?:what's|what is|tell me) (?:the date|today's date|the date today|today)|what day is (?:it|today|it today)|what's the day today", low):
+        return None, [], date()
+    m = re.fullmatch(r"(?:(?:scroll|go|jump|take me|get)(?: back)?(?: all the way)?(?: up| down)? to|back to) the (?:very )?(top|bottom)(?: of (?:the |this )?(?:page|window|document|list|article|file|screen))?", low) \
+        or re.fullmatch(r"(?:scroll|go) all the way (up|down)", low)
+    if m:
+        end = {"up": "top", "down": "bottom"}.get(m.group(1), m.group(1))
+        return None, [{"scroll": end}], "At the " + end, front
+    m = re.fullmatch(r"zoom (in|out)(?: (?:a (?:little |tiny )?bit|a little|some|more|again|once|a bit more))?", low)
+    if m:
+        return None, [{"key": "cmd+=" if m.group(1) == "in" else "cmd+-"}], "Zoomed " + m.group(1), {**front, **web}
+    if re.fullmatch(r"reset (?:the )?zoom|zoom (?:back )?to (?:normal|100(?: ?%| percent)?)|zoom (?:back )?normal|actual size", low):
+        return None, [{"key": "cmd+0"}], "Back to normal size", {**front, **web}
+    # A tab comes back ("Reopen the tab."), so this needs no yes, whoever does it. In any other app the same key closes the window: not here.
+    if re.fullmatch(r"close (?:this |the |that |the current |my )?tab", low):
+        return None, [{"key": "cmd+w"}], "Closed the tab", {**front, **web}
+    if re.fullmatch(r"(?:re-?open|bring back)(?: up)? (?:the |that |my )?(?:last |closed |last closed )?tab(?: again| i (?:just )?closed)?", low):
+        return None, [{"key": "cmd+shift+t"}], "The tab is back", {**front, **web}
+    if re.fullmatch(r"minimi[sz]e(?: (?:it|this|that|the window|this window))?", low):
+        return None, [{"window": "minimize"}], "Minimized", front
+    if re.fullmatch(r"select (?:all|everything|it all|all of it)(?: of the text| the text)?", low):
+        return None, [{"key": "cmd+a"}], "Everything is selected", front
+    if re.fullmatch(r"copy(?: it| this| the selection)?", low):
+        return None, [{"copy": True}], "Copied", front
+    if re.fullmatch(r"paste(?: it| this| that)?(?: here| in(?: here)?)?", low):
+        return None, [{"paste": True}], "Pasted", front
+    m = re.fullmatch(r"(?:press|hit|push) (?:the )?(.+?)(?: arrow)?(?: key)?(?: (%s))?" % "|".join(TIMES), low)
+    if m and m.group(1) in PRESS_KEYS:
+        return None, [{"key": PRESS_KEYS[m.group(1)]}] * TIMES.get(m.group(2), 1), "Pressed " + m.group(1) + (" " + m.group(2) if m.group(2) else ""), front
+    m = re.fullmatch(r"(?:turn )?(?:the )?(?:volume|sound) (up|down)(?: (?:a (?:little )?bit|a little|some|more))?|turn (?:it|the (?:volume|sound)) (up|down)(?: (?:a (?:little )?bit|a little|some|more))?"
+                     r"|turn (up|down) the (?:volume|sound)", low)
+    if m:
+        way = next(g for g in m.groups() if g)
+        return None, [{"volume": way}], "Volume " + way, front
+    m = re.fullmatch(r"(un)?mute (?:the )?(?:sound|volume|computer|mac|audio)", low)
+    if m:
+        return None, [{"volume": (m.group(1) or "") + "mute"}], "Sound on" if m.group(1) else "Sound off", front
+    m = re.fullmatch(r"(?:set |turn |put )?(?:the )?volume (?:to |at )(\d{1,3})(?: ?%| percent)?", low)
+    if m and int(m.group(1)) <= 100:
+        return None, [{"volume": m.group(1)}], "Volume " + m.group(1), front
+    # A player's button says what it is about to do, so "Pause" is only there while something plays.
+    if re.fullmatch(r"(?:(?:press|hit|click) )?pause" + MEDIA, low):
+        return None, [{"tap": ["Pause", "Pause (k)", "Pause keyboard shortcut k"]}], "Paused", front
+    if re.fullmatch(r"(?:(?:press|hit|click) )?(?:play|resume|unpause|continue playing)" + MEDIA, low):
+        return None, [{"tap": ["Play", "Play (k)", "Play keyboard shortcut k", "Resume"]}], "Playing", front
+    if re.fullmatch(r"skip(?: the| this| that)? ads?", low):
+        return None, [{"tap": ["Skip", "Skip ad", "Skip ads"]}], "Skipped it", front
+    m = FOLDER.fullmatch(low)
+    if m and any(n.lower() == "finder" for n in can_open):
+        where = (m.group(1) or m.group(2)).capitalize()
+        return None, [{"open": "~/" + where}], where + " is open", front
+    m = OPENS.fullmatch(low)
+    app = m and app_called(m.group(1), can_open)
+    if app:
+        return None, [{"open": app}], app + " is open", {"or": app, "free": m.group(1)}
+    what = to_press(t)
+    if what:
+        name, on = what
+        names = [name] + ([KIND.sub("", name)] if KIND.search(name.lower()) else [])
+        return None, [{"tap": names, **({} if on is None else {"on": on})}], "Pressed {label}" if on is None else "{label} is %s" % ("ticked" if on else "not ticked"), front
+    return None
+
+
+def order(hit):
+    """What `vd hands` is told. The app in front does it, if it can; the one given here is the next best."""
+    app, steps, said = hit[:3]
+    if len(hit) > 3:
+        where = {k: v for k, v in hit[3].items() if v}
+    elif "scroll" in steps[0]:
+        where = {"or": app}
+    else:
+        where = {"or": app, "in": "browser"} if browser_of([app]) else {"to": app}
+    return dict(where, steps=steps, read=said is None)
+
+
+def moves_nothing(hit):
+    """Only the time, how loud it is, or how the window is looked at: never the answer to what the AI has asked."""
+    return all("scroll" in s or "volume" in s or s.get("key") in ("cmd+=", "cmd+-", "cmd+0") for s in hit[1])
+
+
+def shows(hit):
+    """They see that it was done: the window looks different, or it gets louder."""
+    return bool(hit[1]) and hit[2] is not None and not any("copy" in s for s in hit[1])
+
+
+def goes_on(hit, low):
+    """"A little more." after a scroll, "Again." after "Press tab.": is there more of what was done last?"""
+    more = all("scroll" in s or s.get("volume") in ("up", "down") or s.get("key") in ("cmd+=", "cmd+-") for s in hit[1])
+    same = all(("tap" in s and "on" not in s) or s.get("key") in ("tab", "left", "right", "up", "down", "pageup", "pagedown", "ctrl+tab", "ctrl+shift+tab", "cmd+[", "cmd+]") for s in hit[1])
+    return bool(hit[1]) and (more or (same and re.search(r"\bagain\b|once more", low) is not None))
+
+
+def match(text, apps, can_open=None):
     t = TAIL.sub("", LEAD.sub("", text.strip())).strip()
     low = t.lower()
     br, calc = browser_of(apps), calc_of(apps)
@@ -179,7 +328,7 @@ def match(text, apps):
             if a is not None and b is not None:
                 # Escape twice clears whatever is there (the key reads "AC" or "C" depending on the display).
                 return calc, [{"key": "escape"}, {"key": "escape"}, {"press": calc_names(a + [op] + b + ["Equals"])}], None
-    return None
+    return by_hand(t, low, apps, can_open) if can_open is not None else None
 
 
 if __name__ == "__main__":

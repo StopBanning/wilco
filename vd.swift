@@ -129,6 +129,11 @@ let roleMap: [String: String] = [
     "AXMenuItem": "menu item", "AXDisclosureTriangle": "disclosure", "AXSwitch": "switch",
     "AXTimeField": "time field",
 ]
+/// A name as it sounds: without capitals, signs and spaces. "Sign in", "Sign-In" and "sign in." are said alike.
+func asSaid(_ s: String) -> String {
+    let t = s.lowercased().replacingOccurrences(of: "&", with: "and").folding(options: .diacriticInsensitive, locale: nil).filter { $0.isLetter || $0.isNumber }
+    return t == "okay" ? "ok" : t
+}
 let chromeSubroles: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
 
 func readItem(_ el: AXUIElement, _ b: Basics, n: Int, win: CGRect, scale: CGFloat) -> Item? {
@@ -367,6 +372,13 @@ let riskyKeys: [String: String] = [
     "cmd+d": "can choose Don't Save", "ctrl+option+cmd+delete": "deletes",
 ]
 
+/// The app in front. Asked of Accessibility, not NSWorkspace: a command-line run has no run loop, so NSWorkspace never sees
+/// the change (18 Dec: TextEdit came to the front but the wait ran out, and the keys went too soon).
+func frontPid() -> pid_t? {
+    guard let f = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) else { return nil }
+    var p: pid_t = 0
+    return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
+}
 struct Shared { var name: String; var pid: pid_t?; var byPid = false }
 /// --any (18 Dec, Colin: "most people let their agents use all apps"): any app on this Mac, opened by name, except the
 /// ones where one misheard word costs too much: terminals (a typed command runs at once) and password managers.
@@ -415,6 +427,11 @@ final class ChangeNotices {
 
 final class Session {
     var notices: ChangeNotices?
+    /// The listener's own hands (runHands): they never ask the person anything. What needs a yes is not done, and the AI takes it.
+    var quick = false
+    var tapped: String?        // the name of what tap() pressed
+    var did = 0                // how many steps of the last run were done
+    var liveAt = Date.distantPast
     var shared: [Shared]
     var current = 0
     var items: [Item] = []  // the list the agent was last shown: ids mean these
@@ -528,8 +545,9 @@ final class Session {
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
                 p.arguments = ["-g", "-a", shared[i].name]  // -g: opened behind, never takes the person's focus
                 try? p.run(); p.waitUntilExit()
-                for _ in 0..<40 where shared[i].pid == nil && !stopped(since: began) { usleep(200_000); shared[i].pid = Session.running(shared[i].name)?.processIdentifier }
-                if !stopped(since: began) { usleep(800_000) }
+                for _ in 0..<160 where shared[i].pid == nil && !stopped(since: began) { usleep(50_000); shared[i].pid = Session.running(shared[i].name)?.processIdentifier }
+                for _ in 0..<16 where !stopped(since: began) && shared[i].pid.flatMap({ targetWindow(pid: $0) }) == nil { usleep(50_000) }      // its window: at most the 0.8 s it always got
+                if !stopped(since: began) { usleep(150_000) }
             }
         }
         guard shared[i].pid != nil else { return "Could not open \"\(name)\"." }
@@ -597,6 +615,7 @@ final class Session {
         frame = t.frame
         scale = pictureScale(t.frame.size)
         live = walk(t.ax, win: t.frame, scale: scale)
+        liveAt = Date()
     }
     func gate(_ it: Item) -> String? {
         // A tab only shows a page: its name can hold any word ("httpbin.org/forms/post", "The Washington Post").
@@ -606,6 +625,7 @@ final class Session {
     /// A step that can spend, send or delete: nil when the person said yes to this one step, else why it was not done.
     /// The yes comes from the person (said out loud, heard by hear.py, or clicked on the overlay), never from the agent.
     func askOrRefuse(_ what: String, at: [Double]?, label: String) -> String? {
+        if quick { return "that needs the person's yes, which is asked for elsewhere" }
         guard confirmOn else {
             return "Refused: \"\(label)\" can spend, send or delete, so it needs the person's own OK. It was not pressed. Tell the person what you wanted to press and stop."
         }
@@ -956,11 +976,51 @@ final class Session {
         log("key", ["key": canon])
         return ("key \(canon)", true)
     }
+    /// "Click Save.", from the person's own mouth: the one thing in the window that is called so, however it is written. None, or
+    /// two of them, or a text box: not for these hands. `on`: a box or a choice ends up ticked, or not ticked, whatever it was.
+    func tap(_ names: [String], on: Bool?) -> (String, Bool) {
+        let want = Set(names.map(asSaid)).subtracting([""])
+        if live.isEmpty || on != nil { reread() }
+        func called() -> [Item] { live.filter { $0.role != "text" && want.contains(asSaid($0.label)) } }
+        var hits = called()
+        // Read a moment ago: is it still what it was? A "Next" may have become a "Submit" meanwhile.
+        if hits.count != 1 || !want.contains(asSaid(readItem(hits[0].el, Basics(hits[0].el), n: 0, win: frame, scale: scale)?.label ?? "")) { reread(); hits = called() }
+        guard hits.count == 1, let it = hits.first, !it.secure, !["field", "time field"].contains(it.role) else { return ("\(hits.count) things to press are called that", false) }
+        if let on = on {
+            guard ["checkbox", "radio", "switch"].contains(it.role), on || it.role != "radio" else { return ("that is no box to tick", false) }
+            if (it.value == "1") == on { tapped = it.label; return ("\"\(it.label)\" was so already", true) }
+        }
+        // One misheard word, and something is closed or gone that the AI would have thought about first.
+        if it.label.range(of: #"^\W*(close|quit|exit|leave|end|hang up|clear|turn off|disable|don.?t save)\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return ("\"\(it.label)\" is for the AI", false) }
+        items = live
+        let r = press(it.label == it.label.trimmingCharacters(in: .whitespaces) ? it.label : "e\(it.n)")
+        if r.1 { tapped = it.label }
+        return r
+    }
+    func copy() -> (String, Bool) {
+        let before = NSPasteboard.general.changeCount
+        let r = key("cmd+c")
+        guard r.1 else { return r }
+        for _ in 0..<25 { usleep(20_000); if NSPasteboard.general.changeCount != before { return ("copied", true) } }
+        return ("nothing was selected to copy", false)
+    }
+    /// The app the person has in front of them, if it is one that may be used and has a window.
+    func takeFront() -> Bool {
+        guard let p = frontPid(), targetWindow(pid: p) != nil else { return false }
+        func take(_ i: Int) -> Bool { if i != current { current = i; items = []; live = [] }; return true }
+        if let i = shared.firstIndex(where: { $0.pid == p }) { return take(i) }
+        guard let name = NSRunningApplication(processIdentifier: p)?.localizedName, !neverApp(name) else { return false }
+        if let i = shared.firstIndex(where: { !$0.byPid && $0.name.lowercased() == name.lowercased() }) { shared[i].pid = p; items = []; live = []; return take(i) }
+        guard anyApp else { return false }
+        shared.append(Shared(name: name, pid: p))
+        return take(shared.count - 1)
+    }
     /// Scrolls the biggest scrolling area of the window by its own scroll bar; a page without one gets Page Down/Up.
     func scroll(_ dir: String) -> (String, Bool) {
         if frame.width <= 0 { reread() }
         guard frame.width > 0, let t = targetWindow(pid: pid) else { return ("look first", false) }
-        let up = dir.lowercased() == "up"
+        let end = ["top": 0.0, "bottom": 1.0][dir.lowercased()]
+        let up = dir.lowercased() == "up" || end == 0
         var best: (AXUIElement, CGFloat)?
         var seen = 0
         func go(_ el: AXUIElement, _ depth: Int) {
@@ -973,11 +1033,19 @@ final class Session {
         }
         go(t.ax, 0)
         if let area = best, let bar = attr(area.0, kAXVerticalScrollBarAttribute), let v = attr(bar as! AXUIElement, kAXValueAttribute) as? NSNumber {
-            let next = min(1, max(0, v.doubleValue + (up ? -0.25 : 0.25)))
+            let next = end ?? min(1, max(0, v.doubleValue + (up ? -0.25 : 0.25)))
             if AXUIElementSetAttributeValue(bar as! AXUIElement, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
                 log("scroll", ["dir": up ? "up" : "down", "how": "bar", "to": next])
                 return ("scrolled \(dir) (now \(Int(next * 100))% of the way down)", true)
             }
+        }
+        if end != nil {        // the keys for it move the cursor instead where text is being written
+            if let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute), ["AXTextField", "AXTextArea", "AXComboBox"].contains(str(f as! AXUIElement, kAXRoleAttribute) ?? "") {
+                return ("the keyboard is in a text box", false)
+            }
+            let r = key(up ? "cmd+up" : "cmd+down")
+            log("scroll", ["dir": dir.lowercased(), "how": "key"])
+            return ("scrolled to the \(dir)", r.1)
         }
         let r = key(up ? "pageup" : "pagedown")
         log("scroll", ["dir": up ? "up" : "down", "how": "page key"])
@@ -1264,13 +1332,6 @@ final class Session {
     /// So before keys or a menu choice, the app the person is working in comes to the front, as it would for them.
     @discardableResult
     func keyboardHere() -> Bool {
-        // Asked of Accessibility, not NSWorkspace: a command-line run has no run loop, so NSWorkspace never sees
-        // the change (18 Dec: TextEdit came to the front but the wait ran out, and the keys went too soon).
-        func frontPid() -> pid_t? {
-            guard let f = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) else { return nil }
-            var p: pid_t = 0
-            return AXUIElementGetPid(f as! AXUIElement, &p) == .success ? p : nil
-        }
         if frontPid() == pid { return true }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
@@ -1380,7 +1441,7 @@ final class Session {
     }
 
     /// {"press": ["1", "2", "Multiply"]} is the same as three press steps.
-    func run(_ given: [[String: Any]]) -> (String, Bool) {
+    func run(_ given: [[String: Any]], settles: Bool = true) -> (String, Bool) {
         var steps: [[String: Any]] = []
         // A shortcut that opens a box (cmd+f, cmd+l, cmd+k...) moves the keyboard a moment later. Text typed before
         // the box has it loses its first letters (19 Dec: Chrome's Find got "ic" for "garlic", typed 45 ms after
@@ -1416,10 +1477,12 @@ final class Session {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
         var lines: [String] = []
+        did = 0
         var good = true
         var async = false  // key presses and clicks are delivered after we return; pressing a button is not
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
-        live = []          // time has passed since the agent last saw the window: read it afresh
+        // Time has passed since the agent last saw the window: read it afresh. The hands read it a moment ago, to see whether there is such a button.
+        if !quick || Date().timeIntervalSince(liveAt) > 1 { live = [] }
         for (i, st) in steps.prefix(60).enumerated() {
             if stopped(since: began) { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
             var r: (String, Bool)
@@ -1445,6 +1508,9 @@ final class Session {
             else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000) }
             else if let w = st["window"] as? String { r = window(w); pause = max(pause, 150_000) }
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
+            else if quick, let names = st["tap"] as? [String] { r = tap(names, on: st["on"] as? Bool); async = true }
+            else if quick, st["copy"] != nil { r = copy(); async = true }
+            else if quick, st["paste"] != nil { r = NSPasteboard.general.types?.isEmpty ?? true ? ("there is nothing to paste", false) : key("cmd+v"); async = true }
             else if let w = num(st["wait"]) {
                 let until = Date() + min(max(w, 0), 3000) / 1000
                 while Date() < until && !stopped(since: began) { usleep(UInt32(max(1, min(50_000, until.timeIntervalSinceNow * 1_000_000)))) }
@@ -1453,10 +1519,11 @@ final class Session {
             else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
+            did += 1
             if st["wait"] == nil { awaitFocus = armed }
-            usleep(pause)
+            if settles || i + 1 < min(steps.count, 60) { usleep(pause) }
         }
-        settle(async: async)
+        if settles { settle(async: async) } else { live = [] }
         return (lines.joined(separator: "\n"), good)
     }
     /// Wait until the window reads the same twice in a row (at most about half a second), so the answer shows the result.
@@ -1590,6 +1657,60 @@ func runMCP(_ s: Session) {
         default:
             send(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Method not found: \(method)"]])
         }
+    }
+}
+
+// ---------------------------------------------------------------- the listener's own hands (25 Dec 2026)
+/// "Scroll down.", "Open Calculator.", "Click Save.": the listener does these itself, without the AI. A program started for each one took
+/// 0.9 s (the middle of 104 in the full tests); this one is started once and stays. A line in, a line out:
+///   {"n": 7, "steps": [...], "to": "TextEdit"} -> {"n": 7, "ok": true, "did": 1, "app": "TextEdit", "report": "..."}
+///   to: that app. Without it the one in front, or else "or" (with "in": "browser", the one in front only if it is a browser; with "need":
+///   "browser", nothing at all if it is none). free: only if nothing in the window in front is called that. read: with the window's list ("text").
+///   {"has": "Save"}: is there exactly one thing to press called that, and none whose name only begins so? {"warm": true}: get ready. {"apps": true}: what runs.
+/// Whatever it can't do for sure it leaves ("ok": false), and it never asks the person anything: then the AI takes the request.
+func runHands(_ s: Session) {
+    s.quick = true
+    func isBrowser() -> Bool { browserNames.contains(s.appName.lowercased()) }
+    func one(_ m: [String: Any]) -> (String, Bool) {
+        func front() -> Bool {
+            if s.takeFront(), m["in"] as? String != "browser" || isBrowser() { return true }
+            guard let or = m["or"] as? String else { return false }
+            return (or.lowercased() == s.appName.lowercased() && s.pid > 0) || s.useApp(or) == nil
+        }
+        if m["warm"] != nil { if s.takeFront() { s.wake(s.pid) }; return ("ready", true) }
+        if let name = m["free"] as? String, s.takeFront() {
+            s.wake(s.pid); s.reread()
+            if s.live.contains(where: { $0.role != "text" && asSaid($0.label) == asSaid(name) }) { return ("something in the window is called that too", false) }
+        }
+        let steps = m["steps"] as? [[String: Any]] ?? []
+        if steps.count == 1, steps[0]["open"] != nil || steps[0]["volume"] != nil { return s.run(steps, settles: false) }      // these need no app
+        if let to = m["to"] as? String {
+            if to.lowercased() != s.appName.lowercased() || s.pid <= 0, let why = s.useApp(to) { return (why, false) }
+        } else if !front() { return ("no app to do it in", false) }
+        if m["need"] as? String == "browser", !isBrowser() { return ("only in a browser", false) }
+        s.wake(s.pid)
+        if let name = m["has"] as? String {
+            s.reread()
+            let want = asSaid(name), all = s.live.filter { $0.role != "text" }.map { asSaid($0.label) }
+            return ("", !want.isEmpty && all.filter { $0 == want }.count == 1 && !all.contains { $0 != want && $0.hasPrefix(want) })
+        }
+        return steps.isEmpty ? ("no steps", false) : s.run(steps, settles: m["read"] as? Bool ?? false)
+    }
+    send(["ready": true])
+    while let line = readLine(strippingNewline: true) {
+        guard let d = line.data(using: .utf8), let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
+        s.began = Date(); s.tapped = nil; s.did = 0
+        var out: [String: Any] = ["n": m["n"] ?? 0]
+        if m["apps"] != nil {
+            CFRunLoopRunInMode(.defaultMode, 0.001, false)      // else the list stays as it was when this program started
+            out["apps"] = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
+            out["ok"] = true; send(out); continue
+        }
+        let (report, good) = one(m)
+        out["ok"] = good; out["report"] = report; out["app"] = s.appName; out["did"] = s.did; out["ms"] = Int(Date().timeIntervalSince(s.began) * 1000)
+        if let l = s.tapped { out["label"] = l }
+        if good, m["read"] as? Bool == true { out["text"] = s.live.map { $0.line(showId: false) }.joined(separator: "\n") }
+        send(out)
     }
 }
 
@@ -2622,6 +2743,9 @@ case "mcp":
     guard AXIsProcessTrusted() else { FileHandle.standardError.write("no Accessibility permission\n".data(using: .utf8)!); exit(3) }
     clearLeftPictures()
     runMCP(Session(shared: sharedArgs(), logPath: opt("--log")))
+case "hands":
+    guard AXIsProcessTrusted() else { FileHandle.standardError.write("no Accessibility permission\n".data(using: .utf8)!); exit(3) }
+    runHands(Session(shared: sharedArgs(), logPath: opt("--log")))
 case "fixture":
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)

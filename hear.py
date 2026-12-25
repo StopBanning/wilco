@@ -1494,7 +1494,7 @@ def choppy(text):
 WHOLE = re.compile(r"(?:undo|redo|pause)(?: it| that)?|zoom (?:in|out)|bigger|smaller|close (?:it|that)"
                    r"|submit(?: it| that)?|(?:next|previous) page|(?:press|hit) (?:enter|return)|select all", re.I)
 def whole_command(text):
-    return WHOLE.fullmatch(text.strip(" .!?,")) is not None or mine.find(text) is not None
+    return WHOLE.fullmatch(text.strip(" .!?,")) is not None or mine.find(text) is not None or plain_command(text) is not None
 
 agent_asked = [0.0]           # when the agent last ended what it said with a question
 
@@ -1515,7 +1515,8 @@ def sure_done(text):
     if word_count(text) >= 3:
         return True
     try:
-        return a.instant != "0" and instant.match(text, apps_now()) is not None
+        hit = plain_command(text)
+        return hit is not None and goes_at_once(hit, text)
     except Exception:
         return False
 
@@ -1742,6 +1743,7 @@ def read_ears(proc):
                     _cancel_held_timer()
             if not asleep.is_set():
                 pill(state="busy", status="Hearing you")
+                hands.warm()
         elif ev == "early":
             seg_n[0] += 1
             t0 = time.time()
@@ -2207,11 +2209,11 @@ def handle_words():
         if own and HUMAN_CHECK.search(own.group(1)):
             run_own_click(own.group(1), text)
             continue
-        hit = instant.match(text, apps_now()) if a.instant != "0" and not busy.is_set() else None
+        hit = plain_command(text) if not busy.is_set() else None
         # "Scroll down." ... "A little more." / "Again.": said after a pause, the second part is about the scroll
         # just done (18 Dec: it went to the AI as a new request, 6 to 9 s, and often did nothing).
         if hit is None and a.instant != "0" and not busy.is_set() and last_instant[0] and time.time() - last_instant[0][0] < 15 \
-                and AGAIN.fullmatch(low) and any("scroll" in st for st in last_instant[0][1][1]):
+                and AGAIN.fullmatch(low) and instant.goes_on(last_instant[0][1], low):
             hit = last_instant[0][1]
         # "Go to openstreetmap.org." ... "Search for the Golden Gate Bridge.": that site's own search, by the AI, not
         # a Google search in a new tab (18 Dec: the map site was left behind).
@@ -2755,13 +2757,133 @@ def apps_now():
     if not ANY:
         return APPS
     if time.time() - _apps_cache[0] > 5:
+        r = hands.ask(1, apps=True) if hands.p is not None else None
         try:
-            r = subprocess.run([a.vd or plat.exe(HERE, "vd"), "apps"], capture_output=True, text=True, timeout=5)
-            _apps_cache[1] = [l.split("\t")[2] for l in r.stdout.splitlines() if l.count("\t") >= 2]
-        except (subprocess.SubprocessError, OSError):
+            if not r:
+                r = subprocess.run([a.vd or plat.exe(HERE, "vd"), "apps"], capture_output=True, text=True, timeout=5)
+                r = {"apps": [l.split("\t")[2] for l in r.stdout.splitlines() if l.count("\t") >= 2]}
+            _apps_cache[1] = r["apps"]
+        except (subprocess.SubprocessError, OSError, KeyError):
             pass
         _apps_cache[0] = time.time()
     return _apps_cache[1]
+
+class Hands:
+    """`vd hands`, kept running for the instant commands (25 Dec): a program started for each one took 0.9 s. Not on Windows, and an
+    older vd doesn't know it: then each command starts its own, as before, and what needs these hands goes to the AI."""
+    def __init__(self):
+        self.p, self.n, self.got, self.starts, self.lock = None, 0, None, [], threading.Lock()
+
+    def up(self):
+        """With the lock held: is it there? One that ended is started again, three times in a minute at most."""
+        if self.p is not None and self.p.poll() is None:
+            return True
+        self.p, now = None, time.time()
+        self.starts = [t for t in self.starts if now - t < 60]
+        if a.instant == "0" or a.dry or plat.WINDOWS or not VD_ARGS or ending.is_set() or len(self.starts) >= 3:
+            return False
+        self.starts.append(now)
+        try:
+            p = subprocess.Popen([a.vd or plat.exe(HERE, "vd"), "hands"] + VD_ARGS + HANDS_LOG, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, env=OVERLAY_ENV, text=True, bufsize=1)
+        except OSError:
+            return False
+        got = self.got = queue.Queue()
+        threading.Thread(target=self.read, args=(p, got), daemon=True).start()
+        first = self.next(3)
+        if not first or not first.get("ready"):
+            p.kill()
+            return False
+        self.p = p
+        return True
+
+    def read(self, p, got):
+        for line in p.stdout:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(m, dict):
+                got.put(m)
+        got.put(None)
+
+    def next(self, wait):
+        try:
+            return self.got.get(timeout=max(0.01, wait))
+        except queue.Empty:
+            return None
+
+    def tell(self, m):
+        self.n += 1
+        try:
+            self.p.stdin.write(json.dumps(dict(m, n=self.n)) + "\n"); self.p.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def ask(self, wait, **m):
+        """What it answers, or None: it isn't there, or has no answer yet. With steps in it, one that doesn't answer is ended, and the
+        answer is "lost": nobody knows what it has done."""
+        with self.lock:
+            if not self.up() or not self.tell(m):
+                return None
+            end = time.time() + wait
+            while time.time() < end:
+                r = self.next(end - time.time())
+                if r is None:
+                    break
+                if r.get("n") == self.n:
+                    return r
+            if "steps" not in m:
+                return None
+            self.p.kill()
+            return {"ok": False, "lost": True, "report": "no answer"}
+
+    def warm(self):
+        """They begin to talk: meanwhile a browser gets ready to describe its page (up to 3 s, the first time)."""
+        if self.lock.acquire(blocking=False):
+            try:
+                if self.p is not None and self.p.poll() is None:
+                    self.tell({"warm": True})
+            finally:
+                self.lock.release()
+
+hands = Hands()
+_can_open = [0.0, []]
+
+def can_open():
+    """The apps that "Open ..." opens here, by name: the shared ones, or with --any every app on this Mac (read once a minute)."""
+    if not ANY:
+        return APPS
+    if time.time() - _can_open[0] > 60:
+        names = []
+        for d in ("/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", os.path.expanduser("~/Applications")):
+            try:
+                names += [f[:-4] for f in os.listdir(d) if f.endswith(".app")]
+            except OSError:
+                pass
+        _can_open[:] = [time.time(), names + ["Finder"]]
+    return list(dict.fromkeys(_can_open[1] + apps_now()))
+
+def plain_command(text):
+    """What Wilco does itself, without the AI, or None. Just after the AI has asked something, "Select the blue one." is the answer to that."""
+    if a.instant == "0":
+        return None
+    hit = instant.match(text, apps_now(), can_open() if hands.p is not None else None)
+    if hit and len(hit) > 3 and time.time() - agent_asked[0] < 60 and not instant.moves_nothing(hit):
+        return None
+    return hit
+
+def goes_at_once(hit, text):
+    """At the first pause of a sentence this short. "Paste" ... "it in the subject line" and "Press enter" ... "twice" get a moment more, and
+    "Click save" too, unless there is a Save in the window and nothing like "Save as"."""
+    if len(hit) < 4:
+        return True
+    st = (hit[1] or [{}])[0]
+    if "tap" in st and word_count(text) > 1:
+        r = hands.ask(0.4, has=st["tap"][-1])
+        return bool(r and r["ok"])
+    return word_count(text) > 1 and "paste" not in st and (not st.get("key") or st["key"].startswith("cmd+")) and st.get("key") != "cmd+w"
 
 last_instant = [None]          # (when, hit) of the last instant command that worked
 AGAIN = re.compile(r"(?:and |now |okay |ok )?(?:a (?:little|tiny)(?: bit)?(?: more)?|a bit(?: more)?|more|"
@@ -2785,7 +2907,7 @@ def run_own_click(label, text):
         ok, said = False, repr(e)[:200]
     log(event="own_click", text=text, ok=ok, said=said, ms=round((time.time() - t0) * 1000))
     if ok:
-        done_here.append(f'the person ticked the box "{label}" themselves, by saying "{text}"; carry on from there')
+        done_without_ai(f'the person ticked the box "{label}" themselves, by saying "{text}"; carry on from there')
         out("  Clicked it for you.  (your click)")
         speak("Clicked it.")
         pill(state="ready", status="Clicked it")
@@ -2794,49 +2916,84 @@ def run_own_click(label, text):
         speak("I couldn't find that box. Say the words on it, like: click I am human.")
         pill(state="ready", status="Box not found")
 
+def done_without_ai(what):
+    """For the AI, with the next request. Thirty times "Scroll down." is one line of it, and only the last few things count."""
+    m = re.fullmatch(re.escape(what) + r"(?: \((\d+) times\))?", done_here[-1]) if done_here else None
+    if m:
+        done_here[-1] = "%s (%d times)" % (what, int(m.group(1) or 1) + 1)
+    else:
+        done_here.append(what)
+    del done_here[:-12]
+
+def with_hands(hit):
+    """Done with the hands that are kept ready: their answer, or None when they aren't there and nothing was done."""
+    return hands.ask(20, **instant.order(hit)) if hands.p is not None and hit[1] else None
+
+def with_a_program(hit):
+    """As before 25 Dec, and on Windows: a program of its own does the steps."""
+    app, steps, said = hit[:3]
+    if app is None or len(hit) > 3:
+        return {"ok": False, "did": 0, "report": "needs the hands"}
+    try:
+        r = subprocess.run([a.vd or plat.exe(HERE, "vd"), "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps)] + HANDS_LOG
+                           + (["--no-look"] if said else []),
+                           capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
+        return {"ok": r.returncode == 0, "lost": True, "report": r.stdout[-200:], "text": r.stdout, "app": app}
+    except (subprocess.SubprocessError, OSError) as e:
+        return {"ok": False, "lost": True, "report": repr(e)[:200]}
+
 def run_instant(hit, text):
-    app, steps, said = hit
+    app, steps, said = hit[:3]
     busy_now()
     clear_stop()
     t0 = time.time()
     # A sum's answer goes out first, worked out here (exact, ~1 ms); Calculator, when shared, then shows it too.
-    quick = instant.answer(text) if said is None or app is None else None
+    quick = instant.answer(text) if said is None or not steps else None
+    if not steps and quick is None:                             # the time, or the date
+        quick = said[5:]
     if quick is not None:
         log(event="instant_answer", text=text, said="It's " + quick, ms=round((time.time() - t0) * 1000))
         out("  ", "It's " + quick, "  (instant)")
         speak("It's " + quick + ".")
         pill(state="ready", status="It's " + quick)
-    if app is None:                                             # nothing shared to show it in: the answer is all
-        done_here.append(f'told them {said} ("{text}")')
+    if not steps:                                               # nothing to show it in: the answer is all
+        done_without_ai(f'told them {said} ("{text}")')
         return True
-    vd = a.vd or plat.exe(HERE, "vd")
-    try:
-        r = subprocess.run([vd, "do"] + VD_ARGS + ["--to", app, "--steps", json.dumps(steps)] + HANDS_LOG
-                           + (["--no-look"] if said else []),
-                           capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
-        failed, why = r.returncode != 0, r.stdout[-200:]
-    except (subprocess.SubprocessError, OSError) as e:
-        failed, why = True, repr(e)[:200]
+    r = with_hands(hit) or with_a_program(hit)
     ms = round((time.time() - t0) * 1000)
-    if failed:
-        log(event="instant_failed", text=text, ms=ms, why=why)
-        # The agent takes it from here; some steps may already have run, so it looks before it acts.
-        done_here.append(f'a quick attempt at "{text}" in {app} stopped partway: look at the window before doing anything, '
-                         f'so no step is done twice' + (f" (the answer {quick} was already said out loud)" if quick else ""))
+    app = r.get("app") or app
+    if not r["ok"]:
+        started = r.get("lost") or r.get("did")
+        log(event="instant_failed" if started else "instant_left", text=text, ms=ms, why=str(r.get("report"))[-200:])
+        # The agent takes it from here; when some steps have run, it looks before it acts.
+        if started:
+            done_without_ai(f'a quick attempt at "{text}" in {app} stopped partway: look at the window before doing anything, '
+                            f'so no step is done twice' + (f" (the answer {quick} was already said out loud)" if quick else ""))
+        elif quick:
+            done_without_ai(f'the answer {quick} to "{text}" was already said out loud')
         return False
     if said is None:                                            # a sum: Calculator now shows it
-        m = re.search(r'"Edit field" value "([^"]*)"', r.stdout)
+        m = re.search(r'"Edit field" value "([^"]*)"', r.get("text") or "")
         said = ("It's " + m.group(1)) if m else "Done"
         if quick is not None and m and m.group(1) != quick:      # never expected; say so if it happens
             log(event="instant_mismatch", text=text, mine=quick, calculator=m.group(1))
             out("  (Calculator shows ", m.group(1), ")")
-    done_here.append(f'{said.lower() if said[0].isupper() and not said.startswith("It") else said} in {app} ("{text}")')
-    log(event="instant", text=text, app=app, said=said, ms=ms)
+    if "{label}" in said:                                       # the button's own name, or theirs for it when that is a whole sentence
+        name = r.get("label") or steps[0]["tap"][-1]
+        said = said.replace("{label}", name if len(name) <= 40 else steps[0]["tap"][-1])
+    where = "" if "open" in steps[0] or "volume" in steps[0] else f" in {app}"
+    done_without_ai(f'{said.lower() if said[0].isupper() and not said.startswith("It") else said}{where} ("{text}")')
+    log(event="instant", text=text, app=app, said=said, ms=ms, by="hands" if "ms" in r else "program")
     last_instant[0] = (time.time(), hit)
     if quick is None:
         out("  ", said, "  (instant)")
-        speak(said + ("" if said.endswith(".") else "."))
         pill(state="ready", status=said)
+        # What they can see for themselves gets the soft tick, not a sentence: the microphone is shut while Wilco talks, so "Scrolled
+        # down." took longer than the scrolling, and the next "Scroll down." wasn't heard (25 Dec). With VoiceOver it is said.
+        if instant.shows(hit) and not voiceover_on():
+            earcon("heard")
+        else:
+            speak(said + ("" if said.endswith(".") else "."))
     return True
 
 def set_listening(on):
@@ -3121,6 +3278,7 @@ for target in (read_claude, handle_words, watch_stop, watch_sleep, watch_ears, w
     threading.Thread(target=keep_going(target), daemon=True).start()
 log(event="start", pause=a.pause, feed=a.feed)
 start_stop_key()
+threading.Thread(target=keep_going(lambda: hands.ask(1, warm=True)), daemon=True).start()
 if CAME_BACK == "asleep":
     asleep.set(); asleep_since[0] = time.time()
 if a.feed or (os.environ.get("VD_LISTEN_NOW") == "1" and CAME_BACK != "paused"):
