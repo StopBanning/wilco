@@ -8,6 +8,8 @@
 //   vd overlay --id X                the pill at the top of the screen and the written answer (no speech)
 //   vd show --id X --status "..."    tell that pill what to show (see "show" below)
 //   vd stopkey --key esc             the key that stops it: "on" and "off" come in, "pressed" goes out
+//   vd hands --any                   plain commands without an AI: a line of steps comes in, what became of them goes out
+//   vd voice                         macOS's own voice, loaded already: {"say": "..."} comes in, it says that and ends
 // Part of Wilco (MIT licence). Some ideas from freefall (MIT); no code copied.
 import AppKit
 import ApplicationServices
@@ -3284,6 +3286,78 @@ func plain(_ s: String) -> String {
     s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+// ---------------------------------------------------------------- a voice that is ready
+/// macOS's `say` loads its voice at every start: 0.6 to 0.8 s until the first sound of even "Bold now." (25 Dec 2026). This is the same voice, sample for
+/// sample, and has done that already. It waits (11 MB and nothing else), says the one line it is given and ends, as `say` does, so ending it makes it silent.
+/// (Apple calls what is under `say` deprecated, and `say` has nothing else under it. What replaces it can't use every voice a person may have chosen.)
+@available(macOS, deprecated: 14.0)
+final class Voice: NSObject, NSSpeechSynthesizerDelegate {
+    let name: String?, rate: Float?
+    private var synth: NSSpeechSynthesizer?, ended: Bool?
+    init(name: String?, rate: Float?) { self.name = name; self.rate = rate; super.init(); load() }
+    var ready: Bool { synth != nil }
+    private func load() {
+        synth = nil
+        var id: NSSpeechSynthesizer.VoiceName?
+        if let n = name?.lowercased() {                      // "Ava (Premium)", or as `say` takes it too: "Ava", when only one voice is meant by that
+            let all = NSSpeechSynthesizer.availableVoices.map { ($0, (NSSpeechSynthesizer.attributes(forVoice: $0)[.name] as? String ?? "").lowercased()) }
+            let like = all.filter { $0.1.hasPrefix(n) }
+            id = all.first { $0.1 == n }?.0 ?? (Set(like.map { $0.0.rawValue }).count == 1 ? like[0].0 : nil)
+            if id == nil { return }
+        }
+        guard let s = NSSpeechSynthesizer(voice: id) else { return }
+        if let r = rate { s.rate = r }
+        s.delegate = self; synth = s
+        if !say(Voice.trial, into: "/dev/null") { synth = nil }      // this is what loads it, and nobody hears it
+    }
+    /// Every sound there is, a number and a pause: after only "a" the first real words came 0.1 s later.
+    static let trial = "The quick brown fox jumps over the lazy dog, and that is 27 things."
+    /// Is it what they'd hear from `say`? A person may have chosen a voice for their Mac that other programs don't get, Siri's perhaps, or a speed: unless both
+    /// write the very same sound into a file, `say` goes on doing the talking. (Every voice here makes the same sound of the same words each time.)
+    func same(as program: String, rate asked: String?) -> Bool {
+        let mine = NSTemporaryDirectory() + "vd-voice-\(getpid()).aiff", its = NSTemporaryDirectory() + "vd-say-\(getpid()).aiff"
+        defer { for f in [mine, its] { try? FileManager.default.removeItem(atPath: f) } }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: program); p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        p.arguments = ["-o", its] + (name.map { ["-v", $0] } ?? []) + (asked.map { ["-r", $0] } ?? []) + ["--", Voice.trial]
+        guard (try? p.run()) != nil else { return false }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { if p.isRunning { p.terminate() } }
+        let made = say(Voice.trial, into: mine); p.waitUntilExit()
+        func sound(_ file: String) -> Data? {                // what stands behind the file's head
+            guard let d = FileManager.default.contents(atPath: file), let at = d.range(of: Data("SSND".utf8)), d.count - at.upperBound > 4000 else { return nil }
+            return d[at.upperBound...]
+        }
+        guard made, p.terminationStatus == 0, let a = sound(mine), let b = sound(its) else { return false }
+        return a == b
+    }
+    func speechSynthesizer(_ s: NSSpeechSynthesizer, didFinishSpeaking ok: Bool) { ended = ok; CFRunLoopStop(CFRunLoopGetMain()) }
+    /// To its end. False: it can't, or it broke off.
+    func say(_ words: String, into file: String? = nil) -> Bool {
+        guard let s = synth else { return false }
+        ended = nil
+        guard file.map({ s.startSpeaking(words, to: URL(fileURLWithPath: $0)) }) ?? s.startSpeaking(words) else { return false }
+        while ended == nil { CFRunLoopRunInMode(.defaultMode, 60, false) }
+        return ended == true
+    }
+}
+/// `vd voice [--voice NAME] [--rate N] [--proof /usr/bin/say]`: "ready" once it is, then {"say": "..."} on one line. Exit 2: nobody has heard anything, so
+/// `say` is to do it. --proof: only if it is the same voice as that program's.
+/// VD_SAY_INTO=<folder>, for the checks: into a file there, and it takes as long as hearing it would.
+protocol Program { static func run() -> Never }
+enum VoiceProgram: Program {
+    @available(macOS, deprecated: 14.0)
+    static func run() -> Never {
+        let v = Voice(name: opt("--voice"), rate: opt("--rate").flatMap(Float.init))
+        guard v.ready, opt("--proof").map({ v.same(as: $0, rate: opt("--rate")) }) ?? true else { exit(2) }
+        print("ready")
+        guard let line = readLine(), let d = line.data(using: .utf8), let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let words = m["say"] as? String else { exit(0) }
+        let into = ProcessInfo.processInfo.environment["VD_SAY_INTO"].map { $0 + "/said-\(getpid()).aiff" }, t = Date()
+        guard v.say(words, into: into) else { exit(Date().timeIntervalSince(t) < 0.3 ? 2 : 1) }
+        if let f = into, let s = NSSound(contentsOfFile: f, byReference: true) { usleep(UInt32(s.duration * 1_000_000)) }
+        // Done sooner than anybody can talk: it says that it has, and nothing was heard.
+        exit(into == nil && Date().timeIntervalSince(t) < 0.01 * Double(words.count) ? 2 : 0)
+    }
+}
+
 // ---------------------------------------------------------------- commands
 /// Every --app "Name" and --pid P[=Name], in the order given. The first is where the session starts.
 func sharedArgs() -> [Shared] {
@@ -3419,6 +3493,9 @@ case "mcp":
 case "hands":
     guard AXIsProcessTrusted() else { FileHandle.standardError.write("no Accessibility permission\n".data(using: .utf8)!); exit(3) }
     runHands(Session(shared: sharedArgs(), logPath: opt("--log")))
+case "voice":
+    let program: Program.Type = VoiceProgram.self
+    program.run()
 case "fixture":
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)

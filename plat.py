@@ -62,10 +62,13 @@ def prompt_args(prompt, run):
 
 
 def say_cmd(here, text):
-    """macOS's say, or `vd say` with the same flags. VD_VOICE / VD_RATE: the voice, and words per minute."""
-    flags = (["-v", os.environ["VD_VOICE"]] if os.environ.get("VD_VOICE") else []) + \
-            (["-r", os.environ["VD_RATE"]] if os.environ.get("VD_RATE") else [])
-    return (["say"] if not WINDOWS else [exe(here, "vd"), "say"]) + flags + ["--", text]
+    """macOS's say, or `vd say` with the same flags."""
+    return (["say"] if not WINDOWS else [exe(here, "vd"), "say"]) + voice_flags("-v", "-r") + ["--", text]
+
+
+def voice_flags(voice, rate):
+    """VD_VOICE / VD_RATE: the voice, and words per minute."""
+    return ([voice, os.environ["VD_VOICE"]] if os.environ.get("VD_VOICE") else []) + ([rate, os.environ["VD_RATE"]] if os.environ.get("VD_RATE") else [])
 
 
 # Windows' own quiet sounds, from C:\Windows\Media, for macOS's Tink, Morse, Glass, Bottle and Pop.

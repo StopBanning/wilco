@@ -13,7 +13,7 @@ installed app, read-only: no history, no dictionary changes) turns each into tex
 
 Test mode: --feed file.wav plays a recording in real time instead of the microphone, and --log f.jsonl records timings.
 """
-import argparse, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, queue, wave
+import argparse, json, os, re, select, shutil, signal, socket, subprocess, sys, tempfile, threading, time, queue, wave
 from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Python would leave a __pycache__ next to these files, which is inside Wilco.app: one run and the app's signature no
@@ -658,16 +658,93 @@ def say_limit(text):
         pace = 130
     return SAY_LIMIT + max(len(text.split()), len(text) / 4) * 120 / max(pace, 30)
 
-def run_voice(cmd, limit, n):
+class NextVoice:
+    """A voice that is ready. The Mac's own `say` loads its voice at every start: 0.6 to 0.8 s until the first sound of even "Bold now." (25 Dec). `vd voice` is
+    the same voice and has done that already. It says one thing and ends, like `say`, and while it talks the next one gets ready. Only in place of the Mac's
+    own `say`: when another one comes first in the PATH, as in the checks, that one talks (VD_SAY_INTO: they want this one, into a file). And only when it
+    is the same voice: at the start and every ten minutes both write a sentence into a file, which nobody hears, and it must be the very same sound."""
+    OLD = 600                             # seconds. Older than that it may not know of a voice chosen since in System Settings
+    LOADS = 8                             # about 1 s; on a very busy Mac 3 s, and `say` as long
+
+    def __init__(self):
+        self.p, self.since, self.proof, self.proven, self.lock = None, 0.0, False, 0.0, threading.Lock()
+        self.say = shutil.which("say") or ""
+        self.tries = 3 if SPEAK and not plat.WINDOWS and (os.environ.get("VD_SAY_INTO") or self.say == "/usr/bin/say") else 0
+        self.wanted = True                # not while VoiceOver does the talking
+
+    def warm(self):
+        """They begin to talk, or it does: one is there, or on its way. Gone, or old: another one."""
+        with self.lock:
+            if self.tries < 1 or not self.wanted or a.dry or ending.is_set() or (self.p is not None and self.p.poll() is None and time.time() - self.since < self.OLD):
+                return
+            old, self.p, self.since = self.p, None, time.time()
+            if old is not None and old.poll():                   # it can't, three times: `say` it is
+                self.tries -= 1
+            self.proof = time.time() - self.proven > self.OLD
+            try:
+                self.p = subprocess.Popen([a.vd or plat.exe(HERE, "vd"), "voice"] + plat.voice_flags("--voice", "--rate") + (["--proof", self.say] if self.proof else []),
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.tries = 0
+        self.end(old)
+
+    def end(self, p):
+        if p is not None and p.poll() is None:
+            p.kill()
+
+    def take(self, n):
+        """The program that will say it, or None: then `say` does. One that is still loading is waited for: `say` would have to load as well, and hasn't begun."""
+        with self.lock:
+            p, self.p, proof, end = self.p, None, self.proof, max(time.time() + 0.2, self.since + self.LOADS)
+        if p is None:
+            return None
+        try:
+            while n == hushed[0] and time.time() < end:
+                if select.select([p.stdout], [], [], 0.05)[0]:
+                    if p.stdout.readline() == b"ready\n":
+                        self.proven = time.time() if proof else self.proven
+                        return p
+                    break
+        except (OSError, ValueError):
+            pass
+        self.tries -= n == hushed[0]                                 # a stop is no fault of its
+        self.end(p)
+        return None
+
+    def tell(self, p, text):
+        try:
+            p.stdin.write((json.dumps({"say": text}) + "\n").encode())
+            p.stdin.close()
+            return True
+        except (OSError, ValueError):
+            self.end(p)
+            return False
+
+next_voice = NextVoice()
+
+def run_voice(cmd, limit, n, words=""):
+    """`words`: what `cmd` says. A voice that is ready says them sooner. True: that one has."""
+    ready = next_voice.take(n) if words else None
     with voice_lock:
         if n != hushed[0]:
-            return
-        p = speaking[0] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            next_voice.end(ready)
+            return False
+        if ready is not None and not next_voice.tell(ready, words):
+            ready = None
+        p = speaking[0] = ready or subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if words:
+        next_voice.warm()
     try:
-        p.wait(limit)
+        code = p.wait(limit)
     except subprocess.TimeoutExpired:
         log(event="voice_stuck", after=round(limit))
+        next_voice.tries -= ready is not None
         p.kill()
+        code = None
+    if ready is not None and code and n == hushed[0]:                # it couldn't, or fell over: `say` says it, so that nothing is lost
+        next_voice.tries -= 1
+        return run_voice(cmd, limit, n)
+    return ready is not None
 
 def say_one(text, n):
     if isinstance(text, tuple):                                      # a sound
@@ -675,6 +752,7 @@ def say_one(text, n):
         time.sleep(0.2)
         return
     vo = voiceover_on()
+    next_voice.wanted, by = not vo, None
     t0 = time.time()
     log(event="speak_start", text=text, how="voiceover" if vo else "say")
     if vo:
@@ -683,9 +761,9 @@ def say_one(text, n):
         while time.time() < until and n == hushed[0]:
             time.sleep(0.05)
     else:
-        run_voice(plat.say_cmd(HERE, text), say_limit(text), n)
+        by = run_voice(plat.say_cmd(HERE, text), say_limit(text), n, text)
     time.sleep(0.3)                                                  # the room's echo dies away
-    log(event="speak_end", ms=round((time.time() - t0) * 1000))
+    log(event="speak_end", ms=round((time.time() - t0) * 1000), ready=by)
 
 silent_from = [0.0]                  # when it last stopped talking
 
@@ -1866,7 +1944,7 @@ def read_ears(proc):
                     _cancel_held_timer()
             if not asleep.is_set():
                 pill(state="busy", status="Hearing you")
-                hands.warm()
+                hands.warm(); next_voice.warm()
         elif ev == "early":
             seg_n[0] += 1
             t0 = time.time()
@@ -3186,6 +3264,7 @@ def set_listening(on):
             start_ears()
             listening.set()
             keep_state()
+        next_voice.warm()
         out("(listening: talk, then pause; Enter stops it)")
         pill(state="ready", status="Listening")
         if teach_left[0] > 0:
@@ -3392,6 +3471,7 @@ def finish(code=0):
     ending.set()
     codes = [code]
     def end_programs():
+        next_voice.tries = 0; next_voice.end(next_voice.p)
         for p in (claude, larynx):
             try:
                 p.terminate()
