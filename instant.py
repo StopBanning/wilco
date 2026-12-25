@@ -133,7 +133,8 @@ def calc_match(low):
     "what's 15? no, 16 times 3" is 16 times 3. Never guesses: "12 times 4, no, 5" is left to the model."""
     def one(t):
         t = t.strip(" ,.?!")
-        return CALC.fullmatch(t) or CALC.fullmatch(re.sub(r"^what ", "what's ", words_to_digits(t)).replace(" ?", "").strip())
+        m = CALC.fullmatch(t) or CALC.fullmatch(re.sub(r"^what ", "what's ", words_to_digits(t)).replace(" ?", "").strip())
+        return None if m and m.group(2) == "over" and not re.match(r"what|work|calc|comp|do ", t) else m      # "120 over 80." is a blood pressure
     m = one(low)
     if m:
         return m
@@ -199,9 +200,14 @@ NO_BOX = re.compile(r"(?:all|everything|it|that|this|them|those|these|up|out|in|
 FOLDER = re.compile(r"(?:open(?: up)?|show me|pull up|bring up) (?:(?:the |my )?(downloads|documents|desktop|pictures|movies) folder|my (downloads|documents|pictures|movies))")
 NEW = re.compile(rf"(?:(make|create|start|open|begin|add|set up|{WANT})(?: me)?(?: up)? )?(?:(?:a|an|one) )?(?:(another|one more|(?:brand )?new|blank|empty|fresh|clean)(?: blank| empty| new)? )?"
                  r"(document|doc|file|text file|page|note|message|email|e-mail|window|folder)(?: to (?:write|type) in)?")
+SHOWN = re.compile(r"\b(?:see|show|find|fetch)\b|\bbring me\b|^(?:go|switch) to$")      # "Show me another document.": one that is there already
+
+
 def new_one(m):
     """"Create a document.", "New note." and "I need a new folder.", not "Open a document." (which one?), "Add a file." (to a form) or "Show me new email."."""
     verb, new, what = m[1] or "", m[2], KINDS.get(m[3], m[3])
+    if new in ("another", "one more") and SHOWN.search(verb):
+        return False
     if re.fullmatch(WANT, verb):
         return new is not None and what != "message" and re.search(r"\b(?:a|an|another|one) ", m[0]) is not None
     return new is not None or (verb in ("make", "create", "start", "begin", "set up", "add") and m[3] not in ("page", "window") and (verb != "add" or what == "note") and (verb in ("make", "create") or " a " in m[0]))
@@ -312,7 +318,8 @@ def by_hand(t, low, apps, can_open):
     if m or it:
         said = (m or it)[1]
         way = "out" if said in ("smaller", "shrink", "reduce", "decrease", "big", "large") else "in"
-        return None, [{"zoom": way, "page" if m else "it": True}], "Zoomed " + way, web       # "it" may be a picture, a video or the words being written: the hands look
+        # "it" may be a picture, a video or the words being written, and so may "the font": the hands look
+        return None, [{"zoom": way, **({"page": True} if m else {}), **({} if m and re.search(r"\b(?:web ?)?(?:page|site)\b", low) else {"it": True})}], "Zoomed " + way, web
     if full(r"reset (?:the )?zoom|zoom (?:back )?to (?:normal|100(?: ?%| percent)?)|zoom (?:back )?normal|(?:the )?(?:actual|normal|original|default) (?:size|zoom)|(?:go )?back to (?:the )?(?:normal|original) (?:size|zoom)"):
         return None, [{"key": "cmd+0"}], "Back to normal size", web
     # A tab comes back ("Reopen the tab."), so this needs no yes, whoever does it. In any other app the same key closes the window: not here.
@@ -336,12 +343,13 @@ def by_hand(t, low, apps, can_open):
     arrow = m and m[3] in ("up", "down", "left", "right")                # "Press up." and "Press the left button." may be about something else
     if m and m[3] in PRESS_KEYS and (m[4] or m[5] == " key" if arrow else m[5] or not (m[3] == "tab" and (m[2] == "the" or not m[1])) and not (m[3] == "return" and not m[1])):
         return None, [{"key": PRESS_KEYS[m[3]]}] * TIMES.get(m[6], 1), "Pressed " + m[3] + (" " + m[6] if m[6] else ""), {}
-    m = full(r"(?:turn|crank|pump) (?:it|that|(?:the )?(?:volume|sound|audio|music|tv|video)) (up|down)" + BIT, r"(?:(?:turn|bring|put) )?(?:the )?(?:volume|sound|audio) (up|down)" + BIT, r"(?:(?:turn|crank|pump|bring) )?(up|down) (?:with )?the (?:volume|sound|audio|music)" + BIT,
+    m = full(r"(?:turn|crank|pump) (?:it|that|(?:the )?(?:volume|sound|audio|music|video)) (up|down)" + BIT, r"(?:(?:turn|bring|put) )?(?:the )?(?:volume|sound|audio) (up|down)" + BIT, r"(?:(?:turn|crank|pump|bring) )?(up|down) (?:with )?the (?:volume|sound|audio|music)" + BIT,
              r"(increase|raise|boost|lower|reduce|decrease|drop) the (?:volume|sound)" + BIT, rf"(?:(?:make|play) (?:it|that|this|the (?:\w+)) )?{A_FEW}(louder|quieter|softer)", r"(higher|lower|more|less) volume|volume (higher|lower)", r"(?:not so|less|it's too|that's too|too) (loud|noisy)")
     if m:
         way = "up" if next(g for g in m.groups() if g) in ("up", "increase", "raise", "boost", "louder", "higher", "more") else "down"
         return None, [{"volume": way}], "Volume " + way, {}
-    m = full(r"(un)?mute (?:the |my )?(?:sound|volume|computer|mac|audio)", r"(?:turn |switch )?(?:the )?(?:sound|audio) (on|off)|(?:turn|switch) (on|off) the (?:sound|audio)")
+    # "Mute my audio." is for the AI: in a call the button for the microphone is called so.
+    m = full(r"(un)?mute (?:the |my )?(?:sound|volume|computer|mac)", r"(un)?mute the audio", r"(?:turn |switch )?(?:the )?(?:sound|audio) (on|off)|(?:turn|switch) (on|off) the (?:sound|audio)")
     if m:
         on = m[0].startswith("unmute") or "on" in m.groups()
         return None, [{"volume": "unmute" if on else "mute"}], "Sound on" if on else "Sound off", {}
@@ -390,13 +398,16 @@ GOES_ON = re.compile(r"\bthen\b|(?:\band\b|[,.?!]) (?:also |please |now |just )?
                      r"add|save|send|buy|order|put|make|create|close|switch|turn|check|look|see|let|compare|sort|filter|summari[sz]e|explain|describe|count|list|download|print|share|email|search|google|"
                      r"start|stop|bring|take|move|drag|enter|fill|submit|book|reserve|call|text|message|watch|listen|remember|remind|set|use|try|run|delete|remove|clear|highlight|translate|"
                      r"which|what|who|how|where|when|why|is|are|do|does|can|could|will|would|i|you|we|it|that|this|if|so)\b|\band$")
-PARTS = re.compile(r"(?<=[.?!])\s+(?:(?:and then|and|then),?\s+)?|,?\s+(?:and then|and|then),?\s+", re.I)
+PARTS = re.compile(r"(?<=[.?!])\s+(?:(?:and then|and|then),?\s+)?|,?\s+(?:and then|and|then),?\s+|,\s+(?!(?:please|thanks|thank you|okay|ok|now|right|if you|for me)\b)(?=[^\s,]+ [^\s,])", re.I)
+# Another tab, another window, another app is in front after these; and these are about the one they see now.
+MOVES_ON = {"cmd+t", "ctrl+tab", "ctrl+shift+tab", "cmd+shift+t", "cmd+w"}
+ABOUT_THIS = {"cmd+w", "cmd+[", "cmd+]", "cmd+r"}
 
 
 def one_by_one(text, known):
     """"Open TextEdit and make a new document.": two or three plain commands in one sentence, as [(words, hit, all from there on)]. None when even one
     of them isn't plain (`known` gives the hit of one): then the AI gets the whole sentence."""
-    out, at = [], 0
+    out, at, twice = [], 0, False
     for m in [*PARTS.finditer(text), None]:
         part = text[at:m.start() if m else len(text)].strip()
         if m is None and out and part and polite(part):             # "Go back and scroll down. Thank you."
@@ -405,9 +416,22 @@ def one_by_one(text, known):
         # An answer (a sum, the time) only comes last: the next one would talk over it.
         if not hit or len(out) == 3 or (m and (not hit[1] or hit[2] is None)):
             return None
+        if out and hit[1]:
+            was, word = out[-1][1][1], bare(part).lower()
+            # "Open Wikipedia and close this tab.": the one they were on, or the new one?
+            if hit[1][0].get("key") in ABOUT_THIS and any(s.get("key") in MOVES_ON or {"make", "window", "open"} & set(s) for _, h, _ in out for s in h[1]):
+                return None
+            # "Volume up. Up.", "Next tab. Next.": more of the same, and no scrolling and no button
+            if word in ("up", "down", "back", "forward", "forwards", "backwards", "next", "top", "bottom") and not (word in ("up", "down") and "scroll" in was[0]):
+                return None
+            # "Back. Go back.", "That's too big, make it smaller.": one wish, said twice. "Scroll down. Down." is two, and what is said the same way three times is meant three times.
+            before = bare(out[-1][0]).lower(); more = next((k for k in ("scroll", "volume", "zoom") if k in was[0]), None)
+            if word != before and (was[0][more] == hit[1][0].get(more) and re.search(r"\btoo\b", before) if more else hit[1] == was):
+                at, twice = m.end() if m else 0, True
+                continue
         out.append((part, hit, text[at:].strip()))
         at = m.end() if m else 0
-    if len(out) < 2:
+    if len(out) < 2 and not twice:
         return None
     # "Open a new tab and go to Wikipedia.": that opens one anyway, and a search in a new tab is one of the web.
     i = 0
@@ -438,6 +462,8 @@ def order(hit):
 def in_app(hit, app):
     """The next one after "Open Notes and ...": for that app, also while it is still on its way to the front. What only a browser does stays as it is."""
     o = order(hit) if hit[1] else {}
+    if "search" in (hit[1] or [{}])[0] and not browser_of([app]):      # "Open Notes and search for biopsy.": in there, or else the AI. Never on the web
+        return None, [{"search": hit[1][0]["search"], "wait": 2}], hit[2], {"to": app}
     return (*hit[:3], {"to": app}) if o and not {"in", "need", "to"} & set(o) and not {"open", "volume"} & set(hit[1][0]) else hit
 
 
@@ -474,6 +500,8 @@ def shows(hit):
 def goes_on(hit, low):
     """"A little more." after a scroll, "Again." after "Press tab.": is there more of what was done last?"""
     more = all("scroll" in s or "zoom" in s or s.get("volume") in ("up", "down") for s in hit[1])
+    if any(w in low and not any(w in s for s in hit[1]) for w in ("scroll", "zoom")):      # "Zoom in." ... "Keep scrolling.": not more of that
+        return False
     same = all(("tap" in s and "on" not in s) or s.get("key") in ("tab", "left", "right", "up", "down", "pageup", "pagedown", "ctrl+tab", "ctrl+shift+tab", "cmd+[", "cmd+]") for s in hit[1])
     return bool(hit[1]) and (more or (same and re.search(r"\bagain\b|once more", low) is not None))
 
@@ -499,11 +527,13 @@ def plainly(t, apps, can_open=None):
     full = lambda *patterns: next(filter(None, (re.fullmatch(p, low) for p in patterns)), None)
     if br:
         m = full(rf"(?:(open(?: up)?|make|create|add|start|pull up|bring up|get|go to|switch to|{WANT}) (?:me )?(?:up )?)?(?:(a|an|another|one more|one) )?(?:(new|fresh|blank|empty|clean)(?: new| blank| empty)? )?(?:browser |page |web )?tab(?: up| open)?(?: (?:in|on) (?:the |my )?(?:browser|chrome|safari))?")
-        if m and (m[3] or ((m[1] or "") not in ("go to", "switch to", "show me", "find me", "see") and (m[2] in ("another", "one more") or (m[1] and m[2] in ("a", "an"))))):
+        if m and (m[3] or (not SHOWN.search(m[1] or "") and (m[2] in ("another", "one more") or (m[1] and m[2] in ("a", "an"))))):
             return br, [{"key": "cmd+t"}], "Opened a new tab"
-        if full(r"(?:(?:go|take me|bring me|navigate|move|step|browser) )?(?:back|backwards?)(?: (?:(?:a|one|1) (?:page|step|screen)|one))?(?: to the (?:previous|last) (?:page|site|website|screen))?(?: in (?:the|my) browser)?", r"(?:a|one|1) page back(?:wards?)?", r"return to the (?:previous|last) page"):
+        if full(r"(?:(?:go|take me|bring me|navigate|browser) )?(?:back|backwards?)(?: (?:(?:a|one|1) (?:page|step|screen)|one))?(?: to the (?:previous|last) (?:page|site|website|screen))?(?: in (?:the|my) browser)?", r"(?:a|one|1) page back(?:wards?)?", r"return to the (?:previous|last) page",
+                r"(?:move|step) (?:back|backwards?)(?: (?:a|one|1) page| to the (?:previous|last) (?:page|site|website)| in (?:the|my) browser)+"):      # "Step back." is for whoever pushes the wheelchair
             return br, [{"key": "cmd+["}], "Went back"
-        if full(r"(?:(?:go|take me|bring me|navigate|move|step|browser) )?forwards?(?: (?:(?:a|one|1) (?:page|step|screen)|one))?(?: to the next page)?(?: again)?(?: in (?:the|my) browser)?", r"(?:a|one|1) page forwards?"):
+        if full(r"(?:(?:go|take me|bring me|navigate|browser) )?forwards?(?: (?:(?:a|one|1) (?:page|step|screen)|one))?(?: to the next page)?(?: again)?(?: in (?:the|my) browser)?", r"(?:a|one|1) page forwards?",
+                r"(?:move|step) forwards?(?: (?:a|one|1) page| to the next page| in (?:the|my) browser)+"):
             return br, [{"key": "cmd+]"}], "Went forward"
         if full(r"(?:re-? ?load|refresh)(?: (?:(?:the|this|that|my)(?: (?:web ?page|page|site|web ?site|tab|browser))?|it|page))?(?: again| once more)?", r"load (?:it|this|that|(?:the|this|that) (?:web ?page|page|site|web ?site))(?: up)? (?:again|once more|once again|one more time)",
                 r"(?:page|browser) (?:reload|refresh)|(?:do|give (?:it|(?:the|this) page)) a (?:quick )?(?:reload|refresh)|(?:hit|press|click) (?:the )?(?:refresh|reload)(?: button)?"):
@@ -517,11 +547,11 @@ def plainly(t, apps, can_open=None):
             what, where = (m[1], m[2]) if m else (None, None)
         own = None
         if not m:
-            m = full(r"(?:(?:do|run) a (?:quick )?)?(?:google )?(?:web )?search (?:google |the web |the internet |online )?(?:for|up|about) (.+)", r"(?:google|look up) (.+)", r"search (.+)", r"search (?:this (?:site|page|website)|here) for (.+)")
+            m = full(r"(?:(?:do|run) a (?:quick )?)?(?:google )?(?:web )?search (?:google |the web |the internet |online )?(?:for|up|about) (.+)", r"(?:google|look up(?! (?:at|from|to|towards?|over|behind|under|into|out|when|while|if)\b)) (.+)", r"search (.+)", r"search (?:this (?:site|page|website)|here) for (.+)")
             what, where = (m[1], "google") if m else (None, None)
             if what and re.match(r"(?:(?:do|run) a (?:quick )?)?search (?!google|the web|the internet|online|up |about )", low):
                 own = re.fullmatch(r"(?:(?:do|run) a (?:quick )?)?search (?:(this (?:site|page|website)|here) )?(?:for )?(.+?)(?: (on this (?:site|page|website)|here))?", t, re.I)
-                what = own[2].lower()
+                what = own[2].lower() if not re.match(r"(?:(?:do|run) a (?:quick )?)?search (?:the|a|an) ", low) else None      # "Search the drawer."
         # "Search for red pandas. The weather is nice.": a second sentence is no part of the search ("St. Louis" is).
         if what and len(what.split()) <= 8 and not GOES_ON.search(what) and not ELSEWHERE.search(what) and not CUT_OFF.search(what) and not re.search(r"\w{4}[.!?]+\s+\w", what):
             q = quote_plus(what.strip())
@@ -590,20 +620,24 @@ FEW = [
     ("end page|scroll|document|very", "go the of all way down show to jump skip take me right web list", {"scroll": "bottom"}, "At the bottom", 0),
     ("all up way|scroll", "go scroll page the to", {"scroll": "top"}, "At the top", 0),
     ("all down way|scroll", "go scroll page the to", {"scroll": "bottom"}, "At the bottom", 0),
-    ("bigger|larger|enlarge|magnify|increase|big text|words|letters|writing|print|font|page|zoom|type|website|size", "make the a bit little much this look need want way even can't see read of on more", {"zoom": "in", "page": True}, "Zoomed in", 1),
+    ("bigger|larger|enlarge|magnify|increase|big page|zoom|website|site", "make the a bit little much this look need want way even can't see read of on more size text words letters writing print font type web", {"zoom": "in", "page": True}, "Zoomed in", 1),
+    ("bigger|larger|enlarge|magnify|increase|big text|words|letters|writing|print|font|type", "make the a bit little much this look need want way even can't see read of on more size", {"zoom": "in", "page": True, "it": True}, "Zoomed in", 1),
     ("bigger|larger|enlarge|magnify", "make the a bit little much this look need want way it can't see read even more", {"zoom": "in", "it": True}, "Zoomed in", 1),
     ("too small|tiny", "it it's that's this the is for me a bit way much", {"zoom": "in", "it": True}, "Zoomed in", 1),
-    ("smaller|shrink|reduce|decrease|small|less|littler text|words|letters|writing|print|font|page|zoom|type|website|size", "make the a bit little much this look need want way even big of on", {"zoom": "out", "page": True}, "Zoomed out", 1),
+    ("smaller|shrink|reduce|decrease|less|littler page|zoom|website|site", "make the a bit little much this look need want way even big of on size text words letters writing print font type web", {"zoom": "out", "page": True}, "Zoomed out", 1),
+    ("smaller|shrink|reduce|decrease|less|littler text|words|letters|writing|print|font|type", "make the a bit little much this look need want way even big of on size", {"zoom": "out", "page": True, "it": True}, "Zoomed out", 1),
     ("smaller|littler|shrink", "make the a bit little much this look need want way it even", {"zoom": "out", "it": True}, "Zoomed out", 1),
     ("too big|large|huge", "it it's that's this the is for me a bit way much smaller", {"zoom": "out", "it": True}, "Zoomed out", 1),
     ("zoom in|more|closer|up", "a bit little much some page the back further again way", {"zoom": "in"}, "Zoomed in", 1),
     ("zoom out|less", "a bit little much some page the back further again way more", {"zoom": "out"}, "Zoomed out", 1),
-    ("volume|sound|louder up|increase|raise|boost|higher|more|louder|loud", "the a bit little much make turn some it want need my way put too quiet", {"volume": "up"}, "Volume up", 0),
-    ("volume|sound|quieter|softer|soft down|decrease|reduce|lower|less|quieter|softer|soft", "the a bit little much make turn some it want need my way put too loud", {"volume": "down"}, "Volume down", 0),
+    ("volume|sound|louder up|increase|raise|boost|higher|more|louder|loud", "the a bit little much make turn some it want need my way put", {"volume": "up"}, "Volume up", 0),
+    ("volume|sound|quieter|softer|soft down|decrease|reduce|lower|less|quieter|softer|soft", "the a bit little much make turn some it want need my way put", {"volume": "down"}, "Volume down", 0),
     ("louder", "a bit little much make it way please need", {"volume": "up"}, "Volume up", 0),
     ("quieter|softer", "a bit little much make it way please need", {"volume": "down"}, "Volume down", 0),
-    ("too quiet", "it it's that's a bit way much the sound", {"volume": "up"}, "Volume up", 0),
-    ("too loud|noisy", "it it's that's a bit way much the sound", {"volume": "down"}, "Volume down", 0),
+    ("too quiet", "it it's that's is a bit way much the my sound sound's volume volume's", {"volume": "up"}, "Volume up", 0),
+    ("too loud|noisy", "it it's that's is a bit way much the my sound sound's volume volume's", {"volume": "down"}, "Volume down", 0),
+    ("volume|sound|volume's|sound's too low|soft|weak", "the my is it it's that's a bit way much", {"volume": "up"}, "Volume up", 0),
+    ("volume|sound|volume's|sound's too high", "the my is it it's that's a bit way much", {"volume": "down"}, "Volume down", 0),
     ("turn up", "the sound volume music video a bit little more", {"volume": "up"}, "Volume up", 0),
     ("turn down", "the sound volume music video a bit little more", {"volume": "down"}, "Volume down", 0),
     ("pause|halt|freeze", "the video music it this that movie song playing playback here there film show podcast right now", {"tap": PAUSE}, "Paused", 0),
@@ -613,21 +647,20 @@ FEW = [
     ("document|doc|document's new|start|make|create|another|add|blank|fresh", "a one me need want page open up", {"make": "document"}, "New document", 0),
     ("copy selected|selection|highlighted|clipboard|copy|text", "it this the part bit to do on onto what's what is", {"copy": True}, "Copied", 0),
     ("clipboard put|send|onto", "it this on the my onto to in text", {"copy": True}, "Copied", 0),
-    ("paste", "it this that here in the text clipboard from do copy copied put drop stick what i there now", {"paste": True}, "Pasted", 0),
+    ("paste", "it this that here in the text clipboard from do copied put drop stick what i there now", {"paste": True}, "Pasted", 0),
     ("insert|put copied", "the text what i here in my it", {"paste": True}, "Pasted", 0),
     ("insert|put clipboard from|insert|here", "the text what i here my it", {"paste": True}, "Pasted", 0),
     ("select|highlight all|everything|whole|entire", "the text page thing it of do document here lot this", {"key": "cmd+a"}, "Everything is selected", 0),
     ("minimize|minimise", "the this that it my window one now down current to dock", {"window": "minimize"}, "Minimized", 0),
     ("window hide|away|dock|tuck", "the this that it my to in down put send shrink lower drop get into current", {"window": "minimize"}, "Minimized", 0),
-    ("window down put|send|shrink|lower|drop", "the this that it my current", {"window": "minimize"}, "Minimized", 0),
     ("dock send|put", "it this in to the into window down", {"window": "minimize"}, "Minimized", 0),
     ("down|below scroll|roll|more|below|little|bit|further|screen|page", "a the next me some again move go what's is see show look rest little bit of keep", {"scroll": "down"}, "Scrolled down", 0),
     ("up|above scroll|roll|more|above|little|bit|further|screen|page", "a the me some again move go what's is see show look little bit of keep", {"scroll": "up"}, "Scrolled up", 0),
 ]
 FEW = [([set(g.split("|")) for g in need.split()], {w for g in need.split() for w in g.split("|")} | set(may.split()), step, said, web) for need, may, step, said, web in FEW]
-# The same few words, and something else: "The top site.", "Top right.", "Type bigger.", and "I closed the tab.", told and not asked for.
-NOT_FEW = re.compile(r"\b(?:top|bottom|end) (?!(?:of|go|scroll|jump|skip|show|take|page$)\b)\w|^(?:type|write|say) |^i (?:just )?(?:closed|did|have|had|was)\b(?!.*\b(?:back|again|reopen|undo|restore|want|need|get)\b)")
-KEY_WORDS = {"press", "hit", "push", "key", "button", "keystroke", "keyboard", "type", "send", "the", "a", "tap", "on", "my", "give", "it", "now", "strike"}
+# The same few words, and something else: "The top site.", "Top right.", "Type bigger.", "Enter my key.", what is asked ("Is it too big?", "What's below?", "What do I paste?") and "I closed the tab.", told and not asked for.
+NOT_FEW = re.compile(r"\b(?:top|bottom|end) (?!(?:of|go|scroll|jump|skip|show|take|page$)\b)\w|^(?:type|write|say) |^enter (?:the|a|an|my|your|his|her)\b|^(?:is|are|was|were|isn't|aren't|does|did)\b|^what(?:'s| is) (?:(?:further|more|there|a bit) )*(?:above|below|up|down)\b|^(?:what|which|where|how|when|why|who) (?:do|does|did|should|can|could|am|are|shall|will|would)\b|^i (?:just )?(?:closed|did|have|had|was)\b(?!.*\b(?:back|again|reopen|undo|restore|want|need|get)\b)")
+KEY_WORDS = {"press", "hit", "push", "key", "button", "keystroke", "keyboard", "type", "send", "the", "a", "tap", "on", "give", "it", "now", "strike"}
 
 
 def in_few_words(low, apps):
@@ -676,8 +709,15 @@ def settled(t):
     return re.sub(r"\b(the|a|an|my|to|for|of)[,.…]+ (?=\w)", r"\1 ", t, flags=re.I)
 
 
+# "Let's go back.", "Can we go up?": they are on their way somewhere, with somebody. "Let's go back a page." is about the page.
+TOGETHER = re.compile(r"\b(?:let's|let us|we)\b[^.?!]*\b(?:go|move|step|come|head|get|keep going|carry on)(?: (?:all the way|right|straight|further))* (?:back|backwards?|forwards?|up|down|to the (?:top|bottom))"
+                      r"(?:,? (?:a (?:little|bit|little bit)|again|now|please|then))*[.?!]*$", re.I)
+
+
 def match(text, apps, can_open=None):
     """What they said, when it is one plain request: (app, steps, what to say, how) or None, for the AI."""
+    if TOGETHER.search(text):
+        return None
     if can_open is None:
         return one_way(text, apps, None)
     text = settled(text)
@@ -687,7 +727,9 @@ def match(text, apps, can_open=None):
         for said in (text.strip(" .?!,"), t):                 # "Next, click.": there "Next" isn't one of the words people begin with
             round_ = turned(said)
             hit = hit or (round_ and one_way(round_, apps, can_open)) or None
-        hit = hit or in_few_words(re.sub(r"[,.!?;]", "", t.lower()), apps)
+        parts = [p for p in PAUSES.split(text) if bare(p) and not polite(p)]
+        if hit is None and not (len(parts) > 1 and any(len(p.split()) > 1 for p in parts) and all(one_way(p, apps, can_open) for p in parts)):      # "Copy this. Paste it there.": see one_by_one
+            hit = in_few_words(re.sub(r"[,.!?;]", "", t.lower()), apps)
     return hit
 
 
@@ -758,13 +800,17 @@ if __name__ == "__main__":
            "Search for the Golden Gate Bridge.": "{'search': 'Golden Gate Bridge', 'else': [{'key': 'cmd+t'}", "And search for The Who.": "{'search': 'The Who', 'else'",
            "Search for shoes on this site.": "[{'search': 'shoes'}]", "Search for a reading stand here.": "[{'search': 'reading stand'}]", "Google red pandas.": "[{'key': 'cmd+t'}", "Search for salt and pepper shakers.": "[{'search': 'salt and pepper shakers'", "Google Bonnie and Clyde.": "google.com/search?q=bonnie+and+clyde", "Look up genes.": "[{'key': 'cmd+t'}",
            "Search the web for red pandas.": "[{'key': 'cmd+t'}", "Search Google for red pandas.": "[{'key': 'cmd+t'}", "Do a web search for red pandas.": "[{'key': 'cmd+t'}",
+           # the third review (25 Dec)
+           "Volume too loud.": "'volume': 'down'", "Sound, too loud.": "'volume': 'down'", "The volume is way too high.": "'volume': 'down'", "Volume too soft.": "'volume': 'up'", "The sound is too low.": "'volume': 'up'", "Sound too quiet.": "'volume': 'up'", "Volume loud.": "'volume': 'up'",
+           "Move back a page.": "cmd+[", "Go back one step.": "cmd+[", "Show me what's below.": "'scroll': 'down'", "Text smaller.": "[{'zoom': 'out', 'page': True, 'it': True}]", "Page smaller.": "[{'zoom': 'out', 'page': True}]", "The page size, bigger.": "[{'zoom': 'in', 'page': True}]", "Make the font bigger.": "[{'zoom': 'in', 'page': True, 'it': True}]", "Make the page bigger.": "[{'zoom': 'in', 'page': True}]",
+           "Give me another document.": "'make': 'document'", "Make another note.": "'make': 'note'", "I'd like another tab.": "cmd+t", "The enter key.": "[{'key': 'return'}]", "Mute the audio.": "'volume': 'mute'", "I copied it, paste it.": "paste", "What's 120 over 80?": "[]", "Look up the word ataxia.": "google.com/search?q=the+word+ataxia",
            "I want that tab closed.": "cmd+w", "Get that tab closed.": "cmd+w", "I just need this tab closed.": "cmd+w", "I'd like that tab closed, please.": "cmd+w", "Get me the last closed tab.": "cmd+shift+t", "I want the closed tab back.": "cmd+shift+t", "That closed tab, open it again.": "cmd+shift+t",
            "Search please, red pandas.": "'search': 'red pandas'", "Next, click.": "[{'tap': ['Next']}]", "Calculator, open it.": "'open': 'Calculator'", "Close, close tab.": "cmd+w", "Back, back.": "cmd+[", "Press the, the tab key.": "[{'key': 'tab'}]", "Zoom zoom in.": "'zoom': 'in'",
            "Go to Wikipedia and look up red pandas.": "en.wikipedia.org/w/index.php?search=red+pandas", "Open YouTube, then search for seated yoga.": "youtube.com/results?search_query=seated+yoga",
            "Go to YouTube. And search for seated yoga.": "youtube.com/results?search_query=seated+yoga", "Search for red pandas on Wikipedia.": "[{'key': 'cmd+t'}, {'key': 'cmd+l'}, {'type': 'Address and search bar', 'text': 'en.wikipedia.org/w/index.php?search=red+pandas'}",
            # how people wrap it, and how they say it
            "Would you mind turning it up a little?": "'volume': 'up'", "Could you press Enter, please?": "[{'key': 'return'}]", "Hang on, pause it.": "Pause", "Stop the video.": "Pause", "Keep playing.": "Play", "Louder.": "'volume': 'up'", "It's too loud.": "'volume': 'down'",
-           "Turn the volume up to seventy percent.": "[{'volume': '70'}]", "Turn off the sound.": "'volume': 'mute'", "Make it bigger.": "[{'zoom': 'in', 'it': True}]", "Make the writing a bit bigger, please.": "[{'zoom': 'in', 'page': True}]", "The text is too small for me to read.": "[{'zoom': 'in', 'page': True}]",
+           "Turn the volume up to seventy percent.": "[{'volume': '70'}]", "Turn off the sound.": "'volume': 'mute'", "Make it bigger.": "[{'zoom': 'in', 'it': True}]", "Make the writing a bit bigger, please.": "[{'zoom': 'in', 'page': True, 'it': True}]", "The text is too small for me to read.": "[{'zoom': 'in', 'page': True, 'it': True}]",
            "Shrink the page.": "'zoom': 'out', 'page'", "Take me to the very top.": "top", "Bottom.": "bottom", "The end of the page.": "bottom", "Shut this tab.": "cmd+w", "I'm done with this tab.": "cmd+w", "Open the tab I just closed.": "cmd+shift+t", "Undo close tab.": "cmd+shift+t",
            "New document.": "'make': 'document'", "Create document.": "'make': 'document'", "I need a new folder.": "'make': 'folder'", "Highlight everything.": "cmd+a", "Select the whole page.": "cmd+a", "Copy what I've selected.": "copy", "Paste what I copied.": "paste", "Command C.": "copy",
            "Escape.": "escape", "Hit the escape key.": "escape", "Enter.": "return", "Press shift tab.": "shift+tab", "Press the button enter.": "return", "Down arrow.": "[{'key': 'down'}]", "Next.": "[{'tap': ['Next']}]", "Go ahead and click Next.": "[{'tap': ['Next']}]", "Give Next a click.": "[{'tap': ['Next']}]",
@@ -779,6 +825,13 @@ if __name__ == "__main__":
           "Go back to the music.", "Start the music.", "Start the clock.", "Open the news.", "Pull up the numbers.", "Go to the preview.", "Go back to my notes.", "Notes.", "Music.", "Zoom.", "Open the music.", "Show me the photos.", "Go to Books.",
           "Push up.", "Press up.", "Hit the tab.", "Press the left button.", "Tell me today.", "Check my email.", "Check the weather.", "Pick up milk.", "Click here.", "Click the first link.", "Press the button next to Cancel.", "Press enter when it's done.", "Press enter, that's what it says.", "Click done when you've read it.",
           "Show me new email.", "Add a file.", "Turn it up to eleven.", "Lower.", "Higher.", "Put it down.", "Continue.", "Carry on.", "Stop it.", "Play it again.", "Close the other tab.", "Close all the tabs.", "Copy me on that.", "Make a copy.", "Select the last paragraph.", "Return.", "Tab.", "Press Command Tab.", "Click the new tab.", "Get to the bottom of this.", "The captions are wrong.",
+          # said to somebody in the room, or about something else (the third review, 25 Dec)
+          "It's too low.", "Is it too big?", "Is it too small?", "Is the volume too loud?", "What's below?", "What's above?", "What is further down?", "Can you turn the TV down?", "Turn the TV up.", "Look up at me.", "Look up from your phone.", "Look up here.", "Look up to the left.", "Search the car.", "Search the drawer.",
+          "Move back.", "Step back.", "Step forward.", "Move forward.", "Move back a bit.", "Let's go back.", "Can we go back?", "Shall we go back?", "Let's go up.", "Can we go down?", "Let's move forward.",
+          "Mute my audio.", "Unmute my audio.", "Mute audio.", "Unmute audio.", "Show me another document.", "Can I see another file?", "Find me another note.", "Show me another window.", "Can I see another tab?", "Show me another tab.",
+          "Small print.", "The small print.", "Small text.", "The larger size.", "A smaller size.", "Put the window down.", "Lower the window.", "Enter my key.", "Enter the key.", "What do I paste?", "What should I copy?", "Where do I scroll?", "Copy paste.", "120 over 80.", "A hundred and twenty over eighty.",
+          # two things, so not one of them alone
+          "Copy this. Paste it there.", "Copy it, paste it here.", "Stop the video. Captions on.", "Go back. Go to the top.", "Scroll down. Next.", "Next tab. Next tab. Next tab.", "Scroll down. Scroll down. Scroll down.", "Zoom in. Scroll down.",
           "And look up.", "Look down.", "Show up.", "Load more.", "Window, down.", "Top right.", "Go to the top right.", "Show me the top site.", "The bottom one.", "Type bigger.", "The tab before last.", "I closed the tab.", "Return, tab."]
     for t, want in yes.items():
         r = match(t, ["Google Chrome", "TextEdit"], can)
@@ -793,8 +846,15 @@ if __name__ == "__main__":
                     "Could you go back, please, and then scroll down a bit for me? Thank you.": "[{'key': 'cmd+['}] | [{'scroll': 'down'}]",
                     "Open a new tab and search for red pandas.": "[{'key': 'cmd+t'}, {'key': 'cmd+l'}, {'type': 'Address and search bar', 'text': 'google.com/search?q=red+pandas'}, {'key': 'return'}]", "Zoom in. What's 5 plus 5?": "[{'zoom': 'in'}] | []",
                     "Open text edit and write milk.": None, "Click next and tell me what it says.": None, "Zoom in, then scroll down and tell me what it says.": None, "What's 5 plus 5 and zoom in.": None, "Search for salt and open Notes.": "[{'search': 'salt', 'else': [{'key': 'cmd+t'}, {'key': 'cmd+l'}, {'type': 'Address and search bar', 'text': 'google.com/search?q=salt'}, {'key': 'return'}]}] | [{'open': 'Notes'}]", "Press Save and then close it.": None, "Zoom in.": None, "Open Notes and Mail.": None,
+                    "Copy this. Paste it there.": "[{'copy': True}] | [{'paste': True}]", "Copy it, paste it here.": "[{'copy': True}] | [{'paste': True}]", "Stop the video. Captions on.": "[{'tap': %s}] | [{'tap': %s, 'on': True}]" % (PAUSE, CAPTIONS), "Go back. Go to the top.": "[{'key': 'cmd+['}] | [{'scroll': 'top'}]", "Next tab. Next tab. Next tab.": "[{'key': 'ctrl+tab'}] | [{'key': 'ctrl+tab'}] | [{'key': 'ctrl+tab'}]",
+                    "That's too big, make it smaller.": "[{'zoom': 'out', 'it': True}]", "It's too loud, turn it down.": "[{'volume': 'down'}]", "The text is too small, zoom in.": "[{'zoom': 'in', 'page': True, 'it': True}]", "Back. Go back.": "[{'key': 'cmd+['}]", "Zoom in, zoom in a bit more.": "[{'zoom': 'in'}] | [{'zoom': 'in'}]",
+                    "Scroll down. Scroll down. Scroll down.": "[{'scroll': 'down'}] | [{'scroll': 'down'}] | [{'scroll': 'down'}]", "Select everything. Copy.": "[{'key': 'cmd+a'}] | [{'copy': True}]", "Scroll down. Down.": "[{'scroll': 'down'}] | [{'scroll': 'down'}]", "Close this tab and open a new tab.": "[{'key': 'cmd+w'}] | [{'key': 'cmd+t'}]", "Reload the page and close this tab.": "[{'key': 'cmd+r'}] | [{'key': 'cmd+w'}]",
+                    # which tab is "this" one, and what would "back" be?
+                    "Open Wikipedia and close this tab.": None, "Open a new tab and close this tab.": None, "Go to the next tab and close this tab.": None, "Close this tab and go back.": None, "Close this tab and reload the page.": None, "Open a new window and close this tab.": None, "Minimize the window and close this tab.": None, "Next tab, then go back.": None,
+                    # "up" after "volume up" is no scroll, "next" after "next tab" is no button
+                    "Volume up. Up.": None, "Next tab. Next.": None, "Zoom in. Back.": None,
                     "Zoom in and scroll down and scroll up and zoom out.": None}.items():
-        r = one_by_one(t, known); got = r and " | ".join(str(h[1]) for _, h, _ in r); ok = got == want if want is None else bool(got) and got.endswith(want); bad += not ok
+        r = one_by_one(t, known); got = r and " | ".join(str(h[1]) for _, h, _ in r); ok = got == want if want is None else bool(got) and got.endswith(want) and got.count("|") == want.count("|"); bad += not ok
         print(("YES" if want else "no ") if ok else "WRONG", repr(t), got)
     for t in no:
         r = match(t, ["Google Chrome", "TextEdit"], can)

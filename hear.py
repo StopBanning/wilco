@@ -2434,7 +2434,9 @@ def one_plain(text, hit=None, more=False):
             and time.time() - li[0] < 600 and (li[1][2] or "").startswith("Opened ") and li[1][2] != "Opened a new tab" \
             and "google." not in (li[1][2] or ""):
         hit = None
-    elif hit and "search" in (hit[1] or [{}])[0] and li and time.time() - li[0] < 600 and re.match(r"Opened (?!a new tab|google\.)", li[1][2] or ""):
+    # The same after "Open Notes.": a word for in there is never sent to the web.
+    elif hit and "search" in (hit[1] or [{}])[0] and li and time.time() - li[0] < 600 and (re.match(r"Opened (?!a new tab|google\.)", li[1][2] or "")
+                                                                                          or not instant.browser_of([(li[1][1] or [{}])[0].get("open") or "Safari"])):
         hit = (None, [{"search": hit[1][0]["search"], "wait": round(max(0, 5 - (time.time() - li[0])), 1)}], *hit[2:])
     return run_instant(hit, text, more) if hit else None
 
@@ -3004,24 +3006,35 @@ class Hands:
     older vd doesn't know it: then each command starts its own, as before, and what needs these hands goes to the AI."""
     def __init__(self):
         self.p, self.n, self.got, self.starts, self.lock = None, 0, None, [], threading.Lock()
+        self.coming = None                               # started, but not ready yet
 
-    def up(self):
-        """With the lock held: is it there? One that ended is started again, three times in a minute at most."""
+    def up(self, wait):
+        """With the lock held: is it there? One that ended is started again, three times in a minute at most. It takes 0.1 s, but up to 8 on a Mac that has just
+        started, or is busy: nobody waits longer than they have time for. It goes on coming up, and whoever asks next finds it ready."""
         if self.p is not None and self.p.poll() is None:
             return True
         self.p, now = None, time.time()
-        self.starts = [t for t in self.starts if now - t < 60]
-        if a.instant == "0" or a.dry or plat.WINDOWS or not VD_ARGS or ending.is_set() or len(self.starts) >= 3:
-            return False
-        self.starts.append(now)
+        if self.coming is None:
+            self.starts = [t for t in self.starts if now - t < 60]
+            if a.instant == "0" or a.dry or plat.WINDOWS or not VD_ARGS or ending.is_set() or len(self.starts) >= 3:
+                return False
+            self.starts.append(now)
+            try:
+                p = subprocess.Popen([a.vd or plat.exe(HERE, "vd"), "hands"] + VD_ARGS + HANDS_LOG, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=OVERLAY_ENV, text=True, bufsize=1)
+            except OSError:
+                return False
+            got = self.got = queue.Queue()
+            threading.Thread(target=self.read, args=(p, got), daemon=True).start()
+            self.coming = p
+        left = self.starts[-1] + 8 - now
         try:
-            p = subprocess.Popen([a.vd or plat.exe(HERE, "vd"), "hands"] + VD_ARGS + HANDS_LOG, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, env=OVERLAY_ENV, text=True, bufsize=1)
-        except OSError:
-            return False
-        got = self.got = queue.Queue()
-        threading.Thread(target=self.read, args=(p, got), daemon=True).start()
-        first = self.next(8)                             # 0.1 s, but on a Mac that has just started, or is busy...
+            first = self.got.get(timeout=max(0.01, min(wait, left)))
+        except queue.Empty:
+            if wait < left:
+                return False
+            first = None
+        p, self.coming = self.coming, None
         if not first or not first.get("ready"):
             p.kill()
             return False
@@ -3058,7 +3071,7 @@ class Hands:
         if not self.lock.acquire(timeout=3 if "steps" in m else wait):       # still at the last thing, or just being started
             return None
         try:
-            if not self.up() or not self.tell(m):
+            if not self.up(3 if "steps" in m else wait) or not self.tell(m):
                 return None
             end = time.time() + wait
             while time.time() < end:
@@ -3077,11 +3090,11 @@ class Hands:
     def warm(self):
         """They begin to talk: meanwhile a browser gets ready to describe its page (up to 3 s, the first time). Hands that didn't come up get
         another try, once a minute: before, one slow start and they were off until Wilco was started again."""
-        if self.p is None and (not self.starts or time.time() - self.starts[-1] > HANDS_AGAIN):
+        if self.p is None and self.coming is None and (not self.starts or time.time() - self.starts[-1] > HANDS_AGAIN):
             threading.Thread(target=keep_going(lambda: self.ask(1, warm=True)), daemon=True).start()
         elif self.lock.acquire(blocking=False):
             try:
-                if self.p is not None and self.p.poll() is None:
+                if self.coming is not None and self.up(0) or self.p is not None and self.p.poll() is None:
                     self.tell({"warm": True})
             finally:
                 self.lock.release()
@@ -3224,7 +3237,7 @@ def run_instant(hit, text, more=False):
         log(event="instant_failed" if started else "instant_left", text=text, ms=ms, why=str(r.get("report"))[-200:])
         # The agent takes it from here; when some steps have run, it looks before it acts.
         if started:
-            done_without_ai(f'a quick attempt at "{text}" in {app} stopped partway: look at the window before doing anything, '
+            done_without_ai(f'a quick attempt at "{text}"{f" in {app}" if app else ""} stopped partway: look at the window before doing anything, '
                             f'so no step is done twice' + (f" (the answer {quick} was already said out loud)" if quick else ""))
         elif quick:
             done_without_ai(f'the answer {quick} to "{text}" was already said out loud')
