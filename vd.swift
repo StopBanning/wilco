@@ -377,9 +377,44 @@ let neverApps: Set<String> = ["terminal", "iterm", "iterm2", "warp", "ghostty", 
 func neverApp(_ name: String) -> Bool { neverApps.contains(name.lowercased()) }   // byPid: that one process, never another of the same name
 // Pauses, in microseconds. VD_STEP_MS and VD_SETTLE_MS are for measuring; VD_SETTLE_MS=0 means "watch the window".
 let stepPause = UInt32(ProcessInfo.processInfo.environment["VD_STEP_MS"].flatMap { Double($0) } ?? 12) * 1000
+let quietFor = 0.06      // seconds without a notice that count as "it has finished"
+let useNotices = ProcessInfo.processInfo.environment["VD_NO_NOTICES"] != "1"
 let fixedSettle = UInt32(ProcessInfo.processInfo.environment["VD_SETTLE_MS"].flatMap { Double($0) } ?? 0) * 1000
 
+/// What an app says by itself when something in it changes ("this value changed", "a window opened"). One app at a time, on the thread that made it.
+/// Not every app says anything, so silence alone proves nothing: settle() then reads the window twice, as before (24 Dec 2026).
+final class ChangeNotices {
+    let pid: pid_t
+    private(set) var count = 0
+    private(set) var last = Date.distantPast
+    private var observer: AXObserver?
+    static let names: [String] = [kAXValueChangedNotification, kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification, kAXCreatedNotification, kAXUIElementDestroyedNotification,
+                                  kAXLayoutChangedNotification, kAXSelectedChildrenChangedNotification, kAXSelectedRowsChangedNotification, kAXRowCountChangedNotification, kAXTitleChangedNotification,
+                                  kAXWindowCreatedNotification, kAXSheetCreatedNotification, "AXLoadComplete", "AXLayoutComplete", "AXLiveRegionChanged"] as [String]
+    init?(pid: pid_t) {
+        self.pid = pid
+        var o: AXObserver?
+        let heard: AXObserverCallback = { _, _, _, me in
+            guard let me = me else { return }
+            let n = Unmanaged<ChangeNotices>.fromOpaque(me).takeUnretainedValue()
+            n.count += 1; n.last = Date()
+        }
+        guard AXObserverCreate(pid, heard, &o) == .success, let made = o else { return nil }
+        let app = AXUIElementCreateApplication(pid), me = Unmanaged.passUnretained(self).toOpaque()
+        let taken = Self.names.filter { AXObserverAddNotification(made, app, $0 as CFString, me) == .success }
+        guard !taken.isEmpty else { return nil }
+        observer = made
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(made), .defaultMode)
+    }
+    deinit { if let o = observer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(o), .defaultMode) } }
+    /// Lets notices come in for this long.
+    func listen(_ seconds: Double) { CFRunLoopRunInMode(.defaultMode, seconds, false) }
+    /// From here on, only what comes after counts.
+    func startOver() { listen(0.001); count = 0; last = .distantPast }
+}
+
 final class Session {
+    var notices: ChangeNotices?
     var shared: [Shared]
     var current = 0
     var items: [Item] = []  // the list the agent was last shown: ids mean these
@@ -1373,6 +1408,10 @@ final class Session {
             }
             return Int(Date().timeIntervalSince(start) * 1000)
         }
+        if useNotices && fixedSettle == 0 {
+            if notices?.pid != pid { notices = ChangeNotices(pid: pid) }
+            notices?.startOver()
+        }
         for st in given {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
@@ -1423,7 +1462,13 @@ final class Session {
     /// Wait until the window reads the same twice in a row (at most about half a second), so the answer shows the result.
     func settle(async: Bool) {
         if fixedSettle > 0 { usleep(fixedSettle); return }
-        if async { usleep(90_000) }
+        // The app says when something changes: once it has said so and then been quiet for a moment, one reading is enough.
+        if let n = notices, n.pid == pid {
+            let start = Date(), first = async ? 0.09 : 0.045
+            n.listen(0.001)      // what came in while the steps ran
+            repeat { n.listen(0.01) } while Date().timeIntervalSince(start) < 0.5 && (Date().timeIntervalSince(start) < first || Date().timeIntervalSince(n.last) < quietFor)
+            if n.count > 0 { reread(); return }
+        } else if async { usleep(90_000) }
         func sig() -> String { reread(); return live.map { $0.sig + "|" + ($0.value ?? "") }.joined(separator: "\n") }
         var last = sig()
         for _ in 0..<8 {
