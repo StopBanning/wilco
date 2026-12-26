@@ -400,6 +400,7 @@ def forget_stop():
     """Nothing is left behind, and nothing of an earlier Wilco counts."""
     clear_stop()
     remove(STOP_MARK)
+    remove(STOP_FILE and STOP_FILE.replace("vd-stop-", "vd-all-"))      # vd's note that all of a text is selected
 
 def halt(why):
     """The screen tool looks for these files before every step, and while it types: nothing more is pressed."""

@@ -581,7 +581,23 @@ final class Session {
     var items: [Item] = []  // the list the agent was last shown: ids mean these
     var title = ""          // and the title of that window
     var asked = false       // the last run wanted the person's yes for something
-    var allSelected = false      // the step before was "select all"
+    /// "Select all" was done, and nothing since that lets go of it. "Select all." is done by the hands and "Delete it." by the agent, two programs: so it lies
+    /// in a small file too, with the app it was done in (26 Dec 2026: in Google Docs nobody was asked). Old ones don't count: they may have clicked since.
+    var allSelected: Bool {
+        get { allSelectedAt != nil }
+        set {
+            selectedAll = newValue ? (pid, Date()) : nil
+            if !allMark.isEmpty { if newValue { try? Data("\(pid)".utf8).write(to: URL(fileURLWithPath: allMark), options: .atomic) } else { unlink(allMark) } }
+        }
+    }
+    private var selectedAll: (pid: pid_t, at: Date)?
+    var allSelectedAt: Date? {
+        var at = selectedAll?.pid == pid ? selectedAll?.at : nil
+        if !allMark.isEmpty { at = (try? String(contentsOfFile: allMark, encoding: .utf8)) == "\(pid)" ? (try? FileManager.default.attributesOfItem(atPath: allMark))?[.modificationDate] as? Date : nil }
+        return at.flatMap { Date().timeIntervalSince($0) < 300 ? $0 : nil }
+    }
+    let allMark = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).appendingPathComponent("vd-all-" + overlayId)
+    var shifted = Date.distantPast      // when a key last selected something (shift and an arrow)
     let longText = 100      // letters: with more than that in it, deleting all of it needs the person's yes
     var live: [Item] = []   // the window as last read: labels are found here, so a do needs no look before it
     var liveOf: AXUIElement?, liveFrame = CGRect.zero      // the window it was read from, and where that was
@@ -1229,11 +1245,13 @@ final class Session {
         }
         if !ok || !landed {  // the field did not take it: select what is there and type it key by key
             _ = key("cmd+a"); usleep(60_000); keyboardHere(); how = "keys"
+            if text.isEmpty, (attr(item.el, kAXValueAttribute) as? String) != "" { postKey(51) }      // no letters to put in its place; they have said yes above
             let n = typeKeys(text)
             if n < text.count { return cutShort(n, text) }
+            let nothing = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             var now = ""
             for _ in 0..<8 { usleep(60_000); now = (attr(item.el, kAXValueAttribute) as? String) ?? ""; if now == text { break } }
-            ok = now == text || now.hasSuffix(text) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
+            ok = now == text || (nothing ? now.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : now.hasSuffix(text)) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
             if !ok {
                 log("type", ["element": n, "label": item.label, "chars": text.count, "ok": false, "how": how])
                 return ("typed \(text.count) characters into \"\(item.label)\", but the field now shows \"\(clip(now, 60))\": check it", false)
@@ -1345,25 +1363,39 @@ final class Session {
     }
     /// All of a longer text is about to go: what the person is asked, else nil. Colin, 25 Dec 2026: "Yes, ask first". A word, a sentence, a one-line box
     /// or a short message goes at once, as ever. Where the app doesn't say what is selected, "select all" as the step before is the sign.
-    func wipes(_ canon: String) -> String? {
-        guard canon.hasSuffix("delete") else { return nil }
-        guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return allSelected ? "Delete everything that is selected" : nil }
+    /// Not only the delete keys: Return, the space bar, Tab or a blank typed over all of it leave as little (`blank`).
+    func wipes(_ canon: String, blank: Bool = false) -> String? {
+        guard blank || canon.hasSuffix("delete") else { return nil }
+        let since = allSelectedAt, everything = blank ? nil : "Delete everything that is selected"      // a blank in a list deletes nothing
+        guard let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return since != nil ? everything : nil }
         let el = f as! AXUIElement, role = str(el, kAXRoleAttribute) ?? ""
         if ["AXTextField", "AXComboBox", "AXSearchField"].contains(role) { return nil }
-        guard role == "AXTextArea" else { return allSelected ? "Delete everything that is selected" : nil }
+        // A letter in Mail calls itself a web page. In a browser that is the page they read, and the space bar goes on in it.
+        if blank, role == "AXWebArea", !browserNames.contains(appName.lowercased()) { return since != nil ? "Delete all the text" : nil }
+        guard role == "AXTextArea" else { return since != nil ? everything : nil }
         let many = (attr(el, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue ?? (attr(el, kAXValueAttribute) as? String)?.count
         // Google Docs draws its text itself: the box that has the keyboard there is empty.
-        guard let many, many > 1 else { return allSelected ? "Delete all the text" : nil }
+        guard let many, many > 1 else { return since != nil ? "Delete all the text" : nil }
         guard many > longText else { return nil }
-        var tells = false
-        for i in 0..<(allSelected ? 6 : 1) {      // an app takes a moment to select it all
+        // An app takes a moment to say what is selected now, and a busy one longer than anybody waits: right after "select all" its old answer doesn't count.
+        let fresh = since.map { Date().timeIntervalSince($0) < 2 } ?? false, byShift = Date().timeIntervalSince(shifted) < 2
+        var tells = false, last = -1
+        for i in 0..<(since != nil || byShift ? 6 : 1) {
             if i > 0 { usleep(40_000) }
             guard let v = attr(el, kAXSelectedTextRangeAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { break }
             var r = CFRange(); guard AXValueGetValue(v as! AXValue, .cfRange, &r) else { break }
             tells = true
             if r.length * 100 >= many * 98 { return "Delete all the text" }
+            if !fresh, r.length > 0, r.length == last { break }      // a part of it, and that stays so
+            last = r.length
         }
-        return allSelected && !tells ? "Delete all the text" : nil
+        return since != nil && (fresh || !tells) ? "Delete all the text" : nil
+    }
+    /// Keys that put a blank in the place of what is selected. In a web page Tab goes to the next box.
+    func blankKey(_ canon: String) -> Bool {
+        let parts = canon.split(separator: "+").map(String.init)
+        guard let k = parts.last, ["return", "enter", "space", "tab"].contains(k), parts.dropLast().allSatisfy({ $0 == "shift" || $0 == "option" }) else { return false }
+        return k != "tab" || (parts.count == 1 && !browserNames.contains(appName.lowercased()))
     }
     func key(_ name: String) -> (String, Bool) {
         let k = name.lowercased().replacingOccurrences(of: " ", with: "")
@@ -1378,7 +1410,10 @@ final class Session {
         if !tabClose, let risk = riskyKeys[canon], let why = askOrRefuse("Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
             log("key", ["key": canon, "refused": "risky"]); return (why, false)
         }
-        if riskyKeys[canon] == nil, let all = wipes(canon), let why = askOrRefuse(all, at: nil, label: all) { log("key", ["key": canon, "refused": "everything"]); return (why, false) }
+        let blank = blankKey(canon)
+        var all = riskyKeys[canon] == nil ? wipes(canon, blank: blank) : nil
+        func askAll() -> String? { all.flatMap { askOrRefuse($0, at: nil, label: $0) } }
+        if !blank, let why = askAll() { log("key", ["key": canon, "refused": "everything"]); return (why, false) }
         if ["cmd+o", "cmd+down"].contains(canon), let no = wontOpenChosen() { log("key", ["key": canon, "refused": "runs"]); return (no, false) }
         if ["return", "enter", "space"].contains(k), let f = attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) {
             let el = f as! AXUIElement
@@ -1405,14 +1440,16 @@ final class Session {
             let submits = !sends && k != "space" && role == "AXTextField" && notSearch && browserNames.contains(app)
                 && str(el, kAXSubroleAttribute) != "AXSearchField" && insideWebPage(el) && !formOnlyHarmless(el)
             if (needsPerson(label) && !(isField && forSearching(el))) || sends || submits,
-               let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it"
+               let why = askOrRefuse(sends ? "Press Return in \u{201C}\(clip(label.isEmpty ? "the text box" : label, 40))\u{201D}? It may send it" + (all == nil ? "" : ", or delete all the text")
                                      : submits ? (label.isEmpty ? "Press Return to submit the form" : "Press Return in \u{201C}\(clip(label, 40))\u{201D} to submit the form")
                                      : "Press \(name.capitalized) on \u{201C}\(clip(label, 40))\u{201D}",
                                      at: screenCenter(el), label: label) {
                 log("key", ["key": name, "refused": label])
                 return (why, false)
             }
+            if sends { all = nil }      // that was asked too
         }
+        if blank, let why = askAll() { log("key", ["key": canon, "refused": "everything"]); return (why, false) }
         guard maySend() else { return (keysBlockedReply, false) }
         keyboardHere()
         // Each of these asks for a page anew: also Return after cmd+t, or after a button that only opened the search box (25 Dec 2026).
@@ -1546,9 +1583,11 @@ final class Session {
         if ok { usleep(250_000); live = [] }
         return ok ? ("made a new \(kind)", true) : ("\(appName) didn't take it", false)
     }
+    /// Where macOS doesn't say it (never with the Claude app in front, 26 Dec 2026): the window on top. "Go back." went to the browser behind it.
+    static func inFront() -> pid_t? { frontPid() ?? ownerOnTop() }
     /// The app the person has in front of them, if it is one that may be used and has a window.
     func takeFront() -> Bool {
-        guard let p = frontPid(), targetWindow(pid: p) != nil else { return false }
+        guard let p = Session.inFront(), targetWindow(pid: p) != nil else { return false }
         func take(_ i: Int) -> Bool { if i != current { current = i; items = []; live = [] }; return true }
         if let i = shared.firstIndex(where: { $0.pid == p }) { return take(i) }
         guard let name = NSRunningApplication(processIdentifier: p)?.localizedName, !neverApp(name) else { return false }
@@ -2566,6 +2605,7 @@ final class Session {
         let greyed = (attr(item, kAXEnabledAttribute) as? Bool) == false
         if needsPerson(label) || closeWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil,
            let why = askOrRefuse("Choose \u{201C}\(clip(label, 50))\u{201D}", at: nil, label: label) { log("menu", ["label": label, "refused": true]); return (why, false) }
+        if norm(path.last ?? "") == "clear", let all = wipes("delete"), let why = askOrRefuse(all, at: nil, label: all) { log("menu", ["label": label, "refused": true]); return (why, false) }
         if norm(path.last ?? "").hasPrefix("open") || (str(item, "AXMenuItemCmdChar") == "O" && attr(item, "AXMenuItemCmdModifiers") as? Int == 0), let no = wontOpenChosen() { log("menu", ["label": label, "refused": "runs"]); return (no, false) }
         wake(pid)
         var ok = false
@@ -2850,9 +2890,9 @@ final class Session {
         let app = AXUIElementCreateApplication(pid)
         func inFront() -> Bool {
             if let p = frontPid() { return p == pid }
-            // Only some apps allowed: that question may be refused. Otherwise the app's own word isn't enough (26 Dec 2026: it was wrong, and a window behind another was left there): then the window on top
-            // counts. With the Claude app in front macOS never answers, and every key cost 0.7 s more.
-            return onlySomeApps() && attr(app, kAXFrontmostAttribute) as? Bool == true || Session.ownerOnTop() == pid
+            // Only some apps allowed: that question may be refused. Otherwise the app's own word isn't enough (26 Dec 2026: it was wrong, and a window behind another was left there): its window must be
+            // on top too. Nor is that alone: the app that has the keyboard may have no window. With the Claude app in front macOS never answers, and every key cost 0.7 s more.
+            return attr(app, kAXFrontmostAttribute) as? Bool == true && (onlySomeApps() || Session.ownerOnTop() == pid)
         }
         if inFront() { return true }
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
@@ -2999,6 +3039,9 @@ final class Session {
                 return ("Refused: the box with the keyboard is a password field. The person types passwords themselves.", false)
             }
         }
+        if !text.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let all = wipes("", blank: true), let why = askOrRefuse(all, at: nil, label: all) {
+            log("type", ["where": "focused", "refused": "everything"]); return (why, false)
+        }
         keyboardHere()
         let n = typeKeys(text)
         if n < text.count { return cutShort(n, text) }
@@ -3008,6 +3051,16 @@ final class Session {
         return ("typed \(text.count) characters where the keyboard is", true)
     }
 
+    /// What a step that was done means for "all of it is selected". One that was refused has let go of nothing: they may ask for it again.
+    func selects(_ st: [String: Any]) {
+        if let k = st["key"] as? String, let canon = parseKey(k.lowercased().replacingOccurrences(of: " ", with: ""))?.2 {
+            if canon == "cmd+a" { allSelected = true } else if !["cmd+c", "cmd+b", "cmd+i", "cmd+u", "cmd+s"].contains(canon) { allSelected = false }
+            if canon.contains("shift+"), ["left", "right", "up", "down", "home", "end", "pageup", "pagedown"].contains(canon.split(separator: "+").last.map(String.init) ?? "") { shifted = Date() }
+        } else if let m = (st["menu"] as? String)?.lowercased() {
+            if m.hasSuffix("select all") { allSelected = true } else if !m.hasSuffix("copy") { allSelected = false }
+        } else if st["open"] != nil { if due != nil { allSelected = false } }      // another page; another app keeps what is selected in this one
+        else if ["scroll", "wait", "volume", "window", "copy", "zoom"].allSatisfy({ st[$0] == nil }) { allSelected = false }
+    }
     /// {"press": ["1", "2", "Multiply"]} is the same as three press steps.
     func run(_ given: [[String: Any]], settles: Bool = true) -> (String, Bool) {
         var steps: [[String: Any]] = []
@@ -3045,7 +3098,7 @@ final class Session {
             if let many = st["press"] as? [Any] { steps += many.map { ["press": $0] } } else { steps.append(st) }
         }
         var lines: [String] = []
-        did = 0; asked = false; due = nil; arrived = nil; typedHere = false; typedAt = .distantPast
+        did = 0; asked = false; dropped = false; due = nil; arrived = nil; typedHere = false; typedAt = .distantPast
         var good = true
         var async = false  // key presses and clicks are delivered after we return; pressing a button is not
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
@@ -3071,7 +3124,7 @@ final class Session {
             let onlyWaits = steps[(i + 1)...].allSatisfy { $0["wait"] != nil }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
-            if ["scroll", "wait", "volume"].allSatisfy({ st[$0] == nil }) { listIn = nil; listAt = nil; overAt = nil; if st["key"] == nil { allSelected = false } }      // who presses or writes something looks there now
+            if ["scroll", "wait", "volume"].allSatisfy({ st[$0] == nil }) { listIn = nil; listAt = nil; overAt = nil }      // who presses or writes something looks there now
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
             if st["open"] == nil, st["volume"] == nil, st["wait"] == nil, offLimits() {
                 log("do", ["refused": "off limits"]); r = (offLimitsReply, false)
@@ -3092,7 +3145,6 @@ final class Session {
             else if let k = st["key"] as? String {
                 let before = movesFocus(k) ? focused() : nil
                 r = key(k); pause = max(pause, 40_000); async = true
-                allSelected = r.1 && parseKey(k.lowercased().replacingOccurrences(of: " ", with: ""))?.2 == "cmd+a"
                 if r.1 && movesFocus(k) { focusBeforeKey = before; armed = true }
             }
             else if let c = st["click"] as? [Any], c.count == 2, let x = num(c[0]), let y = num(c[1]) { r = click(x, y); pause = max(pause, 40_000); async = true }
@@ -3102,7 +3154,7 @@ final class Session {
             }
             else if let o = st["open"] as? String { r = open(o, asSaid: st["asSaid"] as? Bool ?? false); pause = max(pause, 400_000); async = true }
             else if let v = st["volume"] { r = volume("\(v)") }
-            else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000); allSelected = r.1 && m.lowercased().hasSuffix("select all") }
+            else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000) }
             else if let w = st["window"] as? String { r = window(w); pause = max(pause, 150_000) }
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
             else if quick, let names = st["tap"] as? [String] { r = tap(names, on: st["on"] as? Bool); async = true }
@@ -3123,6 +3175,7 @@ final class Session {
             }
             else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
             if dropped { dropped = false; log("do", ["refused": "keys blocked"]); r = (keysBlockedReply, false) }
+            if r.1 { selects(st) }
             lines.append("\(i + 1). \(r.0)")
             if !r.1 { good = false; lines.append("Stopped here; the steps after this one were NOT done."); break }
             did += 1
@@ -3592,7 +3645,7 @@ func runHands(_ s: Session) {
             guard let or = m["or"] as? String else { return false }
             // "Go back." and "Close this tab." are not for the browser behind the app they are in: System Settings, a terminal, their passwords.
             // A new tab takes nothing away: said in an app that has none of its own, it is for the browser.
-            if anyApp, !anywhere, let p = frontPid(), targetWindow(pid: p) != nil {
+            if anyApp, !anywhere, let p = Session.inFront(), targetWindow(pid: p) != nil {
                 guard steps.count == 1, steps[0]["key"] as? String == "cmd+t", s.pid == p, s.menuItem("File", ["newtab"]) == nil else { return false }
             }
             return (or.lowercased() == s.appName.lowercased() && s.pid > 0) || s.useApp(or) == nil
