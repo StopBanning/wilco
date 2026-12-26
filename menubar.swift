@@ -249,9 +249,78 @@ func macOSAskingNow() -> Bool {
 func openPaneUnlessAsking(_ pane: String, done: @escaping () -> Bool) {
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if !done() && !macOSAskingNow() { openPrivacyPane(pane) } }
 }
+/// How far macOS lets Wilco reach. Since macOS 27.3 a person can allow only some apps, and AXIsProcessTrusted() says yes to
+/// that too: "every app?" is a question of its own there. Asked again each time, because the answer can change at any moment.
+/// (vd.swift asks the same: each program is built from one file.)
+enum Reach { case everyApp, someApps, nothing }
+/// That question's two words, or nil before 27.3, where there is no such limit. Looked up by name while Wilco runs (Apple:
+/// "Use the constant, not its value"), so Wilco still builds with tools that don't know them yet.
+let everyAppQuestion: [String: Any]? = {
+    func word(_ name: String) -> CFString? {
+        dlsym(UnsafeMutableRawPointer(bitPattern: -2), name)?.assumingMemoryBound(to: CFString?.self).pointee   // -2: RTLD_DEFAULT
+    }
+    guard let key = word("kAXTrustedCheckOptionTargetBundleIdentifier"),
+          let every = word("kAXTrustedCheckTargetAllApplications") else { return nil }
+    return [key as String: every]
+}()
+func reach() -> Reach {
+    guard AXIsProcessTrusted() else { return .nothing }
+    guard let question = everyAppQuestion else { return .everyApp }
+    return AXIsProcessTrustedWithOptions(question as CFDictionary) ? .everyApp : .someApps
+}
+/// Allowed only some apps, and fine with it: setup then counts it as done.
+var keepsSomeApps: Bool {
+    get { defaults.bool(forKey: "keepsSomeApps") }
+    set { defaults.set(newValue, forKey: "keepsSomeApps") }
+}
+/// The page in System Settings: a switch under "Accessibility", the same switch under a new name (27.0 to 27.2), or a list
+/// where a person chooses between every app and only some (27.3 and later).
+enum ControlPage: String {
+    case accessibility = "Accessibility", deviceControl = "Device Control and Data Access", protection = "System & App Protection Override"
+    static let here: ControlPage = {
+        if everyAppQuestion != nil { return .protection }
+        if #available(macOS 27, *) { return .deviceControl }
+        return .accessibility
+    }()
+    /// What setup shows for it, and says aloud: what to press, in the words on the screen. On 27.3 macOS may or may not show
+    /// its own box first, so the steps are right either way, and they show only when it is its turn (`now`): the window
+    /// doesn't scroll, and its own buttons have to stay on a small screen. `other` is a second choice, where there is one.
+    func words(_ reach: Reach, now: Bool) -> (why: String, button: String, spoken: String, other: String?) {
+        guard self == .protection else {
+            return ("So Wilco can press buttons and type for you. In the box that appears, choose Open System Settings, then turn on the switch next to Wilco.",
+                    "Allow", "Next, \(rawValue). In the box that appears, choose Open System Settings. Then turn on the switch next to Wilco.", nil)
+        }
+        if reach == .everyApp { return ("So Wilco can press buttons and type for you.", "Allow", "", nil) }
+        if reach == .someApps {
+            // Then macOS also drops the keys and clicks Wilco sends, even in those apps (seen by others on 27.3, not by us yet).
+            let less = CGPreflightPostEventAccess() ? "" : ", and macOS blocks its keys and clicks even there"
+            if keepsSomeApps { return ("Wilco works only in the apps you chose in System Settings\(less).", "Allow every app", "", "Allow every app") }
+            return ("""
+                Wilco now works only in the apps you chose\(less).
+                To let it work everywhere:
+                1. Press \u{24D8} next to Wilco in the list.
+                2. Turn on Control Your Entire Mac and All Apps.
+                If you don't see that, remove Wilco with \u{2212}, add it again with +, and choose Override System Protections.
+                """, "Allow every app",
+                "Wilco now works only in the apps you chose\(less). To let it work everywhere, press the i button next to Wilco, and turn on Control Your Entire Mac and All Apps. If only these apps is what you want, go back to Wilco and choose Keep only these apps.",
+                "Keep only these apps")
+        }
+        return (now ? """
+            So Wilco can press buttons and type for you.
+            1. If a box appears, choose Open System Settings.
+            2. In the list, press + and pick Wilco.
+            3. Choose Override System Protections, not Choose Apps.
+            4. Press OK on each warning. macOS shows them for every app that gets this permission.
+            5. Choose Allow System & App Protection Override, and enter your password.
+            """ : "So Wilco can press buttons and type for you. This one takes a few steps. They show here when it opens.", "Allow",
+            "Next, System and App Protection Override. If a box appears, choose Open System Settings. In the list, press plus, and pick Wilco. Then choose Override System Protections, not Choose Apps. Press OK on each warning, choose Allow, and enter your password.", nil)
+    }
+}
 func askAccessibility() {
-    _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-    openPaneUnlessAsking("Privacy_Accessibility") { AXIsProcessTrusted() }
+    var ask: [String: Any] = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+    ask.merge(everyAppQuestion ?? [:]) { $1 }          // 27.3 and later: for every app, not only some
+    _ = AXIsProcessTrustedWithOptions(ask as CFDictionary)
+    openPaneUnlessAsking("Privacy_Accessibility") { reach() == .everyApp }
 }
 /// Screen Recording, asked the way that works on macOS 26 and later. CGRequestScreenCaptureAccess alone shows no box and
 /// never puts the app in the list there; a ScreenCaptureKit request makes macOS show its own box, whose "Open System
@@ -273,7 +342,8 @@ func clearStalePermissions() {
     guard defaults.string(forKey: "permStamp") != stamp else { return }
     defaults.set(stamp, forKey: "permStamp")
     var services: [String] = []
-    if !AXIsProcessTrusted() { services.append("Accessibility") }
+    // 27.3 keeps the apps a person chose in a list of their own. Whoever chose only some keeps them.
+    if reach() == .nothing { services += everyAppQuestion == nil ? ["Accessibility"] : ["Accessibility", "AccessibilityPerTarget"] }
     if !CGPreflightScreenCaptureAccess() { services.append("ScreenCapture") }
     for svc in services {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil"); p.arguments = ["reset", svc, bid]
@@ -387,7 +457,7 @@ let settingFlags: [(key: String, env: String)] = [("glow", "VD_GLOW"), ("sounds"
 /// One window, every step on it, each turning green by itself (checked every second), so nobody has to come back to a
 /// menu after each one. Steps that download (Apple's tools, the AI's program) come first so they run while the rest is done.
 final class Setup: ObservableObject {
-    struct Step: Identifiable { let id: String; let title: String; let why: String; let button: String; var done: Bool; var busy = false }
+    struct Step: Identifiable { let id: String; let title: String; let why: String; let button: String; var done: Bool; var busy = false; var other: String? = nil }
     @Published var steps: [Step] = []
     var timer: Timer?
     var signedInTo: String?, lastSignInCheck = Date.distantPast      // which AI's program somebody is signed in to: only its own yes counts
@@ -405,14 +475,63 @@ final class Setup: ObservableObject {
     static let spoken: [String: String] = [
         "move": "First, Wilco needs to be in your Applications folder. Choose Move it.",
         "mic": "Wilco needs your microphone. In the box that appears, choose Allow.",
-        "ax": "Next, Accessibility. In the box that appears, choose Open System Settings. Then turn on the switch next to Wilco.",
         "screen": "Last one: Screen Recording. In the box that appears, choose Open System Settings, and turn on the switch next to Wilco. Then choose Quit and Reopen. Setup carries on by itself.",
         "larynx": "Wilco needs Larynx to hear you on this Mac. Its download page is opening.",
     ]
     /// "Set up everything": macOS asks for each permission on its own, so the walk opens the next one by itself as soon
     /// as the one before turns green. It survives Screen Recording's "Quit & Reopen" (kept in the settings).
     @Published var walking = defaults.bool(forKey: "setupWalking")
-    var waitingOn: String?
+    @Published var waitingOn: String? { didSet { if waitingOn != oldValue { waitingSince = Date() } } }
+    var waitingSince = Date()
+    /// One step in plain words, for the walk: what it is for, what to press, and what to do when nothing came up. A person who has never seen this must know the next click (Colin, 25 Dec 2026: "I can't imagine how a new user would feel").
+    struct Guide { let title: String, todo: [String], stuck: String, button: String; var note = "" }
+    var guide: Guide? {
+        guard walking else { return nil }
+        func step(_ id: String) -> Step? { steps.first { $0.id == id } }
+        // Apple's box comes at once, beside the first step, and waits for a person: without a word about it here it was a riddle.
+        let apple = step("tools")?.done == false ? "Apple also asks to install its command line tools. Click **Install** in that box, then **Agree**. It downloads while you go on." : ""
+        switch waitingOn {
+        case "move": return Guide(title: "Move Wilco to your Applications folder", todo: ["Click **Move it**. Wilco opens again by itself."], stuck: "", button: "Move it")
+        case "mic":
+            if AVCaptureDevice.authorizationStatus(for: .audio) != .notDetermined {      // they said no once: macOS doesn't ask again
+                return Guide(title: "Let Wilco hear you", todo: ["In System Settings, turn on the switch next to **Wilco**."], stuck: "Don't see System Settings?", button: "Open System Settings", note: apple)
+            }
+            return Guide(title: "Let Wilco hear you", todo: ["Click **Allow** in the little box that pops up."], stuck: "No box?", button: "Ask again", note: apple)
+        case "ax":
+            if reach() == .someApps {
+                return Guide(title: "Wilco only works in the apps you chose", todo: ["To let it work everywhere: in System Settings, click the **\u{24D8}** next to **Wilco**.", "Turn on **Control Your Entire Mac and All Apps**."],
+                             stuck: "Don't see System Settings?", button: "Open System Settings", note: "Don't see that switch? Take Wilco out of the list with **\u{2212}**, add it again with **+**, and choose **Override System Protections**.")
+            }
+            return ControlPage.here == .protection
+                ? Guide(title: "Let Wilco click and type for you", todo: ["If a box pops up, click **Open System Settings**.", "Click the **+** under the list, then **Wilco** in the little menu.", "Choose **Override System Protections**, not Choose Apps.", "Click **OK** on each warning.", "Choose **Allow System & App Protection Override**, and type your Mac password."], stuck: "Don't see System Settings?", button: "Open System Settings", note: apple)
+                : Guide(title: "Let Wilco click and type for you", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**."], stuck: "No box?", button: "Open System Settings", note: apple)
+        case "screen": return Guide(title: "Let Wilco see the window it works in", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**.", "Click **Quit & Reopen**. Wilco comes back here by itself."], stuck: "No box?", button: "Open System Settings", note: apple)
+        case "signin":
+            if no != nil, let st = step("signin") { return Guide(title: st.title, todo: [st.why], stuck: "", button: st.button, note: apple) }      // Google's reason, and its page
+            return Guide(title: "Sign in to \(brain.account)", todo: ["Your browser opens. Sign in there.", "Then come back to this window."], stuck: "No browser?", button: "Sign in", note: apple)
+        case "larynx": return Guide(title: "Get Larynx, so Wilco can hear you", todo: ["Its download page opens. Download it and open it once.", "Then come back to this window."], stuck: "No page?", button: "Get Larynx", note: apple)
+        default:      // nothing is open: a download is left. "Nothing to do" may only stand there when that is true.
+            if let st = step("program"), !st.done, !st.busy { return Guide(title: "\(st.title) isn't there yet", todo: ["Check your internet connection, then click **Try again**."], stuck: "", button: "Try again", note: apple) }
+            if step("program")?.done != false, !apple.isEmpty { return Guide(title: "Install Apple's command line tools", todo: ["Click **Install** in the box from Apple, then **Agree**.", "Let it download. That takes a few minutes."], stuck: "No box?", button: "Ask again") }
+            return nil
+        }
+    }
+    /// The way on when nothing came up: straight to the page, not once more the question macOS may have swallowed.
+    func unstick() {
+        switch waitingOn {
+        case "ax": openPane("Privacy_Accessibility")
+        case "screen": openPane("Privacy_ScreenCapture")
+        case let id?: act(id)
+        case nil: act(steps.first { $0.id == "program" }?.done == false ? "program" : "tools")
+        }
+    }
+    /// Beside the turning wheel, while no step is up.
+    var waits: String {
+        steps.contains { $0.id == "tools" && !$0.done } ? "This goes on by itself. But Apple also asks to install its command line tools: click **Install** in that box, then **Agree**." : "Nothing to do right now. This goes on by itself."
+    }
+    func stopWalking() { walking = false; defaults.set(false, forKey: "setupWalking"); waitingOn = nil }
+    var opened: String?          // the step that was opened last, by the walk or with its own button
+    var lastReach: Reach?
     var onAllDone: (() -> Void)?
     init() { refresh(); timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() } }
     func setUpEverything() {
@@ -435,14 +554,14 @@ final class Setup: ObservableObject {
             guard let st = steps.first(where: { $0.id == id }), !st.done else { return false }
             return id != "signin" || installed
         }) else { waitingOn = nil; return }
-        waitingOn = next
-        var line = Setup.spoken[next]
+        waitingOn = next; opened = next
+        var line = next == "ax" ? ControlPage.here.words(reach(), now: true).spoken : Setup.spoken[next]
         if next == "signin", let no {             // Google's reason in place of the usual words: said after it they would cut it off
             line = no.why.replacingOccurrences(of: "Choose Open the page.", with: "Its page opens now."); toldNo = no.why
         } else if next == "signin" {
             line = "Now sign in to \(brain.account). Your browser opens. Sign in there, then come back."
         }
-        if let line, !listening() { speakAloud(line) }
+        if let line, !line.isEmpty, !listening() { speakAloud(line) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.walking, self.waitingOn == next else { return }
             NSApp.activate(ignoringOtherApps: true)
@@ -494,12 +613,33 @@ final class Setup: ObservableObject {
             s.append(Step(id: "larynx", title: "Larynx", why: "Free; turns your speech into words on this Mac (macOS 26 has this built in).", button: "Get Larynx", done: larynxPath() != nil))
         }
         s.append(Step(id: "mic", title: "Microphone", why: "So Wilco can hear you. What you say is turned into words on this Mac.", button: "Allow", done: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized))
-        s.append(Step(id: "ax", title: "Accessibility", why: "So Wilco can press buttons and type for you. In the box that appears, choose Open System Settings, then turn on the switch next to Wilco.", button: "Allow", done: AXIsProcessTrusted()))
+        let far = reach(), words = ControlPage.here.words(far, now: opened == "ax")
+        s.append(Step(id: "ax", title: ControlPage.here.rawValue, why: words.why, button: words.button,
+                      done: far == .everyApp || (far == .someApps && keepsSomeApps), other: words.other))
         s.append(Step(id: "screen", title: "Screen Recording", why: "So Wilco can see the window it is working in, and nothing else. In the box that appears, choose Open System Settings and turn on the switch next to Wilco. Then choose Quit & Reopen: setup carries on by itself.", button: "Allow", done: CGPreflightScreenCaptureAccess()))
         steps = s
+        // They chose only some apps while setup waited for this: say what that means, once. Nothing else happens by itself,
+        // because they are still in System Settings.
+        if walking, waitingOn == "ax", far == .someApps, lastReach == .nothing, !keepsSomeApps, !listening() { speakAloud(words.spoken) }
+        lastReach = far
         advance()
     }
+    /// The second button of that step: only these apps are fine, or after all every app.
+    func keepSomeApps(_ yes: Bool) {
+        keepsSomeApps = yes
+        if !yes { act("ax") }
+        refresh()
+    }
+    /// The line at the bottom of the window.
+    var foot: String {
+        if allDone {
+            return "All set. Wilco may use \(reach() == .someApps ? "the apps you chose in System Settings" : "any app") except terminals and password managers, and asks before it buys, sends or deletes."
+        }
+        guard walking else { return "One button does it all: each step opens by itself, one after another. Or press a step's own button." }
+        return "One step at a time."
+    }
     func act(_ id: String) {
+        opened = id
         switch id {
         case "move": moveToApplications()
         case "tools":
@@ -598,20 +738,19 @@ struct SetupView: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Set up Wilco").font(.title2.bold())
-                    Text("A few minutes, once. Each step turns green by itself.").foregroundStyle(.secondary)
+                    Text(setup.walking ? "A few minutes, once." : "A few minutes, once. Each step turns green by itself.").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Toggle("Read steps aloud", isOn: Binding(get: { speakSetup }, set: { speakSetup = $0; if !$0 { setupSpeech?.terminate() } }))
                     .toggleStyle(.switch).controlSize(.small).font(.callout)
             }
+            if !setup.walking {      // while it goes step by step only the step that is up is there
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "hand.raised").foregroundStyle(.secondary).padding(.top, 2)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Can't use a mouse or trackpad yet? macOS asks for a few clicks here, before Wilco can help. Someone can click them for you, or Apple's Voice Control can: say \"Click\" and the button's name.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("Open Voice Control") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?VoiceControl")!)
-                    }.buttonStyle(.link).font(.callout)
+                    voiceControl
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -626,28 +765,64 @@ struct SetupView: View {
                 }
                 AboutAI(brain: setup.brain).font(.callout)
             }
+            }
+            if let g = setup.guide { guided(g) } else if setup.walking { waitingForDownloads } else {
             ViewThatFits(in: .vertical) {
                 list
                 ScrollViewReader { to in ScrollView { list }.onChange(of: setup.waitingOn) { _, step in withAnimation { to.scrollTo(step, anchor: .center) } } }
             }
+            }
             Divider()
             HStack {
-                Text(setup.allDone ? "All set. Wilco may use any app except terminals and password managers, and asks before it buys, sends or deletes."
-                     : setup.walking ? "Each step opens by itself when the one before is done. Turn Wilco on in each list that opens."
-                     : "One button does it all: each step opens by itself, one after another. Or press a step's own button.")
+                Text(setup.foot)
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if setup.allDone {
                     Button("Start Wilco") { start() }.keyboardShortcut(.defaultAction).controlSize(.large)
                 } else {
-                    Button(setup.walking ? "Setting up…" : "Set up everything") { setup.setUpEverything() }
-                        .keyboardShortcut(.defaultAction).controlSize(.large).disabled(setup.walking)
+                    if setup.walking { voiceControl; Button("Show all steps") { setup.stopWalking() }.controlSize(.large) }
+                    else { Button("Set up everything") { setup.setUpEverything() }.keyboardShortcut(.defaultAction).controlSize(.large) }
                 }
             }
         }
         .padding(22)
         .frame(width: 640)
         .frame(maxHeight: tallest)
+    }
+    var voiceControl: some View {
+        Button(setup.walking ? "Can't click? Open Voice Control" : "Open Voice Control") {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?VoiceControl")!)
+        }.buttonStyle(.link).font(.callout)
+    }
+    /// The walk: only the step that is up, large, and what to press.
+    func guided(_ g: Setup.Guide) -> some View {
+        let at = setup.steps.filter(\.done).count + 1      // in the order they are done, which isn't the list's
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 6) {
+                Text("Step \(at) of \(setup.steps.count)").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(1...setup.steps.count, id: \.self) { n in Circle().fill(n < at ? Color.green : n == at ? Color.accentColor : Color.secondary.opacity(0.25)).frame(width: 8, height: 8) }
+            }.accessibilityElement(children: .combine)
+            Text(g.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(g.todo.enumerated()), id: \.offset) { i, t in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    if g.todo.count > 1 { Text("\(i + 1)").font(.title3.bold()).foregroundStyle(Color.accentColor).frame(width: 18) }
+                    Text(LocalizedStringKey(t)).font(.title3).fixedSize(horizontal: false, vertical: true)
+                }.accessibilityElement(children: .combine)
+            }
+            Text("Wilco goes on by itself when that's done.").foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                if !g.stuck.isEmpty { Text(g.stuck).foregroundStyle(.secondary) }
+                Button(g.button) { setup.unstick() }.controlSize(.large)
+                if setup.waitingOn == "ax", let other = setup.steps.first(where: { $0.id == "ax" })?.other { Button(other) { setup.keepSomeApps(!keepsSomeApps) }.controlSize(.large) }
+            }
+            if !g.note.isEmpty { Text(LocalizedStringKey(g.note)).font(.callout).fixedSize(horizontal: false, vertical: true) }
+        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
+    }
+    var waitingForDownloads: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Downloading what Wilco needs").font(.title.bold())
+            HStack(alignment: .firstTextBaseline, spacing: 10) { ProgressView().controlSize(.small); Text(LocalizedStringKey(setup.waits)).font(.title3).fixedSize(horizontal: false, vertical: true) }
+        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
     }
     /// The steps. On a screen too small for all of them they scroll, to the one that is up by themselves, and the button that
     /// starts it all stays in sight.
@@ -670,9 +845,20 @@ struct SetupView: View {
                     else { Button(st.button) { setup.act(st.id) }.controlSize(.large) }
                 }
                 .accessibilityElement(children: .combine)
+                // On its own line, and not part of the row above, so that a voice can name it ("Click Keep only these apps").
+                if let other = st.other { Button(other) { setup.keepSomeApps(!keepsSomeApps) }.padding(.leading, 38) }
             }
         }
     }
+}
+
+/// As high as what is in it. Left to itself it opened at the least height the steps can scroll in, and none of them showed
+/// (0.2.0 to 0.2.2, found 25 Dec 2026).
+func setUpWindow(_ m: Setup, done: @escaping () -> Void) -> NSWindow {
+    let c = NSHostingController(rootView: SetupView(setup: m, start: done)); c.sizingOptions = [.preferredContentSize]
+    let w = NSWindow(contentViewController: c)
+    w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
+    return w
 }
 
 // ---------------------------------------------------------------- the Settings window
@@ -1285,8 +1471,8 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else { self.openSettings("Privacy_Microphone") }
             })
         }
-        if !AXIsProcessTrusted() {
-            out.append(Need(what: "Accessibility", fix: "so Wilco can press buttons and type in the apps you choose") { askAccessibility() })
+        if reach() == .nothing {       // with only some apps it listens, and says so when one is off limits
+            out.append(Need(what: ControlPage.here.rawValue, fix: "so Wilco can press buttons and type in the apps you choose") { askAccessibility() })
         }
         if !CGPreflightScreenCaptureAccess() {
             out.append(Need(what: "Screen Recording", fix: "so Wilco can see the windows of the apps you choose (and nothing else)") { askScreenRecording() })
@@ -1328,9 +1514,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.onAllDone = { [weak self] in self?.setUpDone() }
             m.listening = { [weak self] in self?.runner.running ?? false }
             m.seen = { [weak self] in self?.setupWindow?.isVisible ?? false }
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(setup: m) { [weak self] in self?.setUpDone() }))
-            w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
-            setupWindow = w
+            setupWindow = setUpWindow(m) { [weak self] in self?.setUpDone() }
         } else if !(setupModel?.seen() ?? true) { setupModel?.openAgain() } else { setupModel?.refresh() }
         setupModel?.byHand = Date()
         NSApp.activate(ignoringOtherApps: true)
@@ -1611,7 +1795,7 @@ if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("
     print("translocated: \(translocated ? "yes" : "no")")
     print("python: \(pythonReady() ? "ready" : "missing")")
     print("microphone: \(["not asked", "restricted", "denied", "allowed"][AVCaptureDevice.authorizationStatus(for: .audio).rawValue])")
-    print("accessibility: \(AXIsProcessTrusted() ? "allowed" : "not allowed")")
+    print("accessibility: \([Reach.everyApp: "allowed", .someApps: "only some apps", .nothing: "not allowed"][reach()]!)")
     print("screen recording: \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")")
     print("apps: \(chosenApps.joined(separator: ", "))")
     print("good voices: \(goodVoices().joined(separator: ", "))")
