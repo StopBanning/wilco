@@ -3169,9 +3169,9 @@ def run_own_click(label, text):
     try:
         r = subprocess.run([vd, "own-click"] + VD_ARGS + ["--label", label] + HANDS_LOG,
                            capture_output=True, text=True, timeout=20, env=OVERLAY_ENV)
-        ok, said = r.returncode == 0, r.stdout.strip()[-200:]
+        ok, said, closed = r.returncode == 0, r.stdout.strip()[-200:], r.returncode == 4
     except (subprocess.SubprocessError, OSError) as e:
-        ok, said = False, repr(e)[:200]
+        ok, said, closed = False, repr(e)[:200], False
     log(event="own_click", text=text, ok=ok, said=said, ms=round((time.time() - t0) * 1000))
     if ok:
         done_without_ai(f'the person ticked the box "{label}" themselves, by saying "{text}"; carry on from there')
@@ -3180,8 +3180,9 @@ def run_own_click(label, text):
         pill(state="ready", status="Clicked it")
     else:
         out("  ", said)
-        speak("I couldn't find that box. Say the words on it, like: click I am human.")
-        pill(state="ready", status="Box not found")
+        # 4: macOS doesn't let Wilco click there (27.3 and later, only some apps allowed), and vd says so in words for the person.
+        speak(said if closed else "I couldn't find that box. Say the words on it, like: click I am human.")
+        pill(state="ready", status="Not allowed by macOS" if closed else "Box not found")
 
 def done_without_ai(what):
     """For the AI, with the next request. Thirty times "Scroll down." is one line of it, and only the last few things count."""
