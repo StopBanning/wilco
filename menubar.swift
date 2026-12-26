@@ -484,32 +484,50 @@ final class Setup: ObservableObject {
     @Published var waitingOn: String? { didSet { if waitingOn != oldValue { waitingSince = Date() } } }
     var waitingSince = Date()
     /// One step in plain words, for the walk: what it is for, what to press, and what to do when nothing came up. A person who has never seen this must know the next click (Colin, 25 Dec 2026: "I can't imagine how a new user would feel").
-    struct Guide { let title: String, todo: [String], stuck: String, button: String }
+    struct Guide { let title: String, todo: [String], stuck: String, button: String; var note = "" }
     var guide: Guide? {
-        guard walking, let id = waitingOn else { return nil }
-        switch id {
+        guard walking else { return nil }
+        func step(_ id: String) -> Step? { steps.first { $0.id == id } }
+        // Apple's box comes at once, beside the first step, and waits for a person: without a word about it here it was a riddle.
+        let apple = step("tools")?.done == false ? "Apple also asks to install its command line tools. Click **Install** in that box, then **Agree**. It downloads while you go on." : ""
+        switch waitingOn {
         case "move": return Guide(title: "Move Wilco to your Applications folder", todo: ["Click **Move it**. Wilco opens again by itself."], stuck: "", button: "Move it")
-        case "mic": return Guide(title: "Let Wilco hear you", todo: ["Click **Allow** in the little box that pops up."], stuck: "No box?", button: "Open the microphone settings")
+        case "mic":
+            if AVCaptureDevice.authorizationStatus(for: .audio) != .notDetermined {      // they said no once: macOS doesn't ask again
+                return Guide(title: "Let Wilco hear you", todo: ["In System Settings, turn on the switch next to **Wilco**."], stuck: "Don't see System Settings?", button: "Open System Settings", note: apple)
+            }
+            return Guide(title: "Let Wilco hear you", todo: ["Click **Allow** in the little box that pops up."], stuck: "No box?", button: "Ask again", note: apple)
         case "ax":
-            if reach() == .someApps { return Guide(title: "Almost: let Wilco work in every app", todo: ["In System Settings, click the **\u{24D8}** next to **Wilco**.", "Turn on **Control Your Entire Mac and All Apps**."], stuck: "Don't see System Settings?", button: "Open System Settings") }
+            if reach() == .someApps {
+                return Guide(title: "Wilco only works in the apps you chose", todo: ["To let it work everywhere: in System Settings, click the **\u{24D8}** next to **Wilco**.", "Turn on **Control Your Entire Mac and All Apps**."],
+                             stuck: "Don't see System Settings?", button: "Open System Settings", note: "Don't see that switch? Take Wilco out of the list with **\u{2212}**, add it again with **+**, and choose **Override System Protections**.")
+            }
             return ControlPage.here == .protection
-                ? Guide(title: "Let Wilco click and type for you", todo: ["In System Settings, click the **+** under the list.", "Click **Wilco** in the little menu.", "Choose **Override System Protections**, not Choose Apps.", "Click OK on the warnings, and type your Mac password."], stuck: "Don't see System Settings?", button: "Open System Settings")
-                : Guide(title: "Let Wilco click and type for you", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**."], stuck: "No box?", button: "Open System Settings")
-        case "screen": return Guide(title: "Let Wilco see the window it works in", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**.", "Click **Quit & Reopen**. Wilco comes back here by itself."], stuck: "No box?", button: "Open System Settings")
-        case "signin": return Guide(title: "Sign in to \(brain.account)", todo: ["Your browser opens. Sign in there.", "Then come back to this window."], stuck: "No browser?", button: "Sign in")
-        case "larynx": return Guide(title: "Get Larynx, so Wilco can hear you", todo: ["Its download page opens. Download it and open it once.", "Then come back to this window."], stuck: "No page?", button: "Get Larynx")
-        default: return nil
+                ? Guide(title: "Let Wilco click and type for you", todo: ["If a box pops up, click **Open System Settings**.", "Click the **+** under the list, then **Wilco** in the little menu.", "Choose **Override System Protections**, not Choose Apps.", "Click **OK** on each warning.", "Choose **Allow System & App Protection Override**, and type your Mac password."], stuck: "Don't see System Settings?", button: "Open System Settings", note: apple)
+                : Guide(title: "Let Wilco click and type for you", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**."], stuck: "No box?", button: "Open System Settings", note: apple)
+        case "screen": return Guide(title: "Let Wilco see the window it works in", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**.", "Click **Quit & Reopen**. Wilco comes back here by itself."], stuck: "No box?", button: "Open System Settings", note: apple)
+        case "signin":
+            if no != nil, let st = step("signin") { return Guide(title: st.title, todo: [st.why], stuck: "", button: st.button, note: apple) }      // Google's reason, and its page
+            return Guide(title: "Sign in to \(brain.account)", todo: ["Your browser opens. Sign in there.", "Then come back to this window."], stuck: "No browser?", button: "Sign in", note: apple)
+        case "larynx": return Guide(title: "Get Larynx, so Wilco can hear you", todo: ["Its download page opens. Download it and open it once.", "Then come back to this window."], stuck: "No page?", button: "Get Larynx", note: apple)
+        default:      // nothing is open: a download is left. "Nothing to do" may only stand there when that is true.
+            if let st = step("program"), !st.done, !st.busy { return Guide(title: "\(st.title) isn't there yet", todo: ["Check your internet connection, then click **Try again**."], stuck: "", button: "Try again", note: apple) }
+            if step("program")?.done != false, !apple.isEmpty { return Guide(title: "Install Apple's command line tools", todo: ["Click **Install** in the box from Apple, then **Agree**.", "Let it download. That takes a few minutes."], stuck: "No box?", button: "Ask again") }
+            return nil
         }
     }
     /// The way on when nothing came up: straight to the page, not once more the question macOS may have swallowed.
     func unstick() {
         switch waitingOn {
-        case "mic": if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { act("mic") }; openPane("Privacy_Microphone")
         case "ax": openPane("Privacy_Accessibility")
         case "screen": openPane("Privacy_ScreenCapture")
         case let id?: act(id)
-        case nil: break
+        case nil: act(steps.first { $0.id == "program" }?.done == false ? "program" : "tools")
         }
+    }
+    /// Beside the turning wheel, while no step is up.
+    var waits: String {
+        steps.contains { $0.id == "tools" && !$0.done } ? "This goes on by itself. But Apple also asks to install its command line tools: click **Install** in that box, then **Agree**." : "Nothing to do right now. This goes on by itself."
     }
     func stopWalking() { walking = false; defaults.set(false, forKey: "setupWalking"); waitingOn = nil }
     var opened: String?          // the step that was opened last, by the walk or with its own button
@@ -791,18 +809,19 @@ struct SetupView: View {
                     Text(LocalizedStringKey(t)).font(.title3).fixedSize(horizontal: false, vertical: true)
                 }.accessibilityElement(children: .combine)
             }
-            Text("This turns green and goes on by itself.").foregroundStyle(.secondary)
+            Text("Wilco goes on by itself when that's done.").foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 if !g.stuck.isEmpty { Text(g.stuck).foregroundStyle(.secondary) }
                 Button(g.button) { setup.unstick() }.controlSize(.large)
                 if setup.waitingOn == "ax", let other = setup.steps.first(where: { $0.id == "ax" })?.other { Button(other) { setup.keepSomeApps(!keepsSomeApps) }.controlSize(.large) }
             }
+            if !g.note.isEmpty { Text(LocalizedStringKey(g.note)).font(.callout).fixedSize(horizontal: false, vertical: true) }
         }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
     }
     var waitingForDownloads: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Downloading what Wilco needs").font(.title.bold())
-            HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Nothing to do right now. This goes on by itself.").font(.title3) }
+            HStack(alignment: .firstTextBaseline, spacing: 10) { ProgressView().controlSize(.small); Text(LocalizedStringKey(setup.waits)).font(.title3).fixedSize(horizontal: false, vertical: true) }
         }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
     }
     /// The steps. On a screen too small for all of them they scroll, to the one that is up by themselves, and the button that
