@@ -2101,7 +2101,8 @@ final class Session {
         guard let showing = inView(page, frame) else { return nil }      // of a box in the page Safari doesn't tell it
         let see = Set(showing.map { Ref(el: $0) })
         guard see.contains(Ref(el: start)) else { return nil }
-        let before = ask(part, most: 2000, from: start, back: true), all = Array(before.reversed()) + [start] + ask(part, most: 2000, from: start), shows = all.map { see.contains(Ref(el: $0)) }
+        let before = ask(part, most: 2000, from: start, back: true), all = Array(before.reversed()) + [start] + ask(part, most: 2000, from: start)
+        var shows = all.map { see.contains(Ref(el: $0)) }
         /// Past what is out of sight only because it lies further to the side, level with what shows (the rest of a row in a wide table; nothing right before it stands in that column), or is only an empty box: the next thing that shows.
         func past(_ i: Int, _ step: Int) -> Int? {
             var j = i, k = i - step
@@ -2126,7 +2127,21 @@ final class Session {
         var lo = before.count, hi = lo + 1
         while lo > 0 { if shows[lo - 1] { lo -= 1 } else if let j = past(lo - 1, -1) { lo = j } else { break } }
         while hi < all.count { if shows[hi] { hi += 1 } else if let j = past(hi, 1) { hi = j + 1 } else { break } }
-        let seen: [Leaf] = (lo..<hi).compactMap { i in shows[i] ? leaf(all[i]).map { (at: i, f: $0) } : nil }
+        var seen: [Leaf] = (lo..<hi).compactMap { i in shows[i] ? leaf(all[i]).map { (at: i, f: $0) } : nil }
+        // Safari's engine also counts a line as in view that only touches the list's edge from outside (measured 26 Dec 2026: it was taken for the last line they saw, and went by). What isn't to be found at its own place, at either end, hasn't been seen yet.
+        if attr(page, "ChromeAXNodeId") == nil {
+            for back in [false, true] {
+                var off = 0
+                while off < min(12, seen.count - 1) {
+                    let l = back ? seen[off] : seen[seen.count - 1 - off]
+                    if l.at == before.count || showsAt(all[l.at], l.f, down: !back) != nil { break }
+                    off += 1
+                }
+                guard off > 0, off < 12, off < seen.count else { continue }      // so many: something else lies over them
+                for l in back ? seen.prefix(off) : seen.suffix(off) { shows[l.at] = false }
+                if back { seen.removeFirst(off); lo = seen[0].at } else { seen.removeLast(off); hi = seen[seen.count - 1].at + 1 }
+            }
+        }
         return seen.isEmpty ? nil : Piece(page: page, see: see, all: all, shows: shows, part: lo..<hi, seen: seen, around: around, start: before.count, line: line)
     }
     /// It stands beside this, not above or below it. (Chrome says of what lies out of sight to the side that it is a strip of a point at that edge, as high as it is.)
@@ -2431,7 +2446,9 @@ final class Session {
         return box
     }
     /// Safari tells a line in full, also where the edge of its list cuts it off, and there is no box around such a list. So: how far up or down does that line itself lie there? (7 questions, 2 ms.)
-    func showsTo(_ e: AXUIElement, _ f: CGRect, down: Bool) -> CGFloat {
+    func showsTo(_ e: AXUIElement, _ f: CGRect, down: Bool) -> CGFloat { showsAt(e, f, down: down) ?? (down ? f.maxY : f.minY) }
+    /// The same; nil: at none of its places it is what lies there.
+    func showsAt(_ e: AXUIElement, _ f: CGRect, down: Bool) -> CGFloat? {
         let around = attr(e, kAXParentAttribute).map { $0 as! AXUIElement }.flatMap { str($0, kAXRoleAttribute) == "AXWebArea" ? nil : $0 }
         func there(_ y: CGFloat) -> Bool {      // that line, or what else stands in its row (the name of who wrote it)
             var x = lies(at: CGPoint(x: f.minX + min(4, f.width / 2), y: y))
@@ -2443,7 +2460,8 @@ final class Session {
             return false
         }
         var no = down ? f.maxY - 2 : f.minY + 2; let part = f.intersection(frame)      // of a long text the beginning may be out of sight as well
-        guard f.height > 8, !there(no), var yes = [down ? f.minY + 2 : f.maxY - 2, part.midY, part.midY + part.height / 4, part.midY - part.height / 4].first(where: there) else { return down ? f.maxY : f.minY }
+        guard f.height > 8, !there(no) else { return down ? f.maxY : f.minY }
+        guard var yes = [down ? f.minY + 2 : f.maxY - 2, part.midY, part.midY + part.height / 4, part.midY - part.height / 4].first(where: there) else { return nil }
         while abs(no - yes) > 3 { let m = (yes + no) / 2; if there(m) { yes = m } else { no = m } }
         return yes
     }
