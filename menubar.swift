@@ -1740,14 +1740,13 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
                                     "theme": "glass", "textScale": "1", "stopKey": ""]
     UserDefaults.standard.setVolatileDomain(asItComes, forName: UserDefaults.argumentDomain)
     let setup = Setup(); setup.timer?.invalidate()
-    // A first run part of the way through: Apple's tools and the microphone done, Claude Code installing.
+    // A first run part of the way through: only Screen Recording and signing in are left.
     for (k, st) in setup.steps.enumerated() {
-        setup.steps[k].done = ["tools", "mic"].contains(st.id)
-        setup.steps[k].busy = st.id == "program"
+        setup.steps[k].done = !["screen", "signin"].contains(st.id)
         if st.id == "move" { setup.steps[k].done = true }
     }
     setup.steps.removeAll { $0.id == "move" || $0.id == "larynx" }
-    setup.walking = true
+    setup.walking = true; setup.waitingOn = "screen"
     for dark in [false, true] {
         shoot(SetupView(setup: setup) {}, title: "Wilco", dark: dark, file: "setup-\(dark ? "dark" : "light").png")
         shoot(SettingsView(voices: goodVoices(), own: OwnCommands(), catcher: KeyCatcher()) {}.frame(height: 540, alignment: .top).clipped(), title: "Wilco Settings", dark: dark, file: "settings-\(dark ? "dark" : "light").png")

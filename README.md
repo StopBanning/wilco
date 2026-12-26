@@ -97,26 +97,22 @@ account. See [Pick your AI](#pick-your-ai).
    ... is free of malware"). That is expected: press **Done** (not Move to Trash). Then open **System Settings >
    Privacy & Security**, scroll down to Security, choose **Open Anyway** next to Wilco, and confirm. You only do this
    once. If you would rather build it yourself, see [From the source](#from-the-source).
-4. The setup window lists everything Wilco needs. At the top, pick the AI that does the thinking; if you aren't sure,
-   leave it as it is. Press **Set up everything**: each step opens by itself as soon as the one before is done, is read
-   aloud, and turns green. For each permission macOS shows its own box: choose
-   **Open System Settings** and turn on the switch next to Wilco (for Screen Recording, then choose **Quit & Reopen**;
-   setup carries on by itself). When they are all green, Wilco starts.
+4. The setup window opens. At the top, pick the AI that does the thinking; if you aren't sure, leave it as it is. Then
+   press **Set up everything**. It shows you one step at a time, says what to click, reads it aloud, and goes on by
+   itself when that's done. When the last step is done, Wilco starts.
 
    Can't use a mouse or trackpad yet? These few switches are the only clicks. Someone can press them for you, or
    Apple's Voice Control can ("Click Open System Settings").
 
-   **On macOS 27.3 or later**, the step for Accessibility looks different from what setup says. macOS calls the page
-   **System & App Protection Override**. Press **+**, pick Wilco, then choose **Override System Protections** (Apple's
-   page calls it Bypass System Protections), not **Choose Apps**: with Choose Apps, Wilco can't work in any other
-   app, and macOS may block its typing even in the ones you pick, while its setup still says everything is fine. Press
-   **OK** on each warning, choose **Allow System & App Protection Override**, and enter your password. These steps come
-   from [Apple's page](https://support.apple.com/en-us/149699) and other developers; we haven't tried them on 27.3
-   ourselves yet. If you gave Wilco this permission before you updated macOS, it stays.
+   **On macOS 27.3 or later**, letting Wilco click and type takes a few more clicks, and setup walks you through them. The
+   one to watch: choose **Override System Protections**, not **Choose Apps**. With Choose Apps, Wilco can only work in the
+   apps you pick, and macOS may block its typing even there. We've opened that page on macOS 27.3.1 ourselves, but not
+   gone through every screen of it; the rest of the steps come from [Apple's page](https://support.apple.com/en-us/149699)
+   and other developers. If you gave Wilco this permission before you updated macOS, it stays.
 
 <p align="center"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/images/setup-dark.png">
-<img src="docs/images/setup-light.png" alt="The Set up Wilco window: which AI does the thinking (Claude or Gemini), then Apple's command line tools, that company's program, signing in, Microphone, Accessibility and Screen Recording, each turning green when done" width="560">
+<img src="docs/images/setup-light.png" alt="The Set up Wilco window at step 5 of 6, Let Wilco see the window it works in: click Open System Settings in the box that pops up, turn on the switch next to Wilco, click Quit & Reopen" width="560">
 </picture></p>
 
 Wilco then lives in the menu bar. Its menu starts, pauses and stops listening. **Start listening when Wilco opens**, in
