@@ -2850,8 +2850,9 @@ final class Session {
         let app = AXUIElementCreateApplication(pid)
         func inFront() -> Bool {
             if let p = frontPid() { return p == pid }
-            // Only some apps allowed: that question may be refused. Otherwise no answer means no answer (26 Dec 2026: the app's own word was taken for it, it was wrong, and a window behind another was left there).
-            return onlySomeApps() && attr(app, kAXFrontmostAttribute) as? Bool == true
+            // Only some apps allowed: that question may be refused. Otherwise the app's own word isn't enough (26 Dec 2026: it was wrong, and a window behind another was left there): then the window on top
+            // counts. With the Claude app in front macOS never answers, and every key cost 0.7 s more.
+            return onlySomeApps() && attr(app, kAXFrontmostAttribute) as? Bool == true || Session.ownerOnTop() == pid
         }
         if inFront() { return true }
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
@@ -2888,18 +2889,19 @@ final class Session {
     func covered(_ what: String) -> String {
         floating.isEmpty ? "another window is on top of \(what) and \(appName) could not be brought forward" : "another window is on top of \(what): one of \(floating), which stays in front of all others"
     }
+    /// Whose normal window lies on top: there, or of all that can be seen.
+    static func ownerOnTop(_ at: CGPoint? = nil) -> pid_t? {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in list where (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 {
+            guard let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b) else { continue }
+            if at.map({ r.contains($0) }) ?? (r.width > 60 && r.height > 60 && (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue != 0) { return (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value }
+        }
+        return nil
+    }
     func frontAt(_ at: CGPoint) -> Bool {
         floating = ""
         _ = questionAnswered()                     // a click waits for that: what is in front counts after it, not before
-        func owner() -> pid_t? {
-            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-            for w in list where (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 {
-                if let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b), r.contains(at) {
-                    return (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-                }
-            }
-            return nil
-        }
+        func owner() -> pid_t? { Session.ownerOnTop(at) }
         if owner() == pid { return !floatsOver(at) }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
