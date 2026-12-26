@@ -2084,8 +2084,12 @@ final class Session {
                let n = ask(e, most: 80, visible: true).compactMap({ x in leaf(x).map { (el: x, far: abs($0.midY - s.at.y)) } }).min(by: { $0.far < $1.far }) { return n.el }
         }
         func far(_ f: CGRect) -> CGFloat { hypot(max(f.minX - s.at.x, 0, s.at.x - f.maxX), max(f.minY - s.at.y, 0, s.at.y - f.maxY)) }
-        return words.map { (el: $0.el, f: $0.f, far: far($0.f)) }.sorted { $0.far < $1.far }.prefix(4).first { w in
-            let there = truly(at: CGPoint(x: w.f.midX, y: w.f.midY), w.el); return there.map { inside($0, w.el) || inside(w.el, $0) } ?? false
+        let near = words.map { (el: $0.el, f: $0.f, far: far($0.f)) }.sorted { $0.far < $1.far }, safari = near.first.map { attr($0.el, "ChromeAXNodeId") == nil } ?? false
+        return near.prefix(safari ? 12 : 4).first { w in
+            guard let there = truly(at: CGPoint(x: w.f.midX, y: w.f.midY), w.el) else { return false }
+            if inside(there, w.el) { return true }
+            // Safari's engine names lines that only touch their list's edge from outside, too: there the page itself lies where they stand (26 Dec 2026).
+            return inside(w.el, there) && (!safari || showsAt(w.el, w.f, down: true) != nil)
         }?.el
     }
     /// The piece around this thing. The site in a frame is a page of its own, and so is what lies over the page: in the page's order all of the page stands right before or after it.
@@ -2446,7 +2450,7 @@ final class Session {
         return box
     }
     /// Safari tells a line in full, also where the edge of its list cuts it off, and there is no box around such a list. So: how far up or down does that line itself lie there? (7 questions, 2 ms.)
-    func showsTo(_ e: AXUIElement, _ f: CGRect, down: Bool) -> CGFloat { showsAt(e, f, down: down) ?? (down ? f.maxY : f.minY) }
+    func showsTo(_ e: AXUIElement, _ f: CGRect, down: Bool) -> CGFloat { showsAt(e, f, down: down) ?? (down ? f.minY : f.maxY) }      // nothing of it: up to where it begins
     /// The same; nil: at none of its places it is what lies there.
     func showsAt(_ e: AXUIElement, _ f: CGRect, down: Bool) -> CGFloat? {
         let around = attr(e, kAXParentAttribute).map { $0 as! AXUIElement }.flatMap { str($0, kAXRoleAttribute) == "AXWebArea" ? nil : $0 }
