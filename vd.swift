@@ -1617,7 +1617,7 @@ final class Session {
             if d > 30 || left < 0 { return nil }
             let role = str(e, kAXRoleAttribute) ?? ""
             if role == "AXWebArea" { return attr(e, "ChromeAXNodeId") == nil ? nil : e }
-            guard ["AXWindow", "AXGroup", "AXSplitGroup"].contains(role) else { return nil }
+            guard ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea"].contains(role) else { return nil }      // Chrome 159 has a scroll area right around the page (26 Dec 2026: without it no page was found); in a Mac app it holds one list or text, and that isn't gone into
             for k in attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] { if let f = go(k, d + 1) { return f } }
             return nil
         }
@@ -2847,11 +2847,11 @@ final class Session {
     /// So before keys or a menu choice, the app the person is working in comes to the front, as it would for them.
     @discardableResult
     func keyboardHere() -> Bool {
-        if frontPid() == pid { return true }
         let app = AXUIElementCreateApplication(pid)
         func inFront() -> Bool {
             if let p = frontPid() { return p == pid }
-            return appQuestion != nil && attr(app, kAXFrontmostAttribute) as? Bool == true   // only some apps allowed: that question may be refused
+            // Only some apps allowed: that question may be refused. Otherwise no answer means no answer (26 Dec 2026: the app's own word was taken for it, it was wrong, and a window behind another was left there).
+            return onlySomeApps() && attr(app, kAXFrontmostAttribute) as? Bool == true
         }
         if inFront() { return true }
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
