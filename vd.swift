@@ -2082,8 +2082,9 @@ final class Session {
         let b = union(p.seen)
         for step in up ? [-1, 1] : [1, -1] {
             guard let line = step < 0 ? p.seen.first?.f : p.seen.last?.f else { return nil }
-            // Against the page's order only where that runs upwards: then what comes first in it stands lowest.
-            if (step < 0) != up, let other = step < 0 ? p.seen.last?.f : p.seen.first?.f, up ? line.midY > other.midY - 4 : line.midY < other.midY + 4 { continue }
+            // Against the page's order only where that runs upwards: then the line before this one stands lower. The nearest one in this column tells, not the first of all: that may be the chat's name above it.
+            let near = { (l: Leaf) in abs(l.f.midY - line.midY) > 4 && l.f.maxX > line.minX && l.f.minX < line.maxX }
+            if (step < 0) != up, let other = step < 0 ? (p.seen.first(where: near) ?? p.seen.last)?.f : (p.seen.last(where: near) ?? p.seen.first)?.f, up ? line.midY > other.midY - 4 : line.midY < other.midY + 4 { continue }
             var i = step < 0 ? p.part.lowerBound - 1 : p.part.upperBound, looked = 0, aside = 0
             while hidden(p, i), looked < 40, aside < 400 {
                 if !p.shows[i], let f = leaf(p.all[i]) {
