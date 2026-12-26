@@ -33,6 +33,7 @@ if pill != "0":
     tell=[{"hooks":[{"type":"command","command":"\x27"+here+"/vd\x27 show --id "+ident+" --hook"}]}]
     hooks={"UserPromptSubmit":tell,"Stop":tell}
 if os.environ.get("VD_LOG_WORDS")=="1": server.setdefault("env",{})["VD_LOG_WORDS"]="1"
+if os.environ.get("VD_LISTEN")=="1" and os.environ.get("VD_AI","claude")=="claude" and os.environ.get("VD_SAY")!="0": server.setdefault("env",{})["VD_SAY"]="1"   # its closing words come with its last step
 json.dump({"mcpServers":{"screen":server}}, open(cfg,"w"))
 json.dump({"hooks":hooks}, open(sett,"w"))' "$HERE" "$CFG" "$SET" "$PILL" "$ID" "$RUN" "${VD_ANY:-0}" "$@"
 [[ "$PILL" != 0 ]] && "$HERE/vd" overlay --id "$ID" --parent $$ </dev/null >/dev/null 2>&1 &!     # ends when this session ends

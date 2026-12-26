@@ -135,7 +135,7 @@ func googleNo(_ said: String) -> (why: String, page: URL?)? {
         || low.contains("eligibility check failed") && has(["account", "location", "region", "country"])
             && !has(["failed to", "dial tcp", "no such host", "connection", "broken pipe", "unreachable", "network", "timed out", "timeout", "deadline", "eof", "exhausted"]) else { return nil }
     let because = has(["18 or older", "must be 18"]) ? ": you have to be 18 or older" : has(["location", "region", "country", "territory"]) ? ": it isn't offered where you are" : ""
-    return ("Google doesn't let this account use Gemini\(because). Sign in with another account, or pick another AI above.", nil)
+    return ("Google doesn't let this account use Gemini\(because). Sign in with another account, or pick another AI.", nil)
 }
 /// May Google use what is sent to improve its products, and may people there look at it? That is "Enable Telemetry" in the person's
 /// Google account. Google's program asks it on first screens of its own, which nobody sees who comes to it through Wilco. Started
@@ -507,7 +507,7 @@ final class Setup: ObservableObject {
                 : Guide(title: "Let Wilco click and type for you", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**."], stuck: "No box?", button: "Open System Settings", note: apple)
         case "screen": return Guide(title: "Let Wilco see the window it works in", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**.", "Click **Quit & Reopen**. Wilco comes back here by itself."], stuck: "No box?", button: "Open System Settings", note: apple)
         case "signin":
-            if no != nil, let st = step("signin") { return Guide(title: st.title, todo: [st.why], stuck: "", button: st.button, note: apple) }      // Google's reason, and its page
+            if no != nil, let st = step("signin") { return Guide(title: st.title, todo: [st.why], stuck: "", button: st.button, note: "To pick another AI instead, click **Show all steps**.") }      // Google's reason, and its page
             return Guide(title: "Sign in to \(brain.account)", todo: ["Your browser opens. Sign in there.", "Then come back to this window."], stuck: "No browser?", button: "Sign in", note: apple)
         case "larynx": return Guide(title: "Get Larynx, so Wilco can hear you", todo: ["Its download page opens. Download it and open it once.", "Then come back to this window."], stuck: "No page?", button: "Get Larynx", note: apple)
         default:      // nothing is open: a download is left. "Nothing to do" may only stand there when that is true.
