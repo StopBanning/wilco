@@ -5,11 +5,15 @@
 # named and nothing else. Things that delete, send, pay or agree to something wait for your yes (said out loud, or the
 # Yes button beside the question); without it they are not done.
 # Model: Sonnet unless you set VD_MODEL (for example  VD_MODEL=haiku talk.sh "Notes").
+# VD_AI=gemini lets Google's Gemini do the work instead (hands-free only). It needs Google's own program, signed in once: agy, with
+# `agy login`.
 # Run it from the Claude app's terminal, or grant Terminal "Accessibility" and "Screen Recording" first
 # (the helper borrows the permissions of the app it is started from).
 [[ $# -ge 1 || "$VD_ANY" == 1 ]] || { echo 'usage: talk.sh "App" ["Another app" ...]   (or VD_ANY=1 talk.sh: any app)'; exit 2; }
-HERE="${0:A:h}"; MODEL="${VD_MODEL:-sonnet}"
+HERE="${0:A:h}"; AI="${VD_AI:-claude}"; MODEL="$VD_MODEL"
 if [[ "$1" == --model ]]; then MODEL="$2"; shift 2; fi   # talk.sh --model haiku "Calculator" (or set VD_MODEL)   # Sonnet: fastest in our races
+[[ "$AI" == claude ]] && MODEL="${MODEL:-sonnet}"
+[[ "$AI" == claude || "$VD_LISTEN" == 1 ]] || { echo "VD_AI=$AI needs VD_LISTEN=1: without the microphone, talk.sh is a Claude Code session."; exit 2; }
 # On screen: a small pill at the top says what it heard and what it is doing, and the
 # answer is written under it. Hands-free (VD_LISTEN=1), answers and questions are also said out loud, with the
 # microphone shut while it speaks (VD_SPEAK=0: silent). VD_PILL=0 turns the pill off. VD_ONCE="a request" runs one request and
@@ -18,16 +22,17 @@ PILL="${VD_PILL:-1}"; ID="${VD_ID:-vd$$}"
 RUN="${VD_HOME:+$VD_HOME/run}"; RUN="${RUN:-$HERE/run}"      # the Mac app sets VD_HOME: its own folder is not for writing
 mkdir -p "$RUN"
 TMP="$(mktemp -d)"; CFG="$TMP/mcp.json"; SET="$TMP/settings.json"
-python3 -I -c 'import json,sys
+python3 -I -c 'import json,os,sys
 here, cfg, sett, pill, ident, run, anyapp = sys.argv[1:8]
 args=["mcp"] + (["--any"] if anyapp == "1" else [])
 for a in sys.argv[8:]: args += (["--pid", a[4:]] if a.startswith("pid:") else ["--app", a])   # pid:123=Name: a window with no app bundle (tests)
-server={"command":here+"/vd","args":args+["--log",run+"/talk.jsonl"]}
+server={"command":here+"/vd","args":args+([] if os.environ.get("VD_NO_LOG")=="1" else ["--log",run+"/talk.jsonl"])}
 hooks={}
 if pill != "0":
     server["env"]={"VD_OVERLAY":ident}
     tell=[{"hooks":[{"type":"command","command":"\x27"+here+"/vd\x27 show --id "+ident+" --hook"}]}]
     hooks={"UserPromptSubmit":tell,"Stop":tell}
+if os.environ.get("VD_LOG_WORDS")=="1": server.setdefault("env",{})["VD_LOG_WORDS"]="1"
 json.dump({"mcpServers":{"screen":server}}, open(cfg,"w"))
 json.dump({"hooks":hooks}, open(sett,"w"))' "$HERE" "$CFG" "$SET" "$PILL" "$ID" "$RUN" "${VD_ANY:-0}" "$@"
 [[ "$PILL" != 0 ]] && "$HERE/vd" overlay --id "$ID" --parent $$ </dev/null >/dev/null 2>&1 &!     # ends when this session ends
@@ -42,10 +47,11 @@ if [[ "$VD_LISTEN" == 1 ]]; then
   EXTRA=(); [[ -n "$VD_FEED" ]] && EXTRA+=(--feed "$VD_FEED"); [[ -n "$VD_HEAR_LOG" ]] && EXTRA+=(--log "$VD_HEAR_LOG")
   [[ -n "$VD_EARLY" ]] && EXTRA+=(--early "$VD_EARLY"); [[ -n "$VD_EARS" ]] && EXTRA+=(--ears "$VD_EARS")
   [[ "$PILL" != 0 ]] && EXTRA+=(--overlay-id "$ID")
-  exec python3 -I "$HERE/hear.py" --mcp-config "$CFG" --settings "$SET" --model "$MODEL" --prompt "$PROMPT" \
+  exec python3 -I "$HERE/hear.py" --mcp-config "$CFG" --settings "$SET" --ai "$AI" --model "$MODEL" --prompt "$PROMPT" \
     --pause "${VD_PAUSE:-800}" "${EXTRA[@]}"
 fi
-exec env -u CLAUDECODE claude --no-chrome --mcp-config "$CFG" --strict-mcp-config --tools "" \
+# Typing instead of talking, with the two settings that hear.py gives it: no copy of the talk stays, and long windows arrive whole.
+exec env -u CLAUDECODE CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 MAX_MCP_OUTPUT_TOKENS=60000 claude --no-chrome --mcp-config "$CFG" --strict-mcp-config --tools "" \
   --allowedTools "mcp__screen__look,mcp__screen__do,mcp__screen__use_app" \
   --setting-sources project --settings "$SET" --model "$MODEL" \
   --system-prompt "${PROMPT//\{APPS\}/${(j:, :)@}}" "${ONCE[@]}"

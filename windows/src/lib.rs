@@ -3,14 +3,18 @@
 //! `win` holds the Windows code (WASAPI, UI Automation, the pill, the tray).
 
 pub mod again;
+pub mod alone;
 pub mod cutter;
 pub mod ears;
 pub mod gates;
 pub mod mcp;
 pub mod notify;
 pub mod opening;
+pub mod pill;
+pub mod python;
 pub mod session;
 pub mod signals;
+pub mod stopkey;
 pub mod wav;
 pub mod words;
 

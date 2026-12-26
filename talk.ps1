@@ -39,8 +39,9 @@ if ($Any) { $VdArgs += '--any' }
 foreach ($a in $Rest) {
     if ($a.StartsWith('pid:')) { $VdArgs += @('--pid', $a.Substring(4)) } else { $VdArgs += @('--app', $a) }
 }
-$VdArgs += @('--log', (Join-Path $Run 'talk.jsonl'))
+if ($env:VD_NO_LOG -ne '1') { $VdArgs += @('--log', (Join-Path $Run 'talk.jsonl')) }
 $ServerEnv = @{ VD_RUNDIR = $env:VD_RUNDIR }
+if ($env:VD_LOG_WORDS -eq '1') { $ServerEnv.VD_LOG_WORDS = '1' }
 $Hooks = @{}
 if ($Pill -ne '0') {
     $ServerEnv.VD_OVERLAY = $Id
@@ -76,15 +77,28 @@ if ($env:VD_LISTEN -eq '1') {
     if ($env:VD_EARS) { $Extra += @('--ears', $env:VD_EARS) }
     if ($Pill -ne '0') { $Extra += @('--overlay-id', $Id) }
     $Pause = if ($env:VD_PAUSE) { $env:VD_PAUSE } else { '800' }
-    $Py = Get-Command py.exe -ErrorAction SilentlyContinue
-    if ($Py) { $PyArgs = @('-3') } else { $Py = Get-Command python.exe -ErrorAction Stop; $PyArgs = @() }
+    # Which Python: the one the tray app found, else vd.exe looks for one that really starts.
+    $Py = $env:VD_PYTHON
+    if (-not $Py) {
+        $Was = [Console]::OutputEncoding
+        try { [Console]::OutputEncoding = $Utf8 } catch { }     # for a path with an accent in it
+        $Py = & $Vd python
+        $Found = $LASTEXITCODE -eq 0
+        try { [Console]::OutputEncoding = $Was } catch { }
+        if (-not $Found) { exit 3 }
+    }
+    $PyArgs = @()
+    if ((Split-Path $Py -Leaf) -eq 'py.exe') { $PyArgs = @('-3') }
     # -I: nothing from the current folder or PYTHON* variables; -X utf8: pipes and files in UTF-8.
-    & $Py.Source @PyArgs -I -X utf8 (Join-Path $Here 'hear.py') --mcp-config $Cfg --settings $Set --model $Model `
+    & $Py @PyArgs -I -X utf8 (Join-Path $Here 'hear.py') --mcp-config $Cfg --settings $Set --model $Model `
         --prompt-file $PromptFile --pause $Pause @Extra
     exit $LASTEXITCODE
 }
 
-# Typing (no microphone): Claude Code in this window.
+# Typing (no microphone): Claude Code in this window, with the two settings that hear.py gives it: no copy of the talk
+# stays, and long windows arrive whole.
+$env:CLAUDE_CODE_SKIP_PROMPT_HISTORY = '1'
+$env:MAX_MCP_OUTPUT_TOKENS = '60000'
 $PromptFile = Join-Path $Tmp 'prompt.txt'
 Write-Utf8 $PromptFile $Prompt
 $Claude = Join-Path $env:USERPROFILE '.local\bin\claude.exe'

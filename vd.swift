@@ -7,9 +7,11 @@
 //   vd fixture --state f.json        a throwaway test window with two Save buttons; writes what was pressed
 //   vd overlay --id X                the pill at the top of the screen and the written answer (no speech)
 //   vd show --id X --status "..."    tell that pill what to show (see "show" below)
+//   vd stopkey --key esc             the key that stops it: "on" and "off" come in, "pressed" goes out
 // Part of Wilco (MIT licence). Some ideas from freefall (MIT); no code copied.
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -43,12 +45,55 @@ struct Item {
     let secure: Bool
     var sig: String { "\(role)|\(label)|\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))" }
     /// Ids are shown only where a label cannot name the element by itself (two "Save" buttons, an unlabelled field).
-    func line(showId: Bool) -> String {
-        var s = "\(role) \"\(label)\""
-        if showId { s += " [id e\(n)]" }
-        if let v = value, !v.isEmpty || role == "field" { s += " value \"\(v.prefix(120))\"" }
-        return s + " at (\(Int(rect.midX)), \(Int(rect.midY)))"
+    /// most: how many letters of a name there is room for; what is cut short ends in "\u{2026}", and a button then has its id.
+    func line(showId: Bool, most: Int = .max, at: Bool = true) -> String {
+        let cut = label.count > most
+        var s = "\(role) \"\(cut ? label.prefix(most) + "\u{2026}" : label[...])\""
+        if showId || (cut && role != "text") { s += " [id e\(n)]" }
+        if let v = value, !v.isEmpty || role == "field" { s += " value \"\(v.prefix(role == "field" ? 120 : min(120, most)))\"" }
+        return at ? s + " at (\(Int(rect.midX)), \(Int(rect.midY)))" : s
     }
+    /// The name as an agent gives it: whole, or as it was shown, cut short (some write "..." for the "\u{2026}", or leave it out).
+    /// Never by a shorter beginning: "Print\u{2026}" is a name of its own, not "Print preview".
+    func isCalled(_ said: String, cut: Bool) -> Bool {
+        if label.lowercased() == said.lowercased() { return true }
+        let bare = { (s: String) in s.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "\u{2026}. ")) }
+        return cut && label.count > shortName && !bare(said).isEmpty && bare(said) == bare(String(label.prefix(shortName)))
+    }
+}
+/// How many letters of a button's name are kept when there is little room.
+let shortName = 50
+/// How many bytes of an answer the program that asks can take, when it says so. Google's gives Gemini 10,240 of them, the beginning and the end
+/// (measured 23 Dec 2026): what stood in the middle, buttons and all, was gone without a word. So the list is shortened here, where it is known what matters.
+let maxBytes = ProcessInfo.processInfo.environment["VD_MAX_BYTES"].flatMap { Int($0) }
+/// The list in so many bytes. First to go is the end of long texts and where they stand, then where the buttons stand (they are pressed by name), then the end of
+/// long names if the buttons alone would nearly fill it, then whole texts from the bottom up, and buttons only when there is nothing else left.
+/// A short text keeps its place longest: on many pages it is something to click, and its place is the only way to.
+func fitted(_ shown: [Item], id: (Item) -> Bool, room: Int, picture: Bool) -> String {
+    typealias Line = (item: Item, words: String)
+    let long = 60
+    func lines(text: Int = .max, name: Int = .max, nameAt: Bool = true, longAt: Bool = false, textAt: Bool = true) -> [Line] {
+        shown.map { i in (i, i.role == "text" ? i.line(showId: false, most: text, at: textAt && (longAt || i.label.count <= long)) : i.line(showId: id(i), most: name, at: nameAt || id(i))) }
+    }
+    func over(_ l: [Line]) -> Int { l.reduce(0) { $0 + $1.words.utf8.count + 1 } - room }
+    var l = lines(longAt: true), short = false
+    guard over(l) > 0 else { return l.map(\.words).joined(separator: "\n") }
+    let note = 230
+    func still() -> Bool { over(l) + note > 0 }
+    func leaveOut(_ which: (Item) -> Bool) -> Int {
+        var much = over(l) + note, keep: [Line] = []
+        for x in l.reversed() { if much > 0, which(x.item) { much -= x.words.utf8.count + 1 } else { keep.append(x) } }
+        let gone = l.count - keep.count; l = keep.reversed(); return gone
+    }
+    l = lines()
+    if still() { l = lines(text: long) }
+    if still() { l = lines(text: long, nameAt: false) }
+    if still(), over(l.filter { $0.item.role != "text" }) > -room / 4 { short = true; l = lines(text: long, name: shortName, nameAt: false) }
+    if still() { l = lines(text: long, name: short ? shortName : .max, nameAt: false, textAt: false) }
+    let texts = still() ? leaveOut { $0.role == "text" } : 0, rest = still() ? leaveOut { _ in true } : 0
+    let gone = [texts > 0 ? "\(texts) texts" : nil, rest > 0 ? "\(rest) buttons or links" : nil].compactMap { $0 }.joined(separator: " and ")
+    return l.map(\.words).joined(separator: "\n") + "\n(Shortened to fit" + (gone.isEmpty ? "." : ": \(gone) from further down are missing here; \(picture ? "the picture shows them, and " : "")after scrolling they are listed.")
+        + (short ? " A name that ends in \u{2026} goes by its id." : "") + ")"
 }
 
 let roleMap: [String: String] = [
@@ -160,6 +205,14 @@ func pictureScale(_ size: CGSize) -> CGFloat {
 }
 let jpegQuality = ProcessInfo.processInfo.environment["VD_JPEG_Q"].flatMap { Double($0) } ?? 0.85
 
+/// Each picture is deleted as soon as it was read. One stays only when this program was ended in that moment (log out).
+func clearLeftPictures() {
+    let dir = NSTemporaryDirectory()
+    for f in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where f.hasPrefix("vd-") && f.hasSuffix(".png") {
+        if let owner = pid_t(f.split(separator: "-")[1]), kill(owner, 0) != 0, errno == ESRCH { try? FileManager.default.removeItem(atPath: dir + f) }
+    }
+}
+
 func capture(windowID: CGWindowID, size: CGSize) -> Data? {
     let tmp = NSTemporaryDirectory() + "vd-\(getpid())-\(windowID).png"
     let p = Process()
@@ -218,7 +271,7 @@ let letterCodes: [String: CGKeyCode] = [
     "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41,
     "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
     "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103,
-    "f12": 111, "forwarddelete": 117, "pgup": 116, "pgdn": 121, "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
+    "f12": 111, "f13": 105, "f14": 107, "f15": 113, "f16": 106, "f17": 64, "f18": 79, "f19": 80, "forwarddelete": 117, "pgup": 116, "pgdn": 121, "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
 ]
 /// "ctrl+cmd+f" -> (key code, modifier flags, the name written the one way: ctrl+option+shift+cmd+key).
 func parseKey(_ k: String) -> (CGKeyCode, CGEventFlags, String)? {
@@ -304,16 +357,21 @@ final class Session {
     var pid: pid_t { shared.isEmpty ? -1 : shared[current].pid ?? -1 }
     var appName: String { shared.isEmpty ? "no app yet" : shared[current].name }
 
+    /// Times and numbers. What is on the screen stays out of it (titles, labels, names, addresses): only how long it was.
+    /// VD_LOG_WORDS=1 keeps it, for looking into a problem.
+    static let logWords = ProcessInfo.processInfo.environment["VD_LOG_WORDS"] == "1"
+    static let ownWords: Set<String> = ["tool", "how", "dir", "role", "answer"]
     func log(_ tool: String, _ detail: [String: Any]) {
         guard let path = logPath else { return }
         var d = detail
         d["tool"] = tool
         d["app"] = appName
+        if !Session.logWords { d = Dictionary(uniqueKeysWithValues: d.map { k, v in (k, Session.ownWords.contains(k) ? v : (v as? String)?.count ?? v) }) }
         d["pid"] = Int(pid)
         d["ms"] = Int(Date().timeIntervalSince1970 * 1000)
         if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
         guard let line = try? JSONSerialization.data(withJSONObject: d), let fh = FileHandle(forWritingAtPath: path) else { return }
-        fh.seekToEndOfFile(); fh.write(line); fh.write("\n".data(using: .utf8)!); fh.closeFile()
+        _ = try? fh.seekToEnd(); try? fh.write(contentsOf: line + Data("\n".utf8)); try? fh.close()      // a full disk ended the whole tool here
     }
     /// Is Wilco held to only some apps (macOS 27.3 and later)? Asked every time: the person can change it at any moment.
     func onlySomeApps() -> Bool {
@@ -439,8 +497,8 @@ final class Session {
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
                 p.arguments = ["-g", "-a", shared[i].name]  // -g: opened behind, never takes the person's focus
                 try? p.run(); p.waitUntilExit()
-                for _ in 0..<40 where shared[i].pid == nil { usleep(200_000); shared[i].pid = Session.running(shared[i].name)?.processIdentifier }
-                usleep(800_000)
+                for _ in 0..<40 where shared[i].pid == nil && !stopped(since: began) { usleep(200_000); shared[i].pid = Session.running(shared[i].name)?.processIdentifier }
+                if !stopped(since: began) { usleep(800_000) }
             }
         }
         guard shared[i].pid != nil else { return "Could not open \"\(name)\"." }
@@ -470,7 +528,7 @@ final class Session {
         try? p.run(); p.waitUntilExit()
     }
     /// (text, jpeg). The picture is that one window; nothing else on the screen is captured.
-    func look() -> (String, Data?)? {
+    func look(besides: Int = 0) -> (String, Data?)? {      // besides: bytes of the answer that are taken already
         if shared.isEmpty { return ("No app chosen yet: give look or do an app's name (any app on this Mac).", nil) }
         if shared[current].pid == nil { shared[current].pid = Session.running(appName)?.processIdentifier }
         guard pid > 0 else { return nil }
@@ -503,7 +561,9 @@ final class Session {
             let words = it.label.lowercased()
             return !controls.contains { $0.rect.insetBy(dx: -2, dy: -2).contains(c) && $0.label.lowercased().contains(words) }
         }
-        text += shown.map { $0.line(showId: $0.role != "text" && ($0.label.isEmpty || count[$0.label.lowercased(), default: 0] > 1)) }.joined(separator: "\n")
+        let id = { (i: Item) -> Bool in i.role != "text" && (i.label.isEmpty || count[i.label.lowercased(), default: 0] > 1) }
+        if let most = maxBytes { text += fitted(shown, id: id, room: max(2000, most - besides - text.utf8.count - 80), picture: jpeg != nil) }
+        else { text += shown.map { $0.line(showId: id($0)) }.joined(separator: "\n") }
         if items.count >= walkLimit || lastWalkCut { text += "\n(The list stops here; scroll to see more of the page.)" }
         log("look", ["elements": items.count, "picture_bytes": jpeg?.count ?? 0, "window": t.title,
                      "walk_ms": Int(t1.timeIntervalSince(t0) * 1000), "capture_ms": Int(t2.timeIntervalSince(t1) * 1000)])
@@ -565,7 +625,7 @@ final class Session {
         if let m = raw.range(of: #"\s*\[(id )?e\d+\]$"#, options: .regularExpression) {
             let said = String(raw[..<m.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
             let id = "e" + raw[m].filter(\.isNumber)
-            if !said.isEmpty, let n = Int(id.dropFirst()), let it = items.first(where: { $0.n == n }), it.label.lowercased() != said.lowercased() {
+            if !said.isEmpty, let n = Int(id.dropFirst()), let it = items.first(where: { $0.n == n }), !it.isCalled(said, cut: maxBytes != nil) {
                 return (nil, "\(id) is \"\(it.label)\", not \"\(said)\". Nothing was pressed; name it by its label or by its id alone.")
             }
             raw = id
@@ -582,6 +642,7 @@ final class Session {
             let boxes = hits.filter { $0.role == "field" || $0.role == "time field" }
             if typing && boxes.count == 1 { hits = boxes }
             if hits.isEmpty, attempt == 1, let known = byPlainName(raw) { hits = [known] }     // only after a fresh look
+            if hits.isEmpty, maxBytes != nil { hits = live.filter { $0.role != "text" && $0.isCalled(raw, cut: true) } }     // a name it was shown cut short
             if hits.count > 1 {
                 items = live
                 return (nil, "\(hits.count) elements are labelled \"\(raw)\": \(hits.map { "e\($0.n)" }.joined(separator: ", ")). Use the id of the one you mean (the picture and centre points tell them apart).")
@@ -625,9 +686,15 @@ final class Session {
         log("press", ["element": item.n, "label": item.label, "role": item.role, "ok": ok])
         return (ok ? "pressed \"\(item.label)\"" : "the app did not accept a press on \"\(item.label)\"", ok)
     }
-    func typeKeys(_ text: String) {
-        guard maySend() else { return }
-        for ch in text {
+    /// When what is being done now was asked for: a stop after that ends it, also in the middle of one (22 Dec: "stop" while it
+    /// typed a page let it type all of it, eight seconds; and a new request took the stop file away, so the old steps went on).
+    var began = Date()
+    /// How many letters it typed: fewer than there are when the person said stop meanwhile.
+    @discardableResult
+    func typeKeys(_ text: String) -> Int {
+        guard maySend() else { return text.count }      // not the person's stop: `dropped` says why nothing came
+        for (n, ch) in text.enumerated() {
+            if n % 8 == 0 && stopped(since: began) { return n }
             var u = Array(String(ch).utf16)
             for down in [true, false] {
                 let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
@@ -636,6 +703,11 @@ final class Session {
             }
             usleep(4_000)
         }
+        return text.count
+    }
+    func cutShort(_ n: Int, _ text: String) -> (String, Bool) {
+        log("type", ["chars": n, "of": text.count, "stopped": true])
+        return ("typed \(n) of \(text.count) characters, then the person said stop. Do nothing more; reply with just: Stopped.", false)
     }
     /// The keyboard is in a Mac app's document (a letter, an email being written) and not in this one-line box.
     /// Never so for a box in a web page or a browser's own bar: those take the keyboard when asked.
@@ -692,7 +764,9 @@ final class Session {
             landed = (attr(item.el, kAXValueAttribute) as? String) == text
         }
         if !ok || !landed {  // the field did not take it: select what is there and type it key by key
-            _ = key("cmd+a"); usleep(60_000); keyboardHere(); typeKeys(text); how = "keys"
+            _ = key("cmd+a"); usleep(60_000); keyboardHere(); how = "keys"
+            let n = typeKeys(text)
+            if n < text.count { return cutShort(n, text) }
             var now = ""
             for _ in 0..<8 { usleep(60_000); now = (attr(item.el, kAXValueAttribute) as? String) ?? ""; if now == text { break } }
             ok = now == text || now.hasSuffix(text) || attr(item.el, kAXValueAttribute) == nil   // some fields never say
@@ -881,12 +955,12 @@ final class Session {
         if let area = best, let bar = attr(area.0, kAXVerticalScrollBarAttribute), let v = attr(bar as! AXUIElement, kAXValueAttribute) as? NSNumber {
             let next = min(1, max(0, v.doubleValue + (up ? -0.25 : 0.25)))
             if AXUIElementSetAttributeValue(bar as! AXUIElement, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
-                log("scroll", ["dir": dir, "how": "bar", "to": next])
+                log("scroll", ["dir": up ? "up" : "down", "how": "bar", "to": next])
                 return ("scrolled \(dir) (now \(Int(next * 100))% of the way down)", true)
             }
         }
         let r = key(up ? "pageup" : "pagedown")
-        log("scroll", ["dir": dir, "how": "page key"])
+        log("scroll", ["dir": up ? "up" : "down", "how": "page key"])
         return ("scrolled \(dir) one page", r.1)
     }
     /// A click lands on the listed element under that point when there is one (pressed the reliable way, and held
@@ -990,15 +1064,17 @@ final class Session {
     func window(_ how: String) -> (String, Bool) {
         guard let t = targetWindow(pid: pid) else { return ("\(appName) has no window open", false) }
         let h = how.lowercased()
+        // For the log: the one word it goes by, never what else the AI wrote there.
+        let by = ["exit full", "full screen", "fullscreen", "minim", "next", "other", "display", "monitor", "screen", "left", "right", "fill", "full", "max", "big", "cent"].first { h.contains($0) } ?? "?"
         if h.contains("full screen") || h.contains("fullscreen") || h.contains("exit full") {
             let on = !h.contains("exit")
             let ok = AXUIElementSetAttributeValue(t.ax, "AXFullScreen" as CFString, on ? kCFBooleanTrue : kCFBooleanFalse) == .success
-            log("window", ["how": h, "ok": ok]); live = []
+            log("window", ["how": by, "ok": ok]); live = []
             return (ok ? (on ? "made the window full screen" : "left full screen") : "\(appName) did not let its window go full screen", ok)
         }
         if h.contains("minim") {
             let ok = AXUIElementSetAttributeValue(t.ax, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
-            log("window", ["how": h, "ok": ok]); return (ok ? "minimized the window" : "could not minimize it", ok)
+            log("window", ["how": by, "ok": ok]); return (ok ? "minimized the window" : "could not minimize it", ok)
         }
         // Screens in the accessibility system's coordinates (top-left origin, y down).
         let primaryH = NSScreen.screens.first?.frame.height ?? 0
@@ -1027,7 +1103,7 @@ final class Session {
         let ok2 = AXUIElementSetAttributeValue(t.ax, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!) == .success
         // A second position set: some apps clamp the size to the old screen until the window has moved.
         _ = AXUIElementSetAttributeValue(t.ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &pos)!)
-        log("window", ["how": h, "ok": ok1 || ok2])
+        log("window", ["how": by, "ok": ok1 || ok2])
         live = []
         return (ok1 || ok2 ? "moved the window (\(h))" : "\(appName) did not let its window move", ok1 || ok2)
     }
@@ -1046,6 +1122,7 @@ final class Session {
                 if name == "drop", needsPerson(hit.label), let why = askOrRefuse("Drop onto \u{201C}\(clip(hit.label, 40))\u{201D}", at: screenCenter(hit.el), label: hit.label) { return (why, false) }
             }
         }
+        guard questionAnswered() else { return ("nothing was dragged: the person said stop. Do nothing more; reply with just: Stopped.", false) }
         wake(pid)
         guard frontAt(a) else { return ("another window is on top of that spot and \(appName) could not be brought forward; nothing was dragged", false) }
         let src = CGEventSource(stateID: .hidSystemState)
@@ -1134,6 +1211,14 @@ final class Session {
             guard let n = Int(l.filter(\.isNumber)) else { return ("volume takes up, down, mute, unmute or a number 0-100", false) }
             script = "set volume output volume \(min(max(n, 0), 100))"
         }
+        // Tests only: what would have been done goes into this file, and the Mac's volume stays as it is. 23 Dec 2026: "Turn it
+        // down." in a test turned down the video somebody beside the Mac was falling asleep to.
+        if let f = ProcessInfo.processInfo.environment["VD_VOLUME_WRITTEN_TO"], !f.isEmpty {
+            if !FileManager.default.fileExists(atPath: f) { FileManager.default.createFile(atPath: f, contents: nil) }
+            let h = FileHandle(forWritingAtPath: f); _ = try? h?.seekToEnd(); try? h?.write(contentsOf: Data((script + "\n").utf8)); try? h?.close()
+            log("volume", ["to": l, "ok": h != nil, "only_written": true])
+            return h != nil ? ("volume \(l)", true) : ("could not change the volume", false)
+        }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript"); p.arguments = ["-e", script]
         try? p.run(); p.waitUntilExit()
         log("volume", ["to": l, "ok": p.terminationStatus == 0])
@@ -1183,6 +1268,7 @@ final class Session {
         return false
     }
     func frontAt(_ at: CGPoint) -> Bool {
+        _ = questionAnswered()                     // a click waits for that: what is in front counts after it, not before
         func owner() -> pid_t? {
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
             for w in list where (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 {
@@ -1201,6 +1287,8 @@ final class Session {
     }
     func mouse(_ at: CGPoint, right: Bool, clicks: Int) {
         guard maySend() else { return }
+        let asks = !confirmFile.isEmpty && FileManager.default.fileExists(atPath: confirmFile)
+        guard questionAnswered(), !asks || frontAt(at) else { return }      // it had to wait: something else may be there now
         let src = CGEventSource(stateID: .hidSystemState)
         let (dn, up): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: at, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -1272,7 +1360,8 @@ final class Session {
             }
         }
         keyboardHere()
-        typeKeys(text)
+        let n = typeKeys(text)
+        if n < text.count { return cutShort(n, text) }
         var info: [String: Any] = ["where": "focused", "chars": text.count]
         if let w = focusWaitMs { info["focus_wait_ms"] = w }
         log("type", info)
@@ -1317,7 +1406,7 @@ final class Session {
         func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
         live = []          // time has passed since the agent last saw the window: read it afresh
         for (i, st) in steps.prefix(60).enumerated() {
-            if stopped() { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
+            if stopped(since: began) { lines.append("\(i + 1). Not done: the person said stop. Do nothing more; reply with just: Stopped."); good = false; break }
             var r: (String, Bool)
             var pause: UInt32 = stepPause
             var armed = false  // set by a key that moves the keyboard; a wait step keeps the last one's
@@ -1348,7 +1437,11 @@ final class Session {
             else if let m = st["menu"] as? String { r = menu(m); pause = max(pause, 150_000) }
             else if let w = st["window"] as? String { r = window(w); pause = max(pause, 150_000) }
             else if let d = st["drag"] as? [Any], d.count == 4, let x1 = num(d[0]), let y1 = num(d[1]), let x2 = num(d[2]), let y2 = num(d[3]) { r = drag(x1, y1, x2, y2); pause = max(pause, 150_000); async = true }
-            else if let w = num(st["wait"]) { usleep(UInt32(min(max(w, 0), 3000)) * 1000); r = ("waited", true); pause = 0 }
+            else if let w = num(st["wait"]) {
+                let until = Date() + min(max(w, 0), 3000) / 1000
+                while Date() < until && !stopped(since: began) { usleep(UInt32(max(1, min(50_000, until.timeIntervalSinceNow * 1_000_000)))) }
+                r = ("waited", true); pause = 0
+            }
             else { r = ("step \(i + 1) is not one of press, type, text, key, click, double_click, right_click, scroll, menu, window, drag, open, volume, wait", false) }
             if dropped { dropped = false; log("do", ["refused": "keys blocked"]); r = (keysBlockedReply, false) }
             lines.append("\(i + 1). \(r.0)")
@@ -1427,14 +1520,18 @@ func runMCP(_ s: Session) {
             ok(["protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18", "capabilities": ["tools": [String: Any]()],
                 "serverInfo": ["name": "screen", "version": "0.3.0"], "instructions": serverInstructions])
         case "ping": ok([:])
-        case "tools/list": ok(["tools": toolList])
+        case "tools/list":
+            // The whole list of a window's elements has to arrive. Without this, Claude Code puts one that comes without a picture and has more
+            // than 50,000 letters into a file, and Claude sees its first 2 KB. 400 elements make at most about 130,000.
+            ok(["tools": toolList.map { $0.merging(["_meta": ["anthropic/maxResultSizeChars": 200_000]]) { a, _ in a } }])
         case "tools/call":
+            s.began = Date()
             let a = params["arguments"] as? [String: Any] ?? [:]
             var content: [[String: Any]] = []
             var isError = false
             func addLook(_ prefix: String) {
                 if s.offLimits() { content.append(["type": "text", "text": s.offLimitsReply]); isError = true; return }
-                if let (text, jpeg) = s.look() {
+                if let (text, jpeg) = s.look(besides: prefix.utf8.count) {
                     if let j = jpeg { content.append(["type": "image", "data": j.base64EncodedString(), "mimeType": "image/jpeg"]) }
                     content.append(["type": "text", "text": prefix + text])
                 } else { content.append(["type": "text", "text": prefix + "The app \(s.appName) has no window open right now."]); isError = true }
@@ -1446,7 +1543,7 @@ func runMCP(_ s: Session) {
             if tool == "do" { note["step"] = stepsInWords(a["steps"] as? [[String: Any]] ?? (a["steps"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]] } ?? []) }
             if mid.count == 2 { note["at"] = mid }
             if stopped() {
-                ok(["content": [["type": "text", "text": "The person said stop. Do nothing more; reply with just: Stopped."]], "isError": true]); continue
+                ok(["content": [["type": "text", "text": "The person said stop. Do nothing more; reply with just: Stopped."]]]); continue
             }
             tellOverlay(note)
             defer { if tool != "look" { tellOverlay(isError ? ["stepfail": true] : ["stepdone": true]) } }
@@ -1477,7 +1574,9 @@ func runMCP(_ s: Session) {
             default:
                 content.append(["type": "text", "text": "Unknown tool."]); isError = true
             }
-            ok(["content": content, "isError": isError])
+            // What didn't work is told in words and never marked as an error. Of a marked answer Claude Code keeps the first and the last 5,000
+            // letters, so the middle of any longer page was missing, and it writes what it said into a log of its own.
+            ok(["content": content])
         default:
             send(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Method not found: \(method)"]])
         }
@@ -1701,6 +1800,14 @@ let stopFile = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).app
 /// again. What is left of the old request is never done then, also after the new request removed the stop file.
 let askedBy = getppid()
 func stopped() -> Bool { getppid() != askedBy || (!stopFile.isEmpty && FileManager.default.fileExists(atPath: stopFile)) }
+/// When it was last stopped. A new request may come while a step of the old one still runs, and then the stop file is gone when
+/// that step ends: what was begun before the stop stays stopped.
+let stopMark = overlayId.isEmpty ? "" : (NSTemporaryDirectory() as NSString).appendingPathComponent("vd-stopped-" + overlayId)
+func stopped(since began: Date) -> Bool {
+    if stopped() { return true }
+    guard !stopMark.isEmpty, let at = (try? FileManager.default.attributesOfItem(atPath: stopMark))?[.modificationDate] as? Date else { return false }
+    return at > began
+}
 /// Asking the person first (17 Dec): vd writes the question with a fresh nonce to the confirm file and waits. Only an
 /// answer file carrying that nonce counts (hear.py writes it from what the microphone heard; the overlay's Yes and No
 /// buttons write it too). The yes is for that one step; "no", "stop" or no answer in time means it is not done.
@@ -1717,6 +1824,8 @@ func riskyWord(_ s: String) -> String {
 }
 func askHint(_ word: String) -> String { yesNamed && !word.isEmpty ? "Say \u{201C}yes, \(word)\u{201D} or no." : "Say yes or no." }
 func askPerson(_ question: String, at: [Double]?) -> Answer {
+    // One question after the other: with a new one put over Wilco's own (questionAnswered), the "yes" to that one was for this.
+    guard questionAnswered() else { return .stopped }
     let nonce = UUID().uuidString, fm = FileManager.default, word = riskyWord(question)
     try? fm.removeItem(atPath: answerFile)
     guard let data = try? JSONSerialization.data(withJSONObject: ["nonce": nonce, "question": question, "word": word, "hint": askHint(word)]),
@@ -1724,9 +1833,9 @@ func askPerson(_ question: String, at: [Double]?) -> Answer {
     if let c = at { tellOverlay(["point": c, "press": false]) }
     tellOverlay(["confirm": question, "nonce": nonce, "hint": askHint(word)])
     defer { try? fm.removeItem(atPath: confirmFile); try? fm.removeItem(atPath: answerFile); tellOverlay(["confirm": ""]) }
-    let end = Date().addingTimeInterval(confirmWait)
+    let asked = Date(), end = asked.addingTimeInterval(confirmWait)
     while Date() < end {
-        if stopped() { return .stopped }
+        if stopped(since: asked) { return .stopped }
         if let s = try? String(contentsOfFile: answerFile, encoding: .utf8) {
             let p = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
             if p.count == 2, p[0] == nonce { return p[1] == "yes" ? .yes : p[1] == "moved" ? .movedOn : .no }
@@ -1735,21 +1844,36 @@ func askPerson(_ question: String, at: [Double]?) -> Answer {
     }
     return .timeout
 }
+/// hear.py has a question of its own (change_ai), and the agent's work goes on while it waits. Yes and No are on the screen
+/// then, for a person: a real click of the agent's could land on them, so it waits until they are gone. False: it was stopped.
+func questionAnswered() -> Bool {
+    let fm = FileManager.default, end = Date().addingTimeInterval(confirmWait + 5)
+    guard !confirmFile.isEmpty, fm.fileExists(atPath: confirmFile) else { return true }
+    while fm.fileExists(atPath: confirmFile) && !stopped() && Date() < end { usleep(50_000) }
+    usleep(300_000)                                // the pill hears of it a moment later
+    return !stopped()
+}
 let textScale = CGFloat(ProcessInfo.processInfo.environment["VD_TEXT_SCALE"].flatMap { Double($0) } ?? 1)
 
-/// The mark (assets/mark.svg) as the overlay's living status light. Its colour and motion say the state at a glance:
+/// The mark (the W of assets/mark.svg) as the overlay's living status light. Its colour and motion say the state at a glance:
 /// green and swelling with your voice while it hears you, blue and bobbing while it works, amber and pulsing when it
 /// needs you, grey when asleep. VD_MARK: top (a glowing circle above the pill, the default),
 /// badge (beside it), pill (inside it), none (the old dot). Reduce Motion keeps the colours and drops the movement.
 let markStyle = ProcessInfo.processInfo.environment["VD_MARK"] ?? "top"
-let markImage: CGImage? = {
-    let dir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
-    let found = [dir, dir.deletingLastPathComponent(), dir.deletingLastPathComponent().deletingLastPathComponent()]
-        .map { $0.appendingPathComponent("assets/mark.svg") }.first { FileManager.default.fileExists(atPath: $0.path) }
-    guard let url = found, let img = NSImage(contentsOf: url) else { return nil }
-    var r = NSRect(x: 0, y: 0, width: img.size.width * 8, height: img.size.height * 8)   // its own shape, sharp
-    return img.cgImage(forProposedRect: &r, context: nil, hints: nil)
-}()
+var markImage: CGImage? { Mark.image }
+/// Drawn here and not read from the file: the app people download never had that file, so its pill had a dot and no W
+/// (found 25 Dec 2026). And only when the overlay asks for it: a plain global is made at every start of vd, also for one key.
+enum Mark {
+    static let image: CGImage? = {
+        let k: CGFloat = 8                                                  // 88 x 62 units, sharp at any size of the pill
+        guard let c = CGContext(data: nil, width: Int(88 * k), height: Int(62 * k), bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        c.translateBy(x: 0, y: 62 * k); c.scaleBy(x: k, y: -k); c.translateBy(x: -7, y: -17)      // the drawing's own corner, downwards
+        c.addLines(between: [(14, 41), (30.5, 72), (47, 46), (63.5, 72), (88, 24)].map { CGPoint(x: $0.0, y: $0.1) })
+        c.setStrokeColor(CGColor(gray: 1, alpha: 1)); c.setLineWidth(13); c.setLineCap(.round); c.setLineJoin(.round); c.strokePath()
+        return c.makeImage()
+    }()
+}
 let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 func moodColour(_ mood: String) -> NSColor {
     switch mood {
@@ -1836,11 +1960,12 @@ final class EdgeGlow: NSView {
     }
 }
 
-/// A small button panel that does take a click (the rest of the overlay never does).
+/// A small button panel that does take a click (the rest of the overlay never does). VoiceOver can find and press it too.
 final class StopButton: NSView {
     var onPress: (() -> Void)?
     override func mouseDown(with e: NSEvent) { onPress?() }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+    override func accessibilityPerformPress() -> Bool { onPress?(); return true }
 }
 
 /// A round button with a word on it, for the overlay's Yes and No. Pressable by a click or by VoiceOver.
@@ -1868,7 +1993,7 @@ final class ChoiceButton: NSView {
 /// more than one step lists them under the pill and ticks each one off.
 final class Overlay: NSObject, NSApplicationDelegate {
     var panel: NSPanel!, pointer: NSPanel!, near: NSPanel!, stopPanel: NSPanel!, confirmPanel: NSPanel!
-    var confirmNonce = ""
+    var confirmNonce = ""                                 // a question waits: its words, Yes and No stay as they are, whatever else goes on
     let mark = MarkView()
     var stopLocal = NSRect.zero
     var badge: NSView!, badgeContent: NSView!, glowPanel: NSPanel?, glow: EdgeGlow?, glowMood = ""
@@ -1920,7 +2045,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
         ringL.path = CGPath(ellipseIn: CGRect(x: 7, y: 7, width: 14, height: 14), transform: nil)
         ringL.fillColor = NSColor(white: 0.04, alpha: 1).cgColor; ringL.strokeColor = NSColor.white.cgColor; ringL.lineWidth = 2.6
         sb.layer?.addSublayer(ringL)
-        sb.toolTip = "Stop"; sb.setAccessibilityLabel("Stop"); sb.setAccessibilityRole(.button)
+        sb.toolTip = "Stop"; sb.setAccessibilityElement(true); sb.setAccessibilityLabel("Stop"); sb.setAccessibilityRole(.button)
         sb.onPress = { [weak self] in self?.stopPressed() }
         stopPanel.contentView = sb
         // The pointer: a ring of glass that glides to the control being used.
@@ -1977,6 +2102,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     }
     func stopPressed() {
         if !confirmNonce.isEmpty { confirmNonce = ""; confirmPanel.orderOut(nil) }
+        laterAnswer = nil                                             // nobody wants to hear it any more
         if !stopFile.isEmpty { FileManager.default.createFile(atPath: stopFile, contents: Data("button".utf8)) }
         state = "ready"; statusText = "Stopped"; title = ""
         for i in stepList.indices where stepList[i].1 == "now" { stepList[i].1 = "fail" }
@@ -2100,7 +2226,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
             pulse.fromValue = 7; pulse.toValue = 3; pulse.duration = 0.25
             ring.add(pulse, forKey: "press")
         }
-        if nearText != "" { layoutNear(p) }
+        if nearText != "" && confirmNonce.isEmpty { layoutNear(p) }
         // Never cover the thing being worked on: when the pointer goes under the pill or its step list, they fade.
         var cover = NSRect.null             // not .zero: a union with .zero stretches the box to the screen's corner
         for v in [pill, list, badge] where v != nil && !(v!.isHidden) && v!.frame.width > 0 { cover = cover.union(v!.convert(v!.bounds, to: nil).offsetBy(dx: panel.frame.minX, dy: panel.frame.minY)) }
@@ -2150,14 +2276,18 @@ final class Overlay: NSObject, NSApplicationDelegate {
                                  userInfo: [.announcement: t, .priority: NSAccessibilityPriorityLevel.high.rawValue])
             return
         }
+        if (m["status"] as? String) == "Stopped" { laterAnswer = nil }
         if let q = m["confirm"] as? String {
             if q.isEmpty {
                 confirmNonce = ""; confirmPanel.orderOut(nil)
                 if !nearIsTyping { nearText = ""; showNear(false) }
                 if state == "busy" { title = savedTitle.isEmpty ? title : savedTitle }
-                savedTitle = ""; draw(); return
+                savedTitle = ""
+                if let a = laterAnswer { laterAnswer = nil; show(answer: a) }
+                draw(); return
             }
             confirmNonce = m["nonce"] as? String ?? ""
+            hide?.cancel(); answerText = ""                               // the answer before it goes now, not in the middle of the question
             nearText = q + "\n" + ((m["hint"] as? String) ?? "Say yes or no."); nearIsTyping = false
             layoutNear(lastPoint ?? at ?? CGPoint(x: 400, y: 400)); showNear(true); pointerHide?.cancel()
             placeConfirm(); confirmPanel.orderFrontRegardless()
@@ -2170,10 +2300,12 @@ final class Overlay: NSObject, NSApplicationDelegate {
             mark.level(CGFloat(min(1, max(0, (20 * log10(max(l, 1e-5)) + 52) / 40)))); return
         }
         if m["reset"] != nil {                       // a new request: a fresh step list, nothing left beside the pointer
-            stepList = []; nearText = ""; showNear(false); taskStart = Date()
+            stepList = []; taskStart = Date()
+            if confirmNonce.isEmpty { nearText = ""; showNear(false) }
+            laterAnswer = nil
         }
         if let a = m["point"] as? [Double], let p = cocoa(a) {
-            if let typed = m["typing"] as? String, !typed.isEmpty { nearText = clip(typed, 160); nearIsTyping = true; layoutNear(p); showNear(true) }
+            if confirmNonce.isEmpty, let typed = m["typing"] as? String, !typed.isEmpty { nearText = clip(typed, 160); nearIsTyping = true; layoutNear(p); showNear(true) }
             else if nearIsTyping { nearText = ""; showNear(false) }
             point(p, press: (m["press"] as? Bool) ?? true); return
         }
@@ -2194,25 +2326,29 @@ final class Overlay: NSObject, NSApplicationDelegate {
                 endPointer()
             }
         } else if let t = m["status"] as? String { statusText = t }
-        if let a = m["answer"] as? String {
-            answerText = a
-            hide?.cancel()
-            // An answer or question goes beside the pointer when the pointer worked on this request; otherwise under
-            // the pill. It stays a while, longer for more words.
-            let beside = !a.isEmpty && lastPoint != nil && lastPointAt > taskStart && Date().timeIntervalSince(lastPointAt) < 30
-            if beside, let p = lastPoint { nearText = a; nearIsTyping = false; layoutNear(p); showNear(true); pointerHide?.cancel() }
-            if !a.isEmpty {
-                let words = Double(a.split(separator: " ").count)
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.answerText = ""; if !self.nearIsTyping { self.nearText = ""; self.showNear(false) }
-                    self.endPointer(after: 0); self.draw()
-                }
-                hide = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + max(6, min(25, 3 + words * 0.45)), execute: work)
-            }
-        }
+        // While a question waits, an answer waits too: "I found three flights. Shall I book the first one?" with the Yes and No
+        // of "Change from Claude to Gemini?" beside it (23 Dec).
+        if let a = m["answer"] as? String { if a.isEmpty || confirmNonce.isEmpty { show(answer: a) } else { laterAnswer = a } }
         draw()
+    }
+    var laterAnswer: String?
+    func show(answer a: String) {
+        answerText = a
+        hide?.cancel()
+        // An answer or question goes beside the pointer when the pointer worked on this request; otherwise under
+        // the pill. It stays a while, longer for more words.
+        let beside = !a.isEmpty && lastPoint != nil && lastPointAt > taskStart && Date().timeIntervalSince(lastPointAt) < 30
+        if beside, let p = lastPoint { nearText = a; nearIsTyping = false; layoutNear(p); showNear(true); pointerHide?.cancel() }
+        if !a.isEmpty {
+            let words = Double(a.split(separator: " ").count)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.answerText = ""; if !self.nearIsTyping { self.nearText = ""; self.showNear(false) }
+                self.endPointer(after: 0); self.draw()
+            }
+            hide = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(6, min(25, 3 + words * 0.45)), execute: work)
+        }
     }
     func draw() {
         let screen = NSScreen.screens.first(where: { at != nil && $0.frame.contains(at!) }) ?? NSScreen.screens.first!
@@ -2306,6 +2442,46 @@ final class Overlay: NSObject, NSApplicationDelegate {
     }
 }
 
+/// The key that stops Wilco (22 Dec). It is a shortcut of the kind macOS itself hands out: macOS tells this program when that one
+/// key goes down and tells it about no other key, and it takes no permission. It is Wilco's only from "on" to "off", which the
+/// listener says while there is something to stop; the rest of the time the key is the front app's. The keys Wilco presses go
+/// straight to an app, so they never set it off.
+final class StopKey {
+    static var one: StopKey!
+    let code: UInt32, mods: UInt32
+    var ref: EventHotKeyRef?, wanted = false, down = false
+    init(_ code: CGKeyCode, _ flags: CGEventFlags) {
+        self.code = UInt32(code)
+        mods = UInt32((flags.contains(.maskCommand) ? cmdKey : 0) | (flags.contains(.maskShift) ? shiftKey : 0)
+            | (flags.contains(.maskAlternate) ? optionKey : 0) | (flags.contains(.maskControl) ? controlKey : 0))
+    }
+    func listen() {
+        StopKey.one = self
+        let kinds = [kEventHotKeyPressed, kEventHotKeyReleased].map { EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0)) }
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            StopKey.one.moved(down: GetEventKind(event) == UInt32(kEventHotKeyPressed)); return noErr
+        }, kinds.count, kinds, nil, nil)
+    }
+    func set(_ on: Bool) {
+        wanted = on
+        if on && ref == nil {
+            let e = RegisterEventHotKey(code, mods, EventHotKeyID(signature: 0x57696C63, id: 1), GetApplicationEventTarget(), 0, &ref)
+            if e != noErr { ref = nil; print("macOS did not give it the key: \(e)") }
+        } else if !on && !down, let r = ref {
+            UnregisterEventHotKey(r); ref = nil
+        }
+    }
+    /// Given back only once it is up again: a key held down repeats, and the front app would get the rest of it (an Esc that
+    /// closes something). After three seconds it is given back all the same.
+    func moved(down now: Bool) {
+        down = now
+        if now {
+            print("pressed")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in if down && !wanted { down = false; set(false) } }
+        } else if !wanted { set(false) }
+    }
+}
+
 /// Markdown marks read badly as plain text on the screen.
 func plain(_ s: String) -> String {
     s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2336,6 +2512,25 @@ case "overlay":
     app.setActivationPolicy(.accessory)
     overlayDelegate = Overlay(parent: opt("--parent").flatMap { pid_t($0) })
     app.delegate = overlayDelegate
+    app.run()
+case "stopkey":
+    // vd stopkey [--key esc]: "on" and "off" on stdin, "pressed" on stdout. Ends when the listener does.
+    // "ctrl+option+#1" is a key by its place on the keyboard, the way the Settings window takes it down: what is printed on a
+    // key depends on the layout.
+    let asked = (opt("--key") ?? "esc").lowercased().replacingOccurrences(of: " ", with: "")
+    let place = asked.split(separator: "+").last.flatMap { $0.hasPrefix("#") ? CGKeyCode($0.dropFirst()) : nil }
+    guard let (named, flags, _) = parseKey(place.map { asked.replacingOccurrences(of: "#\($0)", with: "esc") } ?? asked) else {
+        FileHandle.standardError.write("no such key\n".data(using: .utf8)!); exit(2)
+    }
+    let code = place ?? named
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)               // no window, no Dock icon, never in front
+    let stopKey = StopKey(code, flags)
+    stopKey.listen()
+    Thread.detachNewThread {
+        while let line = readLine() { DispatchQueue.main.async { stopKey.set(line == "on") } }
+        exit(0)
+    }
     app.run()
 case "show":
     // vd show --id X [--state busy|ready|warn] [--status "words"] [--answer "words"] [--quit]
@@ -2432,6 +2627,7 @@ case "own-click":
     exit(1)
 case "mcp":
     guard AXIsProcessTrusted() else { FileHandle.standardError.write("no \(controlPage) permission\n".data(using: .utf8)!); exit(3) }
+    clearLeftPictures()
     runMCP(Session(shared: sharedArgs(), logPath: opt("--log")))
 case "fixture":
     let app = NSApplication.shared

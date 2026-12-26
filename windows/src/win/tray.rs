@@ -12,8 +12,10 @@
 
 use super::apps::{self, wide};
 use crate::again::Again;
+use crate::alone::{self, Other, Verdict};
 use crate::notify;
 use crate::opening::{Next, Opening};
+use crate::python;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::fs::OpenOptions;
@@ -24,18 +26,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_ENDED: u32 = WM_APP + 2;
+/// Sent by a second Wilco before it ends. HERE: this one is open and shows itself.
+const WM_OPENED_AGAIN: u32 = WM_APP + 3;
+const WM_SHOW: u32 = WM_APP + 4;
+const HERE: usize = 1;
 const TIMER_RESTART: usize = 1;
 const TIMER_KILL: usize = 2;
 const TIMER_AGAIN: usize = 3;
@@ -49,6 +56,7 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const CHOICES: &[(&str, &str, &str, &[(&str, &str)])] = &[
     ("yes", "VD_YES", "Before it buys, sends or deletes", &[("", "Ask; a plain \u{201C}yes\u{201D} is enough"), ("named", "Ask; I say the action (\u{201C}yes, delete\u{201D})")]),
     ("confirmS", "VD_CONFIRM_S", "Wait for my answer", &[("25", "25 seconds"), ("15", "15 seconds"), ("45", "45 seconds"), ("90", "90 seconds")]),
+    ("stopKey", "VD_STOP_KEY", "Key that stops it", &[("", "Esc"), ("f13", "F13, for a switch or a spare key"), ("off", "No key")]),
     ("rate", "VD_RATE", "Speaking speed", &[("", "Normal"), ("150", "Slower"), ("230", "Faster")]),
     ("patience", "VD_PATIENCE", "Wait for the rest of a sentence", &[("2", "2 s"), ("1", "1 s"), ("3", "3 s"), ("5", "5 s")]),
     ("pause", "VD_PAUSE", "A pause this long ends what I said", &[("800", "0.8 s"), ("600", "0.6 s"), ("1200", "1.2 s"), ("1600", "1.6 s")]),
@@ -80,7 +88,7 @@ enum Act {
     Flag(&'static str),
     EditSettings,
     Check,
-    Log,
+    Heard,
     Quit,
 }
 
@@ -96,6 +104,7 @@ struct Tray {
     started: Option<Instant>,
     /// It was asked to end: Stop, or a changed setting.
     asked: bool,
+    quitting: bool,
     restart_when_done: bool,
     again: Again,
     /// It ended by itself and starts again when the timer rings, as it was.
@@ -127,6 +136,15 @@ fn home() -> PathBuf {
     h
 }
 
+/// "Show what it heard": the last lines with their words, for the person, as long as Wilco is open. wilco.log, which stays,
+/// only counts words.
+fn heard_file() -> PathBuf {
+    home().join("run").join("what-it-heard.log")
+}
+fn forget_heard() {
+    let _ = std::fs::remove_file(heard_file());
+}
+
 fn on_path(names: &[&str]) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
@@ -148,14 +166,6 @@ pub fn claude_path() -> Option<PathBuf> {
         return Some(local);
     }
     on_path(&["claude.exe"]).or_else(|| on_path(&["claude.cmd"]))
-}
-
-fn python_path() -> Option<PathBuf> {
-    let win = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("py.exe");
-    if win.is_file() {
-        return Some(win);
-    }
-    on_path(&["py.exe"])
 }
 
 /// Speech to text: Larynx with `serve` (VD_LARYNX), else Windows' own recognizer through stt.ps1.
@@ -294,29 +304,49 @@ fn tip_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     d
 }
 
+// While Windows shows an icon, it can hand this thread a message, and `proc` needs TRAY: it is never held meanwhile.
 fn add_icon() {
-    TRAY.with(|t| {
+    let mut d = TRAY.with(|t| {
         let t = t.borrow();
-        let mut d = tip_data(t.hwnd, t.icon_off, &format!("Wilco: {}", t.status));
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &d);
-            d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
-        }
+        tip_data(t.hwnd, t.icon_off, &format!("Wilco: {}", t.status))
     });
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &d);
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+    }
 }
 
 fn set_status(s: &str) {
-    TRAY.with(|t| {
+    let d = TRAY.with(|t| {
         let mut t = t.borrow_mut();
         t.status = s.to_string();
         let low = s.to_lowercase();
         let on = t.running && !low.starts_with("asleep") && !low.starts_with("not listening") && s != "Off";
-        let d = tip_data(t.hwnd, if on { t.icon_on } else { t.icon_off }, &format!("Wilco: {s}"));
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-        }
+        tip_data(t.hwnd, if on { t.icon_on } else { t.icon_off }, &format!("Wilco: {s}"))
     });
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+/// A few words beside the clock that go away by themselves: nobody has to close them, and the keyboard stays where it is.
+fn balloon(title: &str, text: &str) {
+    let mut d = TRAY.with(|t| {
+        let t = t.borrow();
+        tip_data(t.hwnd, t.icon_on, &format!("Wilco: {}", t.status))
+    });
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    for (i, c) in title.encode_utf16().take(63).enumerate() {
+        d.szInfoTitle[i] = c;
+    }
+    for (i, c) in text.encode_utf16().take(255).enumerate() {
+        d.szInfo[i] = c;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
 }
 
 // ---------------------------------------------------------------- the menu, built fresh each time it opens
@@ -453,7 +483,7 @@ fn build_menu() -> HMENU {
         label(sm, "Changes apply the next time it starts listening; if it is listening now, it restarts.");
         sub(menu, "Settings", sm);
         item(menu, &mut acts, "Check setup\u{2026}", Act::Check, false, true, false);
-        item(menu, &mut acts, "Show what it heard (log)", Act::Log, false, true, false);
+        item(menu, &mut acts, "Show what it heard", Act::Heard, false, true, false);
         sep(menu);
         item(menu, &mut acts, "Quit Wilco", Act::Quit, false, true, false);
         TRAY.with(|t| t.borrow_mut().acts = acts);
@@ -575,9 +605,12 @@ fn run_act(a: Act) {
             let _ = Command::new("notepad.exe").arg(settings_path()).spawn();
         }
         Act::Check => welcome(),
-        Act::Log => {
-            let f = home().join("wilco.log");
-            let _ = OpenOptions::new().create(true).append(true).open(&f);
+        Act::Heard => {
+            let f = heard_file();
+            if !f.exists() {
+                let _ = std::fs::create_dir_all(home().join("run"));
+                let _ = std::fs::write(&f, "What Wilco hears is written here while it is open, and deleted when you quit it.\r\n");
+            }
             open(&f.to_string_lossy());
         }
         Act::Quit => quit(),
@@ -760,8 +793,8 @@ fn missing() -> Vec<Need> {
     if claude_path().is_none() {
         out.push(Need { what: "Claude Code", fix: "does the work; signs in with your Claude account", url: "https://docs.claude.com/en/docs/claude-code/setup" });
     }
-    if python_path().is_none() {
-        out.push(Need { what: "Python", fix: "Wilco's listening runs on it (python.org, with the \u{201C}py launcher\u{201D})", url: "https://www.python.org/downloads/windows/" });
+    if python::find().is_none() {
+        out.push(Need { what: "Python", fix: "Wilco's listening runs on it: version 3.9 or newer (python.org)", url: "https://www.python.org/downloads/windows/" });
     }
     out
 }
@@ -774,7 +807,12 @@ fn welcome() {
     let running = TRAY.with(|t| t.borrow().running);
     if needs.is_empty() && (any || !chosen.is_empty()) {
         let who = if any { "It may use any app except terminals and password managers".to_string() } else { format!("It may use: {}", chosen.join(", ")) };
-        let text = format!("{who}.\n\nChoose Start listening in Wilco's menu (the tick-w by the clock), then just talk. When you pause, what you said is sent. Say \u{201C}stop\u{201D} at any time. Anything that spends, sends or deletes waits for your yes.{}",
+        let key = match get_str(&m, "stopKey").as_str() {
+            "off" => "",
+            "f13" => ", or press F13",
+            _ => ", or press Esc",
+        };
+        let text = format!("{who}.\n\nChoose Start listening in Wilco's menu (the tick-w by the clock), then just talk. When you pause, what you said is sent. Say \u{201C}stop\u{201D} at any time{key}. Anything that spends, sends or deletes waits for your yes.{}",
             if running { "" } else { "\n\nStart listening now?" });
         let r = message("Wilco is ready", &text, if running { MB_OK } else { MB_YESNO });
         if r == IDYES && !running {
@@ -840,8 +878,12 @@ fn listen(back: Option<&'static str>) -> std::io::Result<()> {
             cmd.env("PATH", p);
         }
     }
+    if let Some(p) = python::find() {
+        cmd.env("VD_PYTHON", p.path); // talk.ps1 takes this one, and looks for none itself
+    }
     cmd.env("VD_LISTEN", "1").env("VD_LISTEN_NOW", if back == Some("paused") { "0" } else { "1" });
     cmd.env("VD_HOME", &h).env("VD_ID", &id).env("VD_MODEL", model(&m)).env("VD_CAME_BACK", back.unwrap_or_default());
+    cmd.env("VD_HEARD", heard_file());
     let voice = get_str(&m, "voice");
     if voice == "-" {
         cmd.env("VD_SPEAK", "0");
@@ -869,13 +911,18 @@ fn listen(back: Option<&'static str>) -> std::io::Result<()> {
         cmd.env("VD_ANY", "1");
     }
     cmd.env_remove("CLAUDECODE");
-    let log = h.join("wilco.log");
-    let mut f = OpenOptions::new().create(true).append(true).open(&log)?;
-    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let why = back.map(|b| format!(" again, it ended by itself ({b})")).unwrap_or_default();
-    let _ = writeln!(f, "\n--- {when} start{why}: {} ({})", if any { "any app".to_string() } else { chosen.join(", ") }, model(&m));
-    let (out, err) = (f.try_clone()?, f.try_clone()?);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).creation_flags(CREATE_NO_WINDOW);
+    if std::env::var("VD_NO_LOG").is_ok_and(|v| v == "1") {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        let log = h.join("wilco.log");
+        let mut f = OpenOptions::new().create(true).append(true).open(&log)?;
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let why = back.map(|b| format!(" again, it ended by itself ({b})")).unwrap_or_default();
+        let _ = writeln!(f, "\n--- {when} start{why}: {} ({})", if any { "any app".to_string() } else { chosen.join(", ") }, model(&m));
+        let (out, err) = (f.try_clone()?, f.try_clone()?);
+        cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    }
+    cmd.stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
     let mut child: Child = cmd.spawn()?;
     let job = unsafe {
         let job = CreateJobObjectW(None, PCWSTR::null()).ok();
@@ -1008,7 +1055,11 @@ fn restart_if_running() {
 }
 
 fn quit() {
-    TRAY.with(|t| t.borrow_mut().child_stdin = None);
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        t.quitting = true;
+        t.child_stdin = None;
+    });
     let deadline = Instant::now() + Duration::from_secs(3);
     while TRAY.with(|t| t.borrow().running) && Instant::now() < deadline {
         unsafe {
@@ -1020,14 +1071,71 @@ fn quit() {
         std::thread::sleep(Duration::from_millis(100));
     }
     kill_job();
-    TRAY.with(|t| {
+    forget_heard();
+    let d = TRAY.with(|t| {
         let t = t.borrow();
-        let d = tip_data(t.hwnd, t.icon_off, "");
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &d);
-        }
+        tip_data(t.hwnd, t.icon_off, "")
     });
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+    }
     std::process::exit(0);
+}
+
+// ---------------------------------------------------------------- one Wilco at a time
+
+/// Whether this is the only Wilco of this person. If not, the one that is open shows itself, and this one ends.
+fn the_only_one() -> bool {
+    let (name, class) = (wide("Local\\WilcoIsOpen"), wide("WilcoTray"));
+    // Held until this program ends, however it ends. Without one (a Wilco with more rights made it), the window decides.
+    let lock = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.ok();
+    let mut ours = false;
+    let free = || {
+        match lock.filter(|_| !ours) {
+            Some(l) => ours = matches!(unsafe { WaitForSingleObject(l, 100) }, WAIT_OBJECT_0 | WAIT_ABANDONED),
+            None if ours => std::thread::sleep(Duration::from_millis(100)), // a second look at the other one's window
+            None => ours = true,
+        }
+        ours
+    };
+    let other = || unsafe {
+        let Ok(w) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else { return Other::None };
+        let (mut pid, mut said) = (0u32, 0usize);
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid); // this one was just opened by the person, so it may pass that on
+        let _ = SendMessageTimeoutW(w, WM_OPENED_AGAIN, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut said));
+        if said == HERE { Other::ShowsItself } else { Other::Silent }
+    };
+    let from = Instant::now();
+    let more = || from.elapsed() < Duration::from_secs(6); // quitting takes 3 at most
+    match alone::verdict(more, free, other) {
+        Verdict::GoOn => true,
+        Verdict::End => false,
+        Verdict::SayAndEnd => {
+            message("Wilco is open already", "Its tick-w is by the clock, maybe behind the small arrow (^). To open this Wilco instead, choose Quit Wilco in that one's menu first, then open this one again.", MB_OK);
+            false
+        }
+    }
+}
+
+/// Somebody opened Wilco while it was open.
+fn show_itself() {
+    let (hwnd, running, status) = TRAY.with(|t| {
+        let t = t.borrow();
+        (t.hwnd, t.running, t.status.clone())
+    });
+    unsafe {
+        let window = GetLastActivePopup(hwnd);
+        if window != hwnd && IsWindowVisible(window).as_bool() {
+            let _ = SetForegroundWindow(window); // what it asked is still open
+            return;
+        }
+    }
+    if running {
+        balloon("Wilco is open already", &format!("{status}. Its menu is at the tick-w, here by the clock."));
+    } else {
+        welcome();
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1058,6 +1166,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return LRESULT(1);
             }
+            LRESULT(0)
+        }
+        WM_OPENED_AGAIN => {
+            // Answered at once, because the other one waits for it; shown after that.
+            if TRAY.with(|t| t.borrow().quitting) {
+                return LRESULT(0);
+            }
+            let _ = PostMessageW(Some(hwnd), WM_SHOW, WPARAM(0), LPARAM(0));
+            LRESULT(HERE as isize)
+        }
+        WM_SHOW => {
+            show_itself();
             LRESULT(0)
         }
         WM_ENDED => {
@@ -1094,6 +1214,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_ENDSESSION => {
+            // The PC is shut down or its person signs out: Windows ends this program after this, without another word.
+            if wp.0 != 0 {
+                kill_job();
+                forget_heard();
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -1112,7 +1240,7 @@ fn check() -> i32 {
     println!("helpers: {}", helpers().display());
     println!("home: {}", home().display());
     println!("claude: {}", show(claude_path()));
-    println!("python: {}", show(python_path()));
+    println!("python: {}", python::find().map(|p| format!("{} ({})", p.path.display(), p.version)).unwrap_or_else(|| "missing".into()));
     println!("speech to text: {}", recognizer().unwrap_or_else(|| "missing".into()));
     println!("microphone switches: {}", if mic_allowed() { "on" } else { "off" });
     println!("microphone: {}", match super::mic::check() { Ok(n) => format!("allowed ({n})"), Err(e) => format!("not allowed ({e})") });
@@ -1130,11 +1258,14 @@ pub fn main() -> i32 {
     if std::env::args().any(|a| a == "--check") {
         return check();
     }
+    if !the_only_one() {
+        return 0;
+    }
+    forget_heard(); // left by a Wilco that was killed, or by a PC that was switched off
     let id = format!("wilco{}", std::process::id());
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class = wide("WilcoTray");
-        let second = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).is_ok(); // another Wilco is open already
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
         // Titled like the pill's window, so the pill's news reaches it too (never shown).
@@ -1153,8 +1284,7 @@ pub fn main() -> i32 {
             t.taskbar_created = RegisterWindowMessageW(PCWSTR(tc.as_ptr()));
         });
         add_icon();
-        // A second Wilco does not: two would answer the same voice.
-        if !second && listens_when_opened(&load()) {
+        if listens_when_opened(&load()) {
             TRAY.with(|t| t.borrow_mut().opening = Some((Opening::default(), Instant::now())));
             look(); // before the message below, which waits for a click
         }
@@ -1167,5 +1297,7 @@ pub fn main() -> i32 {
             DispatchMessageW(&msg);
         }
     }
+    kill_job(); // closed, not quit: what it had started must not write another line
+    forget_heard();
     0
 }

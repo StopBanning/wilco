@@ -4,6 +4,7 @@
 *.new
 # what a run leaves on this Mac: timings, the tool's log, audio pieces (deleted as read)
 /run/
+/commands.json
 __pycache__/
 .DS_Store
 /brand/explore/

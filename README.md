@@ -3,7 +3,8 @@
 <img src="brand/logo.svg" alt="Wilco" height="84">
 </picture></p>
 
-<p align="center"><b>Use your Mac by voice.</b><br>Say what you want done, and Wilco clicks, types and scrolls for you.</p>
+<p align="center"><b>A free, open source Skydive alternative for people who can't use a mouse or keyboard.</b><br>Say what you want done, and Wilco clicks, types and scrolls for you.<br>
+<sub>Wilco is its own project and isn't connected to OpenAI, who make Skydive.</sub></p>
 
 <p align="center">
 <a href="https://github.com/StopBanning/wilco/releases/latest"><img src="https://img.shields.io/github/v/release/StopBanning/wilco?label=download&color=2ea043" alt="Latest release"></a>
@@ -15,6 +16,7 @@
 <p align="center">
 <a href="#install">Install</a> ·
 <a href="#what-it-can-do">What it can do</a> ·
+<a href="#pick-your-ai">Pick your AI</a> ·
 <a href="#safety">Safety</a> ·
 <a href="#privacy">Privacy</a> ·
 <a href="#settings">Settings</a> ·
@@ -30,8 +32,8 @@ the way a screen reader does, and presses, types, scrolls and uses menus for you
 would. Anyone else is welcome too.
 
 It is free and open source (MIT). It runs on your Mac and needs no account with us. **For anyone with a disability,
-Wilco is free, all of it, always.** The one cost is the AI plan it uses (a Claude plan or an API key), which is
-between you and that company.
+Wilco is free, all of it, always.** The thinking is done by an AI you pick: Claude or Gemini. What that costs is between you
+and that company; [Pick your AI](#pick-your-ai) says what each one needs.
 
 **Help us test it.** If you have a disability and use a computer by voice, or would like to, we'd love to hear how
 Wilco works for you: what it got right, what it got wrong, what it should do. [Tell us how it went](https://github.com/StopBanning/wilco/issues/new/choose)
@@ -53,6 +55,11 @@ or reply where you found it.
   asleep when the talk in the room isn't for it, and wakes when you say its name. Enter, or any switch that sends
   Enter, also wakes it.
 - **Simple things at once:** sums, new tabs, searches and scrolling run on your Mac in under a second, with no model.
+- **Your own commands:** say "New command." Wilco asks for the words, then for what to do when it hears them, and says
+  back what it kept. Or say it in one go: "When I say lights out, pause the music and close every window." From then on
+  "Lights out." is enough. "What are my commands?", "Change the command lights out." and "Forget lights out." work, too,
+  and **Settings…** has them as a list. Before anything is sent, bought or deleted, Wilco still asks, and an own command is
+  never the yes to that.
 
 A small pill at the top of the screen shows what Wilco heard, what it is doing, and its answer, which is also read
 aloud.
@@ -71,8 +78,8 @@ aloud.
 ## Install
 
 **You need** a Mac with macOS 26 or later (or macOS 15 on Apple silicon, with
-[Larynx](https://github.com/StopBanning/larynx) for the speech) and a Claude plan that includes Claude Code (Pro or
-higher).
+[Larynx](https://github.com/StopBanning/larynx) for the speech) and either a Claude plan (Pro or higher) or a Google
+account. See [Pick your AI](#pick-your-ai).
 
 > [!TIP]
 > **Setting it up for someone, or comfortable with Terminal?** This one line downloads Wilco, puts it in Applications
@@ -90,30 +97,87 @@ higher).
    ... is free of malware"). That is expected: press **Done** (not Move to Trash). Then open **System Settings >
    Privacy & Security**, scroll down to Security, choose **Open Anyway** next to Wilco, and confirm. You only do this
    once. If you would rather build it yourself, see [From the source](#from-the-source).
-4. The setup window lists everything Wilco needs. Press **Set up everything**: each step opens by itself as soon as
-   the one before is done, is read aloud, and turns green. For each permission macOS shows its own box: choose
+4. The setup window lists everything Wilco needs. At the top, pick the AI that does the thinking; if you aren't sure,
+   leave it as it is. Press **Set up everything**: each step opens by itself as soon as the one before is done, is read
+   aloud, and turns green. For each permission macOS shows its own box: choose
    **Open System Settings** and turn on the switch next to Wilco (for Screen Recording, then choose **Quit & Reopen**;
    setup carries on by itself). When they are all green, Wilco starts.
 
    Can't use a mouse or trackpad yet? These few switches are the only clicks. Someone can press them for you, or
    Apple's Voice Control can ("Click Open System Settings").
 
+   **On macOS 27.3 or later**, the step for Accessibility looks different from what setup says. macOS calls the page
+   **System & App Protection Override**. Press **+**, pick Wilco, then choose **Override System Protections** (Apple's
+   page calls it Bypass System Protections), not **Choose Apps**: with Choose Apps, Wilco can't work in any other
+   app, and macOS may block its typing even in the ones you pick, while its setup still says everything is fine. Press
+   **OK** on each warning, choose **Allow System & App Protection Override**, and enter your password. These steps come
+   from [Apple's page](https://support.apple.com/en-us/149699) and other developers; we haven't tried them on 27.3
+   ourselves yet. If you gave Wilco this permission before you updated macOS, it stays.
+
 <p align="center"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/images/setup-dark.png">
-<img src="docs/images/setup-light.png" alt="The Set up Wilco window: Apple's command line tools, Claude Code, sign in to Claude, Microphone, Accessibility and Screen Recording, each turning green when done" width="560">
+<img src="docs/images/setup-light.png" alt="The Set up Wilco window: which AI does the thinking (Claude or Gemini), then Apple's command line tools, that company's program, signing in, Microphone, Accessibility and Screen Recording, each turning green when done" width="560">
 </picture></p>
 
-Wilco then lives in the menu bar. Its menu starts, pauses and stops listening; **Setup…** brings the setup window back,
-for example after a macOS update asks for permissions again. Updating Wilco keeps your permissions: every release is
-signed with the same key, so macOS knows it is still Wilco.
+Wilco then lives in the menu bar. Its menu starts, pauses and stops listening. **Start listening when Wilco opens**, in
+the same menu, is for whoever can't click: with it on (it turns on **Open at login** too), Wilco opens and listens by
+itself after a restart, once you are logged in. It is off until you turn it on, because then the microphone goes on
+without anybody asking for it. **Setup…** brings the setup window back, for example after a macOS update asks for
+permissions again. Updating Wilco keeps your permissions: every release is signed with the same key, so macOS knows it
+is still Wilco.
+
+## Pick your AI
+
+- **Claude**, by Anthropic. Needs a Claude plan that includes Claude Code (Pro or higher), and you have to be 18 or older. On
+  a personal plan Anthropic may use what you send to train its models, unless you
+  [turn that off](https://claude.ai/settings/data-privacy-controls).
+- **Gemini**, by Google. Needs a Google account, and you have to be 18 or older. Google doesn't offer it in every country;
+  setup tells you if it doesn't let your account in. The free plan has a limit that renews every week; paid plans give
+  more. On a personal account Google may use what you send to improve its products, and people there may
+  look at it ([Google's terms](https://antigravity.google/terms/)). Once you are signed in there is a button against that,
+  in setup and in **Settings…** under Brain: **Turn that off in my Google account**. It counts for the whole account, in
+  Google's Antigravity app too, and there you can turn it on again ("Enable Telemetry").
+
+Setup installs the company's own program for it: Claude Code or Google's Antigravity CLI. You sign in there, and Wilco
+never sees your password or your sign-in. You can change your mind any time in **Settings…**. The new one takes over
+once it is installed and signed in; until then the one before goes on, so you are never left without your voice control.
+
+Once another one is set up, your voice is enough: "Change the AI to Gemini." Wilco names the company your words go to from
+then on and waits for your yes. That works even when the one in use can't go on, for example because its plan is used up.
+Wilco never switches by itself, because what it hears and sees would then go to another company.
+
+We tested most with Claude. Gemini does the same things in our tests and takes one to two seconds longer for each request.
+That was with a paid plan, and even there Google's five-hour limit ran out halfway through our last test. Wilco tells you when
+that happens, and when Google says it renews. Nobody has tried Google's free plan with Wilco yet. If you do,
+[tell us how far it got you](https://github.com/StopBanning/wilco/issues/new/choose).
 
 ## Safety
 
 - **Your yes first.** Anything that buys, sends, deletes, quits or closes waits for you: Wilco asks out loud and on
   screen, and nothing happens until you say "yes" or press Yes. Silence, "no" or "stop" means it isn't done.
+- **When a "yes" could be a noise, it asks again.** Speech-to-text sometimes turns the sound of a machine, like a
+  ventilator, into a word like "Yeah". When Wilco can't be sure that you said it, it asks you to name the action: "yes,
+  send". Nobody has tried it beside a real ventilator yet, so if you use one, set **Before it buys, sends or deletes** in
+  Settings to **Ask; I say the action**: then a plain "yes" never counts.
 - **Never:** terminals (where one misheard word could run a command), password managers, or password fields. It never
   opens a program or script.
-- **Stop any time:** say "stop" (or "cancel", "never mind"), or press the stop button on the pill.
+- **Stop any time:** press **Esc**, say "stop" (or "please stop", "cancel", "never mind"), or press the stop button on
+  the pill. What it had begun stays stopped, also when you ask for something else right away. While it works, "wait" and
+  "hold on" stop it too.
+- **Esc stays yours:** macOS lends Wilco that one key only while it works, asks or talks. The rest of the time it goes to
+  your apps as always. For a switch, or if another key is easier to reach, choose
+  that key in Settings (a letter needs Control, Option or Command with it), or no key at all.
+- **While it talks, it can't hear you:** its microphone is off, so that it doesn't answer itself. Esc and the stop button
+  cut it short.
+- **Nothing done late after an outage:** when your AI can't be reached, because the internet or the company's service is
+  down, Wilco says so and keeps trying for about a minute. Then it drops the request and tells you, instead of doing it
+  minutes later, and it says when the AI is back.
+- **Only Wilco's three tools:** the AI can look at the app, act in it, and switch to another app you share. The company's
+  other tools (running commands, reading or changing files, browsing by itself) are turned off, and if Gemini
+  ever used one all the same, Wilco stops it at once and tells you.
+- **Back by itself after a crash:** if Wilco's own program ends in the middle of something, everything it had started ends
+  with it, so nothing goes on clicking without you. The app then starts it again as it was: listening, asleep, or with
+  its microphone off. It tells you, and it never does what you had asked for a second time by itself.
 - **Only what it sees:** it refuses to press something that changed since it last looked, and a mouse click only lands
   on the app it is working in.
 
@@ -121,28 +185,41 @@ signed with the same key, so macOS knows it is still Wilco.
 
 - **Your voice stays on your Mac.** Each piece of sound is turned into text on the Mac (by Larynx, or macOS's own
   recognizer) and deleted at once.
-- **Only while awake.** What you say goes to Claude, through your own Claude Code, only while Wilco is awake. Asleep,
-  nothing is sent anywhere.
-- **No account, no analytics.** There is no Wilco server. A timing log of each request stays on your Mac
-  (`VD_NO_LOG=1` turns it off).
+- **What goes to the AI:** your words, as text, and what Wilco needs to see for them: the text in the window it is working
+  in, and a picture of that window. They go to the company you picked, through its own program on your Mac, and to nobody
+  else. [Pick your AI](#pick-your-ai) says what each company may do with them.
+- **Only while awake.** Asleep, nothing is sent anywhere. When the AI doesn't answer, Wilco checks whether its address can
+  be reached; that check sends nothing.
+- **No account, no analytics.** There is no Wilco server. A log of each request stays on your Mac: when, how long and what
+  kind of step, never what was said (`VD_NO_LOG=1` turns it off). "Show what it heard" in Wilco's menu holds the last 200
+  lines, only while Wilco is open.
+- **Your own commands** are kept on your Mac, in `commands.json` in Wilco's own folder
+  (`~/Library/Application Support/Wilco`): the words, and what they stand for. When you say one, what it stands for goes to
+  the AI like any other request.
+- **Up to 0.1.9 more was kept.** Wilco sent none of those files anywhere (a Time Machine backup can hold older copies).
+  Wilco's log held the words, too; the first time 0.1.10 listens, it takes them out. Claude Code kept every talk, with a
+  picture of each window Wilco looked at, in `~/.claude/projects/-`, and the text of windows where a step didn't work in
+  `~/Library/Caches/claude-cli-nodejs/-`. It no longer does. Wilco doesn't touch what is there already; you can delete
+  those two folders. (They hold the talks that were started from the top of your disk, as Wilco's are.)
 
 ## What it costs
 
-Wilco itself costs nothing. The thinking is done by Claude Code on your own Claude plan; Claude Code needs a paid plan
-(Pro or higher). One request is usually a few seconds of the model's time, and Wilco sleeps through conversations that
-aren't for it, so it doesn't spend your plan on them.
+Wilco itself costs nothing. The thinking runs on your own plan with the company you picked: Claude needs a paid one,
+Gemini starts with a free Google account. One request is usually a few seconds of the model's time, and Wilco sleeps
+through conversations that aren't for it, so it doesn't spend your plan on them. When a plan's limit is reached, Wilco
+says so, and says when it should work again if the company tells it.
 
-Keep Claude Code up to date (`claude update`). The newest versions use Sonnet 5.6, which keeps its answers shorter, so
-you wait less before you can speak again.
+With Claude, keep Claude Code up to date (`claude update`). The newest versions use Sonnet 5.6, which keeps its answers
+shorter, so you wait less before you can speak again.
 
 ## Settings
 
-**Settings…** in the menu changes which apps Wilco may use, how it asks before acting, the Claude model, its name and
-voice, how patiently it listens, and the pill's look.
+**Settings…** in the menu changes which apps Wilco may use, how it asks before acting, your own commands, the key that
+stops it, the AI and its model, its name and voice, how patiently it listens, and the pill's look.
 
 <p align="center"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
-<img src="docs/images/settings-light.png" alt="Wilco Settings: apps, asking before it buys, sends or deletes, the Claude model, its name and voice" width="520">
+<img src="docs/images/settings-light.png" alt="Wilco Settings: apps, asking before it buys, sends or deletes, the AI and its model, its name and voice" width="520">
 </picture></p>
 
 Its name is up to you: call it anything, and it wakes to "Hey" and that name. Names of two or three syllables that
@@ -169,16 +246,19 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 |---|---|
 | `VD_TEACH=1` | Once: say "Hey" and its name three times, and it learns how it hears *your* voice say it (kept on your Mac). Helps with accents and speech that is hard for speech-to-text. |
 | `VD_NAME` | Its name, and so its wake phrase. Heard by how it sounds, so near spellings count. |
-| `VD_MODEL` | The Claude model (default `sonnet`, the best in our tests). `opus` did as well but costs more to run. `haiku` costs the least, but in every test session it missed a request or lost part of a list. |
+| `VD_AI` | The AI that does the thinking, hands-free: `claude` (default) or `gemini`. Its company's program must be installed and signed in. |
+| `VD_MODEL` | Its model. Claude: `sonnet` (default, the best in our tests); `opus` did as well but costs more to run; `haiku` costs the least, but in every test session it missed a request or lost part of a list. Gemini: `gemini-4-hydrogen-low` (default) or `gemini-helium-low`. |
 | `VD_THEME` | The pill's look: `glass` (default), `white` or `black`. |
 | `VD_TEXT_SCALE` | Bigger words on the pill, for example `1.5`. |
 | `VD_MARK` | The status mark: `top` (default), `badge`, `pill` or `none`. |
 | `VD_GLOW=0` | No glow around the screen while it works. |
 | `VD_SOUNDS=0` | No sounds. |
 | `VD_SLOW_NOTICE` | Seconds of waiting on the AI before Wilco says "Still working on it" (default 20; again, more plainly, at 60). 0 turns it off. |
+| `VD_GIVE_UP` | Seconds it keeps trying after it said that it can't reach the AI, before it drops the request (default 45). |
 | `VD_SPEAK=0` | Nothing read aloud. `VD_VOICE` and `VD_RATE` pick the voice and speed. |
 | `VD_YES=named` | Say the action to approve it ("yes, delete") instead of a plain "yes". |
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
+| `VD_STOP_KEY` | The key that stops it while it works, asks or talks: `esc` (default), `f13` or another key, or `off`. |
 | `VD_SLEEP_MIN` | Minutes with no request before it falls asleep (default 5). |
 | `VD_SLEEP_IGNORED` | Things not meant for it before it falls asleep (default 3, counted since your last request). Things you tell it for a request that's coming don't count, up to 8. |
 | `VD_CLOSE_MIN` | Minutes asleep before the microphone turns off (default 0: it stays on, so its name wakes it however long it has slept). |
@@ -186,6 +266,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_PAUSE` | Milliseconds of quiet that end what you said (default 800). |
 | `VD_PATIENCE` | Seconds it waits for the rest when what you said sounds unfinished (default 2). Raise it if you need longer pauses. |
 | `VD_MIN_LEVEL` | How loud a sound must be to count as speech (default 0.004). Raise it if a TV gets picked up; lower it if a soft voice is missed. |
+| `VD_VOICE_FILTER=0` | Go only by how loud a sound is. Otherwise, on macOS 15 and later, Wilco also asks the Mac's own voice filter whether somebody is speaking when a machine is running nearby. |
 | `VD_SPEECH` | `larynx` or `apple`: which on-device speech-to-text to use (default: Larynx when installed). |
 | `VD_LARYNX` | Where Larynx's `larynx` program is, if it isn't in Applications. |
 
@@ -197,18 +278,24 @@ users).
 
 ```
 microphone → ears (cuts speech at your pauses) → speech to text, on the Mac → hear.py (wake, sleep, yes/no)
-           → Claude Code, whose only tools are vd's look and do → the app you asked about
+           → Claude or Gemini, whose only tools are vd's look and do → the app you asked about
 ```
+
+**In a noisy room** Wilco learns how loud the room is and listens for what stands out from it. We tried it with made-up
+noise from machines (a ventilator, an oxygen machine, a CPAP, fans, a dishwasher), music and a crowd, and it picked out
+9 of 10 requests whole. What still goes wrong is a video or TV that talks out loud: turn it down or pause it first.
 
 | File | What it is |
 |---|---|
 | `menubar.swift` | The Wilco app: menu bar, setup window and Settings. |
 | `ears.swift` | Listens to the microphone and cuts what you say at your pauses; also macOS's own speech-to-text. |
-| `hear.py` | Turns each piece into text, wakes and sleeps, asks for your yes, and sends requests to Claude Code. |
+| `hear.py` | Turns each piece into text, wakes and sleeps, asks for your yes, and sends requests to the AI (Claude Code, unless you picked another). |
+| `gemini.py`, `as_claude.py` | Let Google's own program do the work in Claude Code's place, with only Wilco's tools. |
 | `wake.py` | Hears its name at the start of what you say, by sound, for any name. |
+| `commands.py` | A person's own commands: makes them by voice, and knows what their words stand for. |
 | `instant.py` | Runs simple requests itself, with no model, in under a second. |
-| `vd.swift` | The eyes and hands: a small tool server Claude uses to look at an app and act in it. It also draws the pill. |
-| `prompt.txt` | Wilco's instructions to Claude. |
+| `vd.swift` | The eyes and hands: a small tool server the AI uses to look at an app and act in it. It also draws the pill. |
+| `prompt.txt` | Wilco's instructions to the AI. |
 | `talk.sh`, `listen.sh` | Start it from the terminal: typing, or hands-free. |
 
 ### From the source
