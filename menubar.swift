@@ -481,7 +481,37 @@ final class Setup: ObservableObject {
     /// "Set up everything": macOS asks for each permission on its own, so the walk opens the next one by itself as soon
     /// as the one before turns green. It survives Screen Recording's "Quit & Reopen" (kept in the settings).
     @Published var walking = defaults.bool(forKey: "setupWalking")
-    var waitingOn: String?
+    @Published var waitingOn: String? { didSet { if waitingOn != oldValue { waitingSince = Date() } } }
+    var waitingSince = Date()
+    /// One step in plain words, for the walk: what it is for, what to press, and what to do when nothing came up. A person who has never seen this must know the next click (Colin, 25 Dec 2026: "I can't imagine how a new user would feel").
+    struct Guide { let title: String, todo: [String], stuck: String, button: String }
+    var guide: Guide? {
+        guard walking, let id = waitingOn else { return nil }
+        switch id {
+        case "move": return Guide(title: "Move Wilco to your Applications folder", todo: ["Click **Move it**. Wilco opens again by itself."], stuck: "", button: "Move it")
+        case "mic": return Guide(title: "Let Wilco hear you", todo: ["Click **Allow** in the little box that pops up."], stuck: "No box?", button: "Open the microphone settings")
+        case "ax":
+            if reach() == .someApps { return Guide(title: "Almost: let Wilco work in every app", todo: ["In System Settings, click the **\u{24D8}** next to **Wilco**.", "Turn on **Control Your Entire Mac and All Apps**."], stuck: "Don't see System Settings?", button: "Open System Settings") }
+            return ControlPage.here == .protection
+                ? Guide(title: "Let Wilco click and type for you", todo: ["In System Settings, click the **+** under the list.", "Click **Wilco** in the little menu.", "Choose **Override System Protections**.", "Click OK on the warnings, and type your Mac password."], stuck: "Don't see System Settings?", button: "Open System Settings")
+                : Guide(title: "Let Wilco click and type for you", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**."], stuck: "No box?", button: "Open System Settings")
+        case "screen": return Guide(title: "Let Wilco see the window it works in", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**.", "Click **Quit & Reopen**. Wilco comes back here by itself."], stuck: "No box?", button: "Open System Settings")
+        case "signin": return Guide(title: "Sign in to \(brain.account)", todo: ["Your browser opens. Sign in there.", "Then come back to this window."], stuck: "No browser?", button: "Sign in")
+        case "larynx": return Guide(title: "Get Larynx, so Wilco can hear you", todo: ["Its download page opens. Download it and open it once.", "Then come back to this window."], stuck: "No page?", button: "Get Larynx")
+        default: return nil
+        }
+    }
+    /// The way on when nothing came up: straight to the page, not once more the question macOS may have swallowed.
+    func unstick() {
+        switch waitingOn {
+        case "mic": if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { act("mic") }; openPane("Privacy_Microphone")
+        case "ax": openPane("Privacy_Accessibility")
+        case "screen": openPane("Privacy_ScreenCapture")
+        case let id?: act(id)
+        case nil: break
+        }
+    }
+    func stopWalking() { walking = false; defaults.set(false, forKey: "setupWalking"); waitingOn = nil }
     var opened: String?          // the step that was opened last, by the walk or with its own button
     var lastReach: Reach?
     var onAllDone: (() -> Void)?
@@ -588,7 +618,7 @@ final class Setup: ObservableObject {
             return "All set. Wilco may use \(reach() == .someApps ? "the apps you chose in System Settings" : "any app") except terminals and password managers, and asks before it buys, sends or deletes."
         }
         guard walking else { return "One button does it all: each step opens by itself, one after another. Or press a step's own button." }
-        return "Each step opens by itself when the one before is done. " + (everyAppQuestion == nil ? "Turn Wilco on in each list that opens." : "Each one says what to press.")
+        return "One step at a time."
     }
     func act(_ id: String) {
         opened = id
@@ -690,20 +720,19 @@ struct SetupView: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Set up Wilco").font(.title2.bold())
-                    Text("A few minutes, once. Each step turns green by itself.").foregroundStyle(.secondary)
+                    Text(setup.walking ? "A few minutes, once." : "A few minutes, once. Each step turns green by itself.").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Toggle("Read steps aloud", isOn: Binding(get: { speakSetup }, set: { speakSetup = $0; if !$0 { setupSpeech?.terminate() } }))
                     .toggleStyle(.switch).controlSize(.small).font(.callout)
             }
+            if !setup.walking {      // while it goes step by step only the step that is up is there
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "hand.raised").foregroundStyle(.secondary).padding(.top, 2)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Can't use a mouse or trackpad yet? macOS asks for a few clicks here, before Wilco can help. Someone can click them for you, or Apple's Voice Control can: say \"Click\" and the button's name.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("Open Voice Control") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?VoiceControl")!)
-                    }.buttonStyle(.link).font(.callout)
+                    voiceControl
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -718,9 +747,12 @@ struct SetupView: View {
                 }
                 AboutAI(brain: setup.brain).font(.callout)
             }
+            }
+            if let g = setup.guide { guided(g) } else if setup.walking { waitingForDownloads } else {
             ViewThatFits(in: .vertical) {
                 list
                 ScrollViewReader { to in ScrollView { list }.onChange(of: setup.waitingOn) { _, step in withAnimation { to.scrollTo(step, anchor: .center) } } }
+            }
             }
             Divider()
             HStack {
@@ -730,14 +762,48 @@ struct SetupView: View {
                 if setup.allDone {
                     Button("Start Wilco") { start() }.keyboardShortcut(.defaultAction).controlSize(.large)
                 } else {
-                    Button(setup.walking ? "Setting up…" : "Set up everything") { setup.setUpEverything() }
-                        .keyboardShortcut(.defaultAction).controlSize(.large).disabled(setup.walking)
+                    if setup.walking { voiceControl; Button("Show all steps") { setup.stopWalking() }.controlSize(.large) }
+                    else { Button("Set up everything") { setup.setUpEverything() }.keyboardShortcut(.defaultAction).controlSize(.large) }
                 }
             }
         }
         .padding(22)
         .frame(width: 640)
         .frame(maxHeight: tallest)
+    }
+    var voiceControl: some View {
+        Button(setup.walking ? "Can't click? Open Voice Control" : "Open Voice Control") {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?VoiceControl")!)
+        }.buttonStyle(.link).font(.callout)
+    }
+    /// The walk: only the step that is up, large, and what to press.
+    func guided(_ g: Setup.Guide) -> some View {
+        let at = setup.steps.filter(\.done).count + 1      // in the order they are done, which isn't the list's
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 6) {
+                Text("Step \(at) of \(setup.steps.count)").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(1...setup.steps.count, id: \.self) { n in Circle().fill(n < at ? Color.green : n == at ? Color.accentColor : Color.secondary.opacity(0.25)).frame(width: 8, height: 8) }
+            }.accessibilityElement(children: .combine)
+            Text(g.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(g.todo.enumerated()), id: \.offset) { i, t in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    if g.todo.count > 1 { Text("\(i + 1)").font(.title3.bold()).foregroundStyle(Color.accentColor).frame(width: 18) }
+                    Text(LocalizedStringKey(t)).font(.title3).fixedSize(horizontal: false, vertical: true)
+                }.accessibilityElement(children: .combine)
+            }
+            Text("This turns green and goes on by itself.").foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                if !g.stuck.isEmpty { Text(g.stuck).foregroundStyle(.secondary) }
+                Button(g.button) { setup.unstick() }.controlSize(.large)
+                if setup.waitingOn == "ax", let other = setup.steps.first(where: { $0.id == "ax" })?.other { Button(other) { setup.keepSomeApps(!keepsSomeApps) }.controlSize(.large) }
+            }
+        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
+    }
+    var waitingForDownloads: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Downloading what Wilco needs").font(.title.bold())
+            HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Nothing to do right now. This goes on by itself.").font(.title3) }
+        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
     }
     /// The steps. On a screen too small for all of them they scroll, to the one that is up by themselves, and the button that
     /// starts it all stays in sight.
@@ -1420,7 +1486,9 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.onAllDone = { [weak self] in self?.setUpDone() }
             m.listening = { [weak self] in self?.runner.running ?? false }
             m.seen = { [weak self] in self?.setupWindow?.isVisible ?? false }
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(setup: m) { [weak self] in self?.setUpDone() }))
+            // As high as what is in it. Left to itself it opened at the least height the steps can scroll in, and none of them showed (0.2.0 to 0.2.2, found 25 Dec 2026).
+            let c = NSHostingController(rootView: SetupView(setup: m) { [weak self] in self?.setUpDone() }); c.sizingOptions = [.preferredContentSize]
+            let w = NSWindow(contentViewController: c)
             w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
             setupWindow = w
         } else if !(setupModel?.seen() ?? true) { setupModel?.openAgain() } else { setupModel?.refresh() }
