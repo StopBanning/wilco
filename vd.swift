@@ -2314,7 +2314,8 @@ final class Session {
             if beyond > 0 || CFEqual(p.all[i], t) { beyond += 1 }
             if beyond != 1, !p.shows[i], let g = leaf(p.all[i]) {
                 let real = whole(p.all[i], g)
-                if real.height > 2 { if real.maxX > box.minX + 2, real.minX < box.maxX - 2, up ? real.minY > list.maxY - 1 : real.maxY < list.minY + 1 { return p.all[i] } }
+                // Cut off counts as well: of what they haven't seen yet the beginning (upwards: the end) has to show (26 Dec 2026: half of a row went by, and it was taken for seen).
+                if real.height > 2 { if real.maxX > box.minX + 2, real.minX < box.maxX - 2, up ? real.maxY > list.maxY + 4 : real.minY < list.minY - 4 { return p.all[i] } }
                 else if g.width > 2, up ? g.midY > box.midY : g.midY < box.midY { return p.all[i] }      // Chrome says of a picture or a button only at which edge it is
             }
             i += n.step
