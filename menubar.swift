@@ -493,7 +493,7 @@ final class Setup: ObservableObject {
         case "ax":
             if reach() == .someApps { return Guide(title: "Almost: let Wilco work in every app", todo: ["In System Settings, click the **\u{24D8}** next to **Wilco**.", "Turn on **Control Your Entire Mac and All Apps**."], stuck: "Don't see System Settings?", button: "Open System Settings") }
             return ControlPage.here == .protection
-                ? Guide(title: "Let Wilco click and type for you", todo: ["In System Settings, click the **+** under the list.", "Click **Wilco** in the little menu.", "Choose **Override System Protections**.", "Click OK on the warnings, and type your Mac password."], stuck: "Don't see System Settings?", button: "Open System Settings")
+                ? Guide(title: "Let Wilco click and type for you", todo: ["In System Settings, click the **+** under the list.", "Click **Wilco** in the little menu.", "Choose **Override System Protections**, not Choose Apps.", "Click OK on the warnings, and type your Mac password."], stuck: "Don't see System Settings?", button: "Open System Settings")
                 : Guide(title: "Let Wilco click and type for you", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**."], stuck: "No box?", button: "Open System Settings")
         case "screen": return Guide(title: "Let Wilco see the window it works in", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**.", "Click **Quit & Reopen**. Wilco comes back here by itself."], stuck: "No box?", button: "Open System Settings")
         case "signin": return Guide(title: "Sign in to \(brain.account)", todo: ["Your browser opens. Sign in there.", "Then come back to this window."], stuck: "No browser?", button: "Sign in")
@@ -831,6 +831,15 @@ struct SetupView: View {
             }
         }
     }
+}
+
+/// As high as what is in it. Left to itself it opened at the least height the steps can scroll in, and none of them showed
+/// (0.2.0 to 0.2.2, found 25 Dec 2026).
+func setUpWindow(_ m: Setup, done: @escaping () -> Void) -> NSWindow {
+    let c = NSHostingController(rootView: SetupView(setup: m, start: done)); c.sizingOptions = [.preferredContentSize]
+    let w = NSWindow(contentViewController: c)
+    w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
+    return w
 }
 
 // ---------------------------------------------------------------- the Settings window
@@ -1486,11 +1495,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.onAllDone = { [weak self] in self?.setUpDone() }
             m.listening = { [weak self] in self?.runner.running ?? false }
             m.seen = { [weak self] in self?.setupWindow?.isVisible ?? false }
-            // As high as what is in it. Left to itself it opened at the least height the steps can scroll in, and none of them showed (0.2.0 to 0.2.2, found 25 Dec 2026).
-            let c = NSHostingController(rootView: SetupView(setup: m) { [weak self] in self?.setUpDone() }); c.sizingOptions = [.preferredContentSize]
-            let w = NSWindow(contentViewController: c)
-            w.title = "Wilco"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false
-            setupWindow = w
+            setupWindow = setUpWindow(m) { [weak self] in self?.setUpDone() }
         } else if !(setupModel?.seen() ?? true) { setupModel?.openAgain() } else { setupModel?.refresh() }
         setupModel?.byHand = Date()
         NSApp.activate(ignoringOtherApps: true)
