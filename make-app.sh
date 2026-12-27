@@ -11,7 +11,7 @@ swiftc -O -target x86_64-apple-macos14.0 menubar.swift -o Wilco.x86_64
 lipo -create Wilco.arm64 Wilco.x86_64 -output Wilco.new && rm -f Wilco.arm64 Wilco.x86_64
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/wilco"
 mv Wilco.new "$APP/Contents/MacOS/Wilco"
-cp vd ears hear.py as_claude.py gemini.py wake.py instant.py commands.py plat.py talk.sh listen.sh prompt.txt LICENSE "$APP/Contents/Resources/wilco/"
+cp vd ears chatvoice hear.py as_claude.py gemini.py chatgpt.py chatgpt_account.py chatgpt_voice.py wake.py instant.py commands.py plat.py talk.sh listen.sh prompt.txt LICENSE "$APP/Contents/Resources/wilco/"
 # The icon, from brand/icon.svg
 ICON="$(mktemp -d)/Wilco.iconset"; mkdir -p "$ICON"
 for s in 16 32 128 256 512; do
@@ -46,7 +46,7 @@ KC="$SIGN_DIR/wilco-signing.keychain-db"
 if [[ -f "$KC" ]]; then
   security unlock-keychain -p "$(cat "$SIGN_DIR/keychain-password.txt")" "$KC"
   ID="$(security find-identity -p codesigning "$KC" | awk '/"Wilco Code Signing"/ {print $2; exit}')"
-  for f in "$APP/Contents/Resources/wilco/vd" "$APP/Contents/Resources/wilco/ears"; do
+  for f in "$APP/Contents/Resources/wilco/vd" "$APP/Contents/Resources/wilco/ears" "$APP/Contents/Resources/wilco/chatvoice"; do
     codesign --force --keychain "$KC" --sign "$ID" -i "io.github.stopbanning.wilco.$(basename "$f")" "$f"
   done
   codesign --force --keychain "$KC" --sign "$ID" "$APP"

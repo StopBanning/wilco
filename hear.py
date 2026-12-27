@@ -283,6 +283,7 @@ def send_ask(text, words):
         if not busy.is_set():
             stepped[0] = False
         busy.set()
+        ai_voice_soon()
         pending[0] += 1
         if swapping.is_set() and claude is swapped[0]:       # that one is being ended, and they have taken the change back: it is for the next one
             unsent.append((text, words))
@@ -482,6 +483,12 @@ atexit.register(forget_stop)         # leave no stop file behind
 # the person's own voice and speed. VD_SPEAK=0 turns it off (the speaker races set that); VD_VOICE / VD_RATE pick the
 # voice and words per minute for macOS's say (default: the voice chosen in System Settings, Spoken Content).
 SPEAK = os.environ.get("VD_SPEAK", "1") != "0"
+# VD_VOICE=chatgpt: ChatGPT's own voice (chatgpt_voice.py). Only while ChatGPT does the work: the words of another company's AI are
+# none of OpenAI's business. Whatever goes wrong with it, the Mac's own voice says the words.
+AI_VOICE = os.environ.get("VD_VOICE") == "chatgpt"
+if AI_VOICE:
+    del os.environ["VD_VOICE"]
+    AI_VOICE = a.ai == "chatgpt" and SPEAK and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "chatgpt_voice.py"))
 speak_q = queue.Queue()              # (how often it had been hushed by then, what to say)
 speaking = [None]
 saying = [False]                     # it says some words, or has them and waits for the person to finish talking
@@ -618,6 +625,7 @@ def hush():
         p = speaking[0]
         if p is not None and p.poll() is None:
             p.kill()
+        ai_voice_send(hush=1)
 
 def talks():
     """It is saying something, or about to. Its sounds don't count."""
@@ -746,6 +754,99 @@ def run_voice(cmd, limit, n, words=""):
         return run_voice(cmd, limit, n)
     return ready is not None
 
+ai_voice = [None]                    # chatgpt_voice.py, once it runs
+ai_voice_says = queue.Queue()
+ai_voice_rest = [0.0, 0]             # not before then is it tried again; and how often it has failed in a row
+ai_voice_n = [0]
+ai_voice_lock = threading.Lock()     # two want it at once: one program is enough
+ai_voice_told = [False]              # that it doesn't work is said once
+# Measured: 0.9 to 1.6 s once the line is open. The first words over a new one can take 6 s: nobody waits that long for an answer, so
+# the Mac's voice says those, and the line is there for the next ones.
+BEGIN_LIMIT = float(os.environ.get("VD_VOICE_BEGIN", "3"))
+
+def ai_voice_send(**m):
+    p = ai_voice[0]
+    if p is not None and p.poll() is None:
+        try:
+            p.stdin.write(json.dumps(m) + "\n"); p.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+def ai_voice_ready():
+    if not AI_VOICE or time.time() < ai_voice_rest[0] or ending.is_set():
+        return False
+    with ai_voice_lock:
+        p = ai_voice[0]
+        if p is None or p.poll() is not None:
+            try:
+                p = ai_voice[0] = subprocess.Popen([sys.executable, os.path.join(HERE, "chatgpt_voice.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                   stderr=subprocess.DEVNULL, encoding="utf-8", bufsize=1)
+            except OSError:
+                return False
+            def read():
+                for line in p.stdout:
+                    try:
+                        ai_voice_says.put((p, json.loads(line)))
+                    except ValueError:
+                        pass
+                ai_voice_says.put((p, {"over": 1}))
+            threading.Thread(target=read, daemon=True).start()
+    return True
+
+def ai_voice_soon():
+    """A request has come in, so there will be an answer to say: the line to the voice takes 1.5 to 2.2 s to open."""
+    if AI_VOICE and not voiceover_on() and ai_voice_ready():
+        ai_voice_send(soon=1)
+
+def ai_voice_failed(why, off=False):
+    ai_voice_rest[1] += 1
+    log(event="ai_voice_failed", why=why, off=off)
+    if off or ai_voice_rest[1] >= 3:             # every try is a wait before the Mac's voice begins
+        ai_voice_rest[0] = time.time() + (600 if off else 300)      # not for good: somebody may sign in
+        if off and not ai_voice_told[0] and not ending.is_set():
+            ai_voice_told[0] = True
+            speak_q.put((hushed[0], "ChatGPT's voice doesn't work right now, so you hear the Mac's. Settings can tell you more."))
+
+def say_with_ai(text, n):
+    """True: it is said, or was told to be quiet. False: somebody else has to say it."""
+    if not ai_voice_ready():
+        return False
+    with voice_lock:
+        if n != hushed[0]:
+            return True
+        ai_voice_n[0] += 1
+        mine, p = ai_voice_n[0], ai_voice[0]
+        ai_voice_send(say=text, n=mine)
+    end, begun = time.time() + BEGIN_LIMIT, False
+    while n == hushed[0]:
+        try:
+            who, m = ai_voice_says.get(timeout=0.05)
+        except queue.Empty:
+            if time.time() > end:
+                ai_voice_send(hush=1)
+                ai_voice_send(soon=1)
+                ai_voice_failed("stuck" if begun else "slow")
+                return False
+            continue
+        if who is not p:
+            continue
+        if n != hushed[0]:                       # its "failed" is the answer to "be quiet": that is no failure
+            break
+        if m.get("begun") == mine:
+            end, begun = time.time() + say_limit(text), True
+        elif m.get("done") == mine:
+            ai_voice_rest[1] = 0
+            return True
+        elif m.get("failed") == mine and m.get("mild"):
+            # Nothing is wrong. No line is open, such as for "Stopped." or after a long task, and the Mac's voice needn't wait for one.
+            if busy.is_set() or not speak_q.empty():
+                ai_voice_send(soon=1)
+            return False
+        elif m.get("failed") == mine or m.get("over"):
+            ai_voice_failed(m.get("why") or "it ended", bool(m.get("off")))
+            return False
+    return True
+
 def say_one(text, n):
     if isinstance(text, tuple):                                      # a sound
         run_voice(sound_cmd(text[1]), 5, n)
@@ -754,13 +855,13 @@ def say_one(text, n):
     vo = voiceover_on()
     by = None
     t0 = time.time()
-    log(event="speak_start", text=text, how="voiceover" if vo else "say")
+    log(event="speak_start", text=text, how="voiceover" if vo else "chatgpt" if AI_VOICE else "say")
     if vo:
         pill(json=json.dumps({"announce": text}))
         until = t0 + min(20, 0.6 + len(text.split()) / 2.6)          # VoiceOver gives no "done": a fair guess at its pace
         while time.time() < until and n == hushed[0]:
             time.sleep(0.05)
-    else:
+    elif not say_with_ai(text, n):
         by = run_voice(plat.say_cmd(HERE, text), say_limit(text), n, text)
     time.sleep(0.3)                                                  # the room's echo dies away
     log(event="speak_end", ms=round((time.time() - t0) * 1000), ready=by)
@@ -1386,8 +1487,8 @@ def claude_address(ai=None):
     env, ai = os.environ.get, ai or a.ai
     if any(env(k) or env(k.lower()) for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")):
         return None
-    if ai != "claude":                           # agy 1.6.3's own default (agy acp --help), and the one codex 0.179.0 names
-        return {"gemini": "daily-cloudcode-pa.googleapis.com", "chatgpt": "chatgpt.com"}[ai], 443
+    if ai != "claude":                           # agy 1.6.3's own default (agy acp --help), and the one in chatgpt.py
+        return {"gemini": "daily-cloudcode-pa.googleapis.com", "chatgpt": "api.openai.com"}[ai], 443
     if any(env("CLAUDE_CODE_USE_" + k) for k in ("BEDROCK", "VERTEX", "FOUNDRY")):
         return None
     try:
@@ -3492,7 +3593,7 @@ def finish(code=0):
     codes = [code]
     def end_programs():
         next_voice.tries = 0; next_voice.end(next_voice.p)
-        for p in (claude, larynx):
+        for p in (claude, larynx, ai_voice[0]):
             try:
                 p.terminate()
             except Exception:

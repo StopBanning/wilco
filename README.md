@@ -32,7 +32,7 @@ the way a screen reader does, and presses, types, scrolls and uses menus for you
 would. Anyone else is welcome too.
 
 It is free and open source (MIT). It runs on your Mac and needs no account with us. **For anyone with a disability,
-Wilco is free, all of it, always.** The thinking is done by an AI you pick: Claude or Gemini. What that costs is between you
+Wilco is free, all of it, always.** The thinking is done by an AI you pick: Claude, ChatGPT or Gemini. What that costs is between you
 and that company; [Pick your AI](#pick-your-ai) says what each one needs.
 
 **Help us test it.** If you have a disability and use a computer by voice, or would like to, we'd love to hear how
@@ -78,8 +78,8 @@ aloud.
 ## Install
 
 **You need** a Mac with macOS 26 or later (or macOS 15 on Apple silicon, with
-[Larynx](https://github.com/StopBanning/larynx) for the speech) and either a Claude plan (Pro or higher) or a Google
-account. See [Pick your AI](#pick-your-ai).
+[Larynx](https://github.com/StopBanning/larynx) for the speech) and one of these: a Claude plan (Pro or higher),
+a ChatGPT plan (Plus or higher) or a Google account. See [Pick your AI](#pick-your-ai).
 
 > [!TIP]
 > **Setting it up for someone, or comfortable with Terminal?** This one line downloads Wilco, puts it in Applications
@@ -127,6 +127,11 @@ is still Wilco.
 - **Claude**, by Anthropic. Needs a Claude plan that includes Claude Code (Pro or higher), and you have to be 18 or older. On
   a personal plan Anthropic may use what you send to train its models, unless you
   [turn that off](https://claude.ai/settings/data-privacy-controls).
+- **ChatGPT**, by OpenAI. Needs a ChatGPT plan (Plus or higher). It works on your plan, so what Wilco uses counts toward the
+  same limit as your own chats with it. While you sign in, OpenAI's page says it hasn't verified Wilco: that's expected. On a
+  personal plan OpenAI may use what you send to train its models, unless you turn that off in ChatGPT's settings, under Data
+  controls. You can also let Wilco talk with **ChatGPT's own voice**: pick it under Voice in **Settings…**. It needs a second
+  sign-in, to OpenAI's Codex, and starts about a second later than the Mac's voice. If it doesn't work, you hear the Mac's.
 - **Gemini**, by Google. Needs a Google account, and you have to be 18 or older. Google doesn't offer it in every country;
   setup tells you if it doesn't let your account in. The free plan has a limit that renews every week; paid plans give
   more. On a personal account Google may use what you send to improve its products, and people there may
@@ -134,16 +139,21 @@ is still Wilco.
   in setup and in **Settings…** under Brain: **Turn that off in my Google account**. It counts for the whole account, in
   Google's Antigravity app too, and there you can turn it on again ("Enable Telemetry").
 
-Setup installs the company's own program for it: Claude Code or Google's Antigravity CLI. You sign in there, and Wilco
-never sees your password or your sign-in. You can change your mind any time in **Settings…**. The new one takes over
+Setup installs the company's own program for it: Claude Code, Google's Antigravity CLI or OpenAI's Codex CLI. You sign in on
+the company's own page, and Wilco never sees your password. With Claude and Gemini the sign-in stays with their program, and
+Wilco never sees that either. With ChatGPT, OpenAI gives Wilco a permission of its own: to use your plan, not to read your
+chats. Wilco keeps it in one file on your Mac that only your user account can read, and it goes to nobody but OpenAI. **Sign out
+of ChatGPT** in Settings takes it back.
+
+You can change your mind any time in **Settings…**. The new one takes over
 once it is installed and signed in; until then the one before goes on, so you are never left without your voice control.
 
 Once another one is set up, your voice is enough: "Change the AI to Gemini." Wilco names the company your words go to from
 then on and waits for your yes. That works even when the one in use can't go on, for example because its plan is used up.
 Wilco never switches by itself, because what it hears and sees would then go to another company.
 
-We tested most with Claude. Gemini does the same things in our tests and takes one to two seconds longer for each request.
-That was with a paid plan, and even there Google's five-hour limit ran out halfway through our last test. Wilco tells you when
+We tested most with Claude. ChatGPT and Gemini do the same things in our tests and take one to two seconds longer for each
+request. We tried all three with paid plans. Even there Google's five-hour limit ran out halfway through our last test. Wilco tells you when
 that happens, and when Google says it renews. Nobody has tried Google's free plan with Wilco yet. If you do,
 [tell us how far it got you](https://github.com/StopBanning/wilco/issues/new/choose).
 
@@ -200,8 +210,8 @@ that happens, and when Google says it renews. Nobody has tried Google's free pla
 
 ## What it costs
 
-Wilco itself costs nothing. The thinking runs on your own plan with the company you picked: Claude needs a paid one,
-Gemini starts with a free Google account. One request is usually a few seconds of the model's time, and Wilco sleeps
+Wilco itself costs nothing. The thinking runs on your own plan with the company you picked: Claude and
+ChatGPT need a paid one, Gemini starts with a free Google account. One request is usually a few seconds of the model's time, and Wilco sleeps
 through conversations that aren't for it, so it doesn't spend your plan on them. When a plan's limit is reached, Wilco
 says so, and says when it should work again if the company tells it.
 
@@ -242,7 +252,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 |---|---|
 | `VD_TEACH=1` | Once: say "Hey" and its name three times, and it learns how it hears *your* voice say it (kept on your Mac). Helps with accents and speech that is hard for speech-to-text. |
 | `VD_NAME` | Its name, and so its wake phrase. Heard by how it sounds, so near spellings count. |
-| `VD_AI` | The AI that does the thinking, hands-free: `claude` (default) or `gemini`. Its company's program must be installed and signed in. |
+| `VD_AI` | The AI that does the thinking, hands-free: `claude` (default), `chatgpt` or `gemini`. Its company's program must be installed and signed in. |
 | `VD_MODEL` | Its model. Claude: `sonnet` (default, the best in our tests); `opus` did as well but costs more to run; `haiku` costs the least, but in every test session it missed a request or lost part of a list. Gemini: `gemini-4-hydrogen-low` (default) or `gemini-helium-low`. |
 | `VD_THEME` | The pill's look: `glass` (default), `white` or `black`. |
 | `VD_TEXT_SCALE` | Bigger words on the pill, for example `1.5`. |
@@ -251,7 +261,7 @@ Set any of these before the command, for example `VD_THEME=white ./listen.sh "No
 | `VD_SOUNDS=0` | No sounds. |
 | `VD_SLOW_NOTICE` | Seconds of waiting on the AI before Wilco says "Still working on it" (default 20; again, more plainly, at 60). 0 turns it off. |
 | `VD_GIVE_UP` | Seconds it keeps trying after it said that it can't reach the AI, before it drops the request (default 45). |
-| `VD_SPEAK=0` | Nothing read aloud. `VD_VOICE` and `VD_RATE` pick the voice and speed. |
+| `VD_SPEAK=0` | Nothing read aloud. `VD_VOICE` and `VD_RATE` pick the voice and speed; `VD_VOICE=chatgpt` is ChatGPT's own, only while ChatGPT does the thinking. |
 | `VD_YES=named` | Say the action to approve it ("yes, delete") instead of a plain "yes". |
 | `VD_CONFIRM_S` | How long it waits for your yes (default 25 seconds). |
 | `VD_STOP_KEY` | The key that stops it while it works, asks or talks: `esc` (default), `f13` or another key, or `off`. |
@@ -274,7 +284,7 @@ users).
 
 ```
 microphone → ears (cuts speech at your pauses) → speech to text, on the Mac → hear.py (wake, sleep, yes/no)
-           → Claude or Gemini, whose only tools are vd's look and do → the app you asked about
+           → Claude, ChatGPT or Gemini, whose only tools are vd's look and do → the app you asked about
 ```
 
 **In a noisy room** Wilco learns how loud the room is and listens for what stands out from it. We tried it with made-up
@@ -286,7 +296,8 @@ noise from machines (a ventilator, an oxygen machine, a CPAP, fans, a dishwasher
 | `menubar.swift` | The Wilco app: menu bar, setup window and Settings. |
 | `ears.swift` | Listens to the microphone and cuts what you say at your pauses; also macOS's own speech-to-text. |
 | `hear.py` | Turns each piece into text, wakes and sleeps, asks for your yes, and sends requests to the AI (Claude Code, unless you picked another). |
-| `gemini.py`, `as_claude.py` | Let Google's own program do the work in Claude Code's place, with only Wilco's tools. |
+| `gemini.py`, `chatgpt.py`, `as_claude.py` | Let Google's or OpenAI's own program do the work in Claude Code's place, with only Wilco's tools. |
+| `chatgpt_account.py`, `chatgpt_voice.py`, `chatvoice.swift` | The sign-in to ChatGPT, and ChatGPT's own voice. |
 | `wake.py` | Hears its name at the start of what you say, by sound, for any name. |
 | `commands.py` | A person's own commands: makes them by voice, and knows what their words stand for. |
 | `instant.py` | Runs simple requests itself, with no model, in under a second. |
