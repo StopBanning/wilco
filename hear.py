@@ -1020,6 +1020,12 @@ def yes_or_no(text, word="", question="", so_far=False, named=False):
     # It names the action and says nothing more. 23 Dec: "Yes, but send it to Bob instead." pressed Send, and so did "Okay, who
     # do I send it to?". Those are new requests now: the question is closed, nothing is pressed, and the agent gets the sentence.
     asked = {word} | set(re.sub(r"[^\w' ]", " ", question.lower()).split()) - SMALL
+    if word in ("call", "huddle", "facetime", "dial", "redial"):        # "Yes, call her.", and "Yes, start it." names it too
+        asked |= {"her", "him", "them", "start", "call"}
+        word = next((w for w in (word, "call", "start") if w in words), word)
+    elif word in ("mark", "marks"):
+        asked |= {"mark", "all", "everything", "as", "read"}
+        word = "mark"
     if not doubts and not any(w in NO_START for w in said.split()):
         asks = text.rstrip().endswith("?")
         if word and word in words and (small or (clear and not asks)) and set(ALSO_YES.sub(" ", said).split()) <= asked:

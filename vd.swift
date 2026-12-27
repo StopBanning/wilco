@@ -388,7 +388,22 @@ func humanCheck(_ s: String) -> Bool { humanCheckWords.firstMatch(in: s, range: 
 /// Steps on these wait for the person's yes: spend, send, delete, and a box asking whether a person is there (their
 /// spoken yes is their own click on it).
 func needsPerson(_ label: String) -> Bool {
-    askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil || humanCheck(label)
+    askFirst.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil || humanCheck(label) || startsCall(label)
+}
+/// What rings somebody ("Call", "Start huddle with Dave", "Video call"), not what only has the word in it: "Call history",
+/// "Call of Duty", "End call", "Join huddle" (that call is there already).
+let callWords = try! NSRegularExpression(
+    pattern: #"^\W*(?:(?:start|begin|make|place|new|launch)\b.{0,40}\b(?:call|huddle|facetime)\b(?! (?:notes?|settings|history|log|list|quality|recordings?|summary|transcript|template))"#
+        + #"|(?:(?:audio|video|voice|phone|facetime|group|conference|mobile)[ -]?){1,3}call(?: (?:with|to) .*| now| back)?\W*$"#
+        + #"|(?:call|dial|redial|facetime)\W*$|facetime (?:audio|video|with)\b|huddle(?! (?:notes?|threads?|settings|history|summary|transcript|recordings?|ended))\b"#
+        + #"|(?:call|dial) (?!(?:of|for|to|me|it|on|off|in|out|history|logs?|list|settings|options?|info|information|details|quality|waiting|forwarding|recordings?|stack|hierarchy|sheet|cent(?:er|re)|numbers?|duration|time|notes?|summary|transcript|volume|controls?|screen|screening|queue|type|status|reminder|ended|failed|declined|function|graph|sign|tree|links?|cards?|pad|tone)\b)\S+(?: \S+){0,3}\W*$)"#,
+    options: [.caseInsensitive])
+/// Everything unread gone at once, which is hard to get back. One message marked as read is nothing.
+let readAllWords = try! NSRegularExpression(
+    pattern: #"^\W*mark\b(?:.{0,40}\b(?:all|everything|every)\b.{0,40}| (?:\w+ )?(?:workspace|server|folder|inbox|category) as )\s*\bread\b"#, options: [.caseInsensitive])
+func startsCall(_ label: String) -> Bool {
+    let own = label.components(separatedBy: " > ").last ?? label      // of a menu's path only the command itself: "FaceTime > About FaceTime"
+    return [callWords, readAllWords].contains { $0.firstMatch(in: own, range: NSRange(own.startIndex..., in: own)) != nil }
 }
 
 let keyCodes: [String: CGKeyCode] = [
@@ -449,6 +464,13 @@ let riskyKeys: [String: String] = [
     "shift+cmd+q": "logs out", "option+shift+cmd+q": "logs out", "cmd+return": "often sends", "shift+cmd+d": "often sends mail",
     "cmd+d": "can choose Don't Save", "ctrl+option+cmd+delete": "deletes", "option+cmd+delete": "deletes at once",
 ]
+
+/// Slack's own two, in its app and in a browser window that shows Slack (its title ends so). Elsewhere these keys are harmless.
+func slackKey(_ canon: String, app: String, title: String) -> String? {
+    let app = app.lowercased()
+    guard app == "slack" || (browserNames.contains(app) && title.range(of: #" - Slack( - [^-]+)?$"#, options: .regularExpression) != nil) else { return nil }
+    return ["shift+cmd+h": "Start a huddle", "shift+escape": "Mark everything as read"][canon]
+}
 
 /// The app in front. Asked of Accessibility, not NSWorkspace: a command-line run has no run loop, so NSWorkspace never sees
 /// the change (18 Dec: TextEdit came to the front but the wait ran out, and the keys went too soon).
@@ -872,7 +894,7 @@ final class Session {
         if quick { return "that needs the person's yes, which is asked for elsewhere" }
         asked = true
         guard confirmOn else {
-            return "Refused: \"\(label)\" can spend, send or delete, so it needs the person's own OK. It was not pressed. Tell the person what you wanted to press and stop."
+            return "Refused: \"\(label)\" can spend, send, delete or call somebody, so it needs the person's own OK. It was not pressed. Tell the person what you wanted to press and stop."
         }
         let a = askPerson(what + " in \(appName)?", at: at)
         log("confirm", ["label": label, "answer": a.rawValue])
@@ -1407,7 +1429,8 @@ final class Session {
         }
         // Closing a browser tab the person asked to close needs no second yes: a tab comes back with shift+cmd+t.
         let tabClose = canon == "cmd+w" && browserNames.contains(appName.lowercased())
-        if !tabClose, let risk = riskyKeys[canon], let why = askOrRefuse("Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
+        let slack = ["shift+cmd+h", "shift+escape"].contains(canon) ? slackKey(canon, app: appName, title: targetWindow(pid: pid)?.title ?? "") : nil
+        if !tabClose, let risk = riskyKeys[canon] ?? slack, let why = askOrRefuse(slack ?? "Press \(canon) (\(risk))", at: nil, label: canon + " " + risk) {
             log("key", ["key": canon, "refused": "risky"]); return (why, false)
         }
         let blank = blankKey(canon)
@@ -3944,8 +3967,11 @@ enum Answer: String { case yes, no, timeout, stopped, movedOn = "moved" }
 /// VD_YES=named: the yes has to name the action ("yes, delete"), so a stray "yes" in the room can't approve it.
 let yesNamed = ProcessInfo.processInfo.environment["VD_YES"] == "named"
 func riskyWord(_ s: String) -> String {
-    guard let m = askFirst.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)), let r = Range(m.range, in: s) else { return "" }
-    return s[r].lowercased()
+    if let m = askFirst.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)), let r = Range(m.range, in: s) { return s[r].lowercased() }
+    // "Press \u{201C}Start huddle with Dave\u{201D} in Slack?": yes, huddle. An app's name or other words alone aren't the action ("... in FaceTime?").
+    let pressed = s.range(of: "\u{201C}[^\u{201D}]+", options: .regularExpression).map { String(s[$0].dropFirst()) } ?? s
+    guard startsCall(pressed) else { return "" }
+    return s.range(of: #"(?i)\b(huddle|call|facetime|redial|dial|marks?)\b"#, options: .regularExpression).map { s[$0].lowercased() } ?? ""
 }
 func askHint(_ word: String) -> String { yesNamed && !word.isEmpty ? "Say \u{201C}yes, \(word)\u{201D} or no." : "Say yes or no." }
 func askPerson(_ question: String, at: [Double]?) -> Answer {
