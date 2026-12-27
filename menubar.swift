@@ -186,12 +186,81 @@ func newEnough(codex: String) -> Bool {
     codexSeen[codex] = (enough, Date())
     return enough
 }
-/// Signed in with ChatGPT there? nil: no answer. It can also be signed in with an API key, which costs money for every request:
-/// that doesn't count. It answers from this Mac alone, so a dead line changes nothing (codex 0.179.0).
-func codexSignedIn() -> Bool? {
-    guard let c = codexPath() else { return false }
-    return ask(c, ["login", "status"]).map { $0.well && $0.said.contains("using ChatGPT") }
+/// The sign-in with ChatGPT is Wilco's own (chatgpt_account.py, "Sign in with ChatGPT" for open-source apps), not codex's: that one
+/// stays as it is. Only whether there is one, and how old it is, is looked at here. OpenAI ends it after 30 days without use.
+let chatgptSignIn = home + "/chatgpt-sign-in.json"
+func chatgptSignedIn() -> Bool? {
+    guard let d = fm.contents(atPath: chatgptSignIn), let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          j["refresh"] is String, j["client_id"] is String, let since = j["since"] as? Double else { return false }
+    return Date().timeIntervalSince1970 - since < 30 * 86400
 }
+/// Signs in to ChatGPT in the person's browser, or out again. One at a time: a new try ends the one that still waits.
+final class AtOpenAI: ObservableObject {
+    @Published var no: String?
+    @Published var leaving = false
+    private var run: Process?
+    private func start(_ what: String, _ then: @escaping (Int32) -> Void) {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/python3"); p.arguments = ["-I", helpers + "/chatgpt_account.py", what]
+        p.environment = ProcessInfo.processInfo.environment.merging(["VD_HOME": home]) { $1 }
+        p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { q in DispatchQueue.main.async { [weak self] in
+            guard let self, self.run === q else { return }           // not the one that was ended for a new try
+            self.run = nil; then(q.terminationReason == .exit ? q.terminationStatus : 3)
+        } }
+        let before = run
+        run = p
+        if let before, before.isRunning { before.terminate() }
+        do { try p.run() } catch { run = nil; then(3) }
+    }
+    func signIn(_ done: @escaping () -> Void) {
+        no = nil
+        start("sign-in") { [weak self] code in
+            self?.no = [2: "OpenAI can't be reached. Check your internet connection and try again.", 3: "That didn't work. Try again.",
+                        4: "ChatGPT didn't let Wilco use your plan. Try again and allow it, or pick another AI."][code]
+            done()
+        }
+    }
+    func signOut() {
+        no = nil; leaving = true
+        start("sign-out") { [weak self] code in
+            self?.leaving = false
+            if code != 0 { self?.no = "You're signed out here. OpenAI didn't confirm it, so also disconnect Wilco in ChatGPT's settings." }
+        }
+    }
+}
+let atOpenAI = AtOpenAI()
+/// ChatGPT's own voice goes through OpenAI's codex and the sign-in that belongs to codex, which the one above doesn't cover. Only codex
+/// itself is asked whether somebody is signed in, and only it signs in, in the person's browser.
+let chatgptVoice = "chatgpt"
+let hasChatgptVoice = fm.fileExists(atPath: helpers + "/chatgpt_voice.py")
+final class AtCodex: ObservableObject {
+    @Published var signedIn: Bool?               // nil: not known yet
+    @Published var waiting = false
+    private var run: Process?
+    private func codex(_ what: [String], _ then: @escaping (Bool) -> Void) -> Process? {
+        guard let path = everyBrain.first(where: { $0.id == "chatgpt" })?.path() else { then(false); return nil }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = what
+        p.environment = ProcessInfo.processInfo.environment.merging(["PATH": searchPath(path)]) { $1 }
+        p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice      // it tells whose account it is
+        p.terminationHandler = { q in DispatchQueue.main.async { then(q.terminationStatus == 0) } }
+        do { try p.run() } catch { then(false); return nil }
+        return p
+    }
+    func look(_ then: @escaping (Bool) -> Void = { _ in }) { _ = codex(["login", "status"]) { [weak self] in self?.signedIn = $0; then($0) } }
+    func signIn() {
+        run?.terminate(); waiting = true
+        var mine: Process?
+        mine = codex(["login"]) { [weak self] _ in
+            guard let self, self.run === mine else { return }        // not the one that was ended for a new try
+            self.run = nil; self.waiting = false
+            self.look { if $0, voice == chatgptVoice, ai.id == "chatgpt" { delegate.restartIfRunning() } }      // else the Mac's voice would go on for minutes
+        }
+        run = mine
+        if mine == nil { waiting = false }
+    }
+    func end() { run?.terminate() }
+}
+let atCodex = AtCodex()
 var translocated: Bool { Bundle.main.bundlePath.contains("/AppTranslocation/") }
 /// What was heard lies in there while Wilco is open. A backup (Time Machine) would keep it for years.
 func keepOutOfBackups(_ folder: String) {
@@ -351,6 +420,8 @@ func clearStalePermissions() {
         try? p.run(); p.waitUntilExit()
     }
 }
+/// The voice for macOS's own `say`: ChatGPT's isn't one of its voices.
+var macVoice: String? { voice == chatgptVoice ? nil : voice }
 /// Setup reads each step aloud as it comes up, in Wilco's voice, unless turned off.
 var speakSetup: Bool {
     get { defaults.object(forKey: "speakSetup") as? Bool ?? true }
@@ -363,7 +434,7 @@ func speakAloud(_ text: String) {
 func sayAloud(_ text: String) {
     setupSpeech?.terminate()
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-    p.arguments = (defaults.string(forKey: "voice").flatMap { $0.isEmpty ? nil : ["-v", $0] } ?? []) + [text]
+    p.arguments = (macVoice.map { ["-v", $0] } ?? []) + [text]
     try? p.run(); setupSpeech = p
 }
 
@@ -405,10 +476,10 @@ let everyBrain = [
           words: "Gemini, by Google, starts with a free Google account; its limit renews every week. Your words, as text, and the window Wilco works in go to Google. On a personal account Google may use that to improve its products, and people there may look at it; you can turn that off.",
           page: "https://antigravity.google/terms/"),
     Brain(id: "chatgpt", name: "ChatGPT", maker: "OpenAI", program: "OpenAI's Codex CLI",
-          about: "The free program from OpenAI that ChatGPT works in. Your ChatGPT plan pays for it.", account: "ChatGPT",
-          path: codexPath, signedIn: codexSignedIn, installer: "https://chatgpt.com/codex/install.sh", command: "codex", login: "login",
+          about: "The free program from OpenAI that ChatGPT works in here. Your ChatGPT plan pays for it.", account: "ChatGPT",
+          path: codexPath, signedIn: chatgptSignedIn, installer: "https://chatgpt.com/codex/install.sh", command: "codex", login: "login",
           modelKey: "chatgptModel", models: [("gpt-6.2-sol", "GPT-6.2 Sol (fastest in our tests)"), ("gpt-6.3-astra", "GPT-6.3 Astra")],
-          words: "ChatGPT, by OpenAI, needs a ChatGPT plan that includes the Codex CLI (Plus or higher). Your words, as text, and the window Wilco works in go to OpenAI. On a personal plan OpenAI may use that to train its models; you can turn that off.",
+          words: "ChatGPT, by OpenAI, needs a ChatGPT plan (Plus or higher). Your words, as text, and the window Wilco works in go to OpenAI. On a personal plan OpenAI may use that to train its models; you can turn that off.",
           page: "https://help.openai.com/en/articles/7730893-data-controls-faq"),
 ]
 /// The ones a person can pick: Claude, and each one whose own script is here (gemini.py, chatgpt.py).
@@ -508,6 +579,10 @@ final class Setup: ObservableObject {
         case "screen": return Guide(title: "Let Wilco see the window it works in", todo: ["Click **Open System Settings** in the box that pops up.", "Turn on the switch next to **Wilco**.", "Click **Quit & Reopen**. Wilco comes back here by itself."], stuck: "No box?", button: "Open System Settings", note: apple)
         case "signin":
             if no != nil, let st = step("signin") { return Guide(title: st.title, todo: [st.why], stuck: "", button: st.button, note: "To pick another AI instead, click **Show all steps**.") }      // Google's reason, and its page
+            if brain.id == "chatgpt" {
+                return Guide(title: "Let Wilco use your ChatGPT plan", todo: ["Your browser opens. Sign in to ChatGPT there, if it asks, and allow Wilco.", "Then come back to this window."], stuck: "No browser?", button: "Continue with ChatGPT",
+                             note: "OpenAI's page says it hasn't verified Wilco. That's expected. Wilco never sees your password or your chats.")
+            }
             return Guide(title: "Sign in to \(brain.account)", todo: ["Your browser opens. Sign in there.", "Then come back to this window."], stuck: "No browser?", button: "Sign in", note: apple)
         case "larynx": return Guide(title: "Get Larynx, so Wilco can hear you", todo: ["Its download page opens. Download it and open it once.", "Then come back to this window."], stuck: "No page?", button: "Get Larynx", note: apple)
         default:      // nothing is open: a download is left. "Nothing to do" may only stand there when that is true.
@@ -552,14 +627,16 @@ final class Setup: ObservableObject {
         let order = ["move", "mic", "ax", "screen", "signin", "larynx"]
         guard let next = order.first(where: { id in
             guard let st = steps.first(where: { $0.id == id }), !st.done else { return false }
-            return id != "signin" || installed
+            // ChatGPT's sign-in is Wilco's own and runs on Apple's tools: before they are there it could only fail.
+            return id != "signin" || installed && (brain.id != "chatgpt" || steps.first { $0.id == "tools" }?.done != false)
         }) else { waitingOn = nil; return }
         waitingOn = next; opened = next
         var line = next == "ax" ? ControlPage.here.words(reach(), now: true).spoken : Setup.spoken[next]
         if next == "signin", let no {             // Google's reason in place of the usual words: said after it they would cut it off
             line = no.why.replacingOccurrences(of: "Choose Open the page.", with: "Its page opens now."); toldNo = no.why
         } else if next == "signin" {
-            line = "Now sign in to \(brain.account). Your browser opens. Sign in there, then come back."
+            line = brain.id == "chatgpt" ? "Now let Wilco use your ChatGPT plan. Your browser opens. Allow it there, then come back. OpenAI says it hasn't verified Wilco. That's expected."
+                                         : "Now sign in to \(brain.account). Your browser opens. Sign in there, then come back."
         }
         if let line, !line.isEmpty, !listening() { speakAloud(line) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
@@ -571,7 +648,10 @@ final class Setup: ObservableObject {
     /// The AI this window sets up: the one just picked, or the one in use.
     var brain: Brain { nextAI ?? ai }
     /// What Google has against the account that is signed in for it.
-    var no: (why: String, page: URL?)? { brain.id == "gemini" && signedInTo != brain.id && !installing.contains(brain.id) && brain.path() != nil ? googleSaysNo : nil }
+    var no: (why: String, page: URL?)? {
+        if brain.id == "chatgpt" { return signedInTo == brain.id ? nil : atOpenAI.no.map { ($0, nil) } }
+        return brain.id == "gemini" && signedInTo != brain.id && !installing.contains(brain.id) && brain.path() != nil ? googleSaysNo : nil
+    }
     /// Another one: its steps take the place of the other's. It takes over when all of them are done.
     func pick(_ id: String) {
         pickAI(id)
@@ -607,8 +687,9 @@ final class Setup: ObservableObject {
         s.append(Step(id: "program", title: b.program, why: b.about, button: "Install", done: there, busy: busy))
         s.append(Step(id: "signin", title: verify ? "Verify your \(b.account) account" : "Sign in to \(b.account)",
                       why: no?.page != nil && !verify ? "Once Google has verified your account, this turns green by itself. Or sign in with another account."
-                          : no?.why ?? "Opens your browser to sign in with your own \(b.account) account. Wilco never sees your password.",
-                      button: verify ? "Open the page" : "Sign in", done: there && signedIn))
+                          : no?.why ?? (b.id != "chatgpt" ? "Opens your browser to sign in with your own \(b.account) account. Wilco never sees your password."
+                              : signedIn ? "You're using your ChatGPT plan." : "Opens your browser. There you let Wilco use your ChatGPT plan. Wilco never sees your password or your chats. OpenAI's page says it hasn't verified Wilco: that's expected."),
+                      button: verify ? "Open the page" : b.id == "chatgpt" ? "Continue with ChatGPT" : "Sign in", done: there && signedIn))
         if !builtInSpeech {
             s.append(Step(id: "larynx", title: "Larynx", why: "Free; turns your speech into words on this Mac (macOS 26 has this built in).", button: "Get Larynx", done: larynxPath() != nil))
         }
@@ -670,6 +751,10 @@ final class Setup: ObservableObject {
                 openedPage = false
                 for f in [googleLetIn, googleUsed] { try? fm.removeItem(atPath: f) }; atGoogle.off = nil            // it may be another account from now on
             }
+            if brain.id == "chatgpt" {               // Wilco's own sign-in, so no Terminal
+                atOpenAI.signIn { [weak self] in self?.lastSignInCheck = .distantPast; self?.refresh() }
+                refresh(); return
+            }
             let b = brain, cmd = home + "/sign-in-to-\(b.account.lowercased()).command"
             try? "#!/bin/zsh\nexport PATH=\"\(searchPath(b.path()))\"\nclear\necho 'Signing in to \(b.account). Your browser will open: sign in there, then come back to Wilco.'\n\"\(b.path() ?? b.command)\" \(b.login)\necho\necho 'Done. You can close this window.'\n".write(toFile: cmd, atomically: true, encoding: .utf8)
             chmod(cmd, 0o755)
@@ -711,10 +796,27 @@ final class Setup: ObservableObject {
 struct AboutAI: View {
     let brain: Brain
     @ObservedObject var google = atGoogle
+    @ObservedObject var openAI = atOpenAI
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(brain.words).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button("What \(brain.maker) does with it") { NSWorkspace.shared.open(URL(string: brain.page)!) }.buttonStyle(.link)
+            if brain.id == "chatgpt", chatgptSignedIn() == true {
+                if ai.id != "chatgpt" {
+                    Text("You're signed in to ChatGPT.").foregroundStyle(.secondary)
+                } else if defaults.bool(forKey: "chatgptTold") {
+                    Text("Using ChatGPT plan").foregroundStyle(.secondary)
+                } else {                // once, as OpenAI asks; not a box in front, which a voice alone can't close
+                    HStack(spacing: 6) {
+                        Text("You're using your ChatGPT plan.")
+                        Button("Got it") { openAI.objectWillChange.send(); defaults.set(true, forKey: "chatgptTold") }
+                    }
+                }
+                Button("Manage usage") { NSWorkspace.shared.open(URL(string: "https://chatgpt.com/settings/usage")!) }.buttonStyle(.link)
+                Button("Sign out of ChatGPT") { openAI.signOut() }.buttonStyle(.link).disabled(openAI.leaving)
+            } else if brain.id == "chatgpt", let no = openAI.no {
+                Text(no).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if brain.id == "gemini", fm.fileExists(atPath: googleUsed) || fm.fileExists(atPath: googleLetIn) {        // somebody is signed in
                 Button("Turn that off in my Google account") { google.turnOff() }.buttonStyle(.link).disabled(google.asking)
                 if google.asking || google.off != nil {
@@ -725,6 +827,24 @@ struct AboutAI: View {
                 }
             }
         }
+    }
+}
+
+/// Under the voice in Settings, once ChatGPT's own is picked.
+struct AboutChatgptVoice: View {
+    @ObservedObject var codex = atCodex
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(ai.id == "chatgpt"
+                 ? "What Wilco says goes to OpenAI, which says it. It comes about a second later than the Mac's voice, uses your ChatGPT plan, and has one speed. If it doesn't work, you hear the Mac's voice."
+                 : "\(ai.name) does the work now, so you hear the Mac's voice: what \(ai.name) says doesn't go to OpenAI.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if ai.id == "chatgpt", codex.signedIn == false {
+                Text(codex.waiting ? "Go on in your browser\u{2026}" : "The voice needs a sign-in of its own, to OpenAI's program Codex.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button(codex.waiting ? "Open the page again" : "Sign in for the voice") { codex.signIn() }
+            }
+        }
+        .onAppear { codex.look() }
     }
 }
 
@@ -1084,8 +1204,10 @@ struct SettingsView: View {
                 Picker("Voice", selection: $voice) {
                     Text("The Mac's spoken-content voice").tag("")
                     ForEach(voices, id: \.self) { Text($0).tag($0) }
+                    if hasChatgptVoice, ai.id == "chatgpt" || voice == chatgptVoice { Text("ChatGPT's voice").tag(chatgptVoice) }
                     Text("Don't speak").tag("-")
                 }
+                if voice == chatgptVoice { AboutChatgptVoice().font(.footnote) }
                 Picker("Speaking speed", selection: $rate) {
                     Text("Normal").tag(""); Text("Slower").tag("150"); Text("Faster").tag("230")
                 }
@@ -1421,6 +1543,11 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
             it.representedObject = v; it.state = voice == v ? .on : .off
             vm.addItem(it)
         }
+        if hasChatgptVoice, ai.id == "chatgpt" {
+            let it = NSMenuItem(title: "ChatGPT's voice", action: #selector(pickVoice(_:)), keyEquivalent: ""); it.target = self
+            it.representedObject = chatgptVoice; it.state = voice == chatgptVoice ? .on : .off
+            vm.addItem(it)
+        }
         let silent = NSMenuItem(title: "Don't speak", action: #selector(pickVoice(_:)), keyEquivalent: ""); silent.target = self
         silent.representedObject = "-"; silent.state = voice == "-" ? .on : .off
         vm.addItem(silent)
@@ -1577,7 +1704,10 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func pickVoice(_ s: NSMenuItem) {
         voice = s.representedObject as? String
-        if let v = voice, v != "-" { say("Hello. This is how I sound.", v) }
+        if let v = macVoice, v != "-" { say("Hello. This is how I sound.", v) }
+        if voice == chatgptVoice {               // without its sign-in, Settings has the button
+            atCodex.look { [weak self] in if !$0 { self?.showSettings() } }
+        }
         restartIfRunning()
     }
     func say(_ text: String, _ v: String) {
@@ -1662,7 +1792,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
         env["VD_LISTEN"] = "1"; env["VD_LISTEN_NOW"] = back == "paused" ? "0" : "1"; env["VD_HOME"] = home; env["VD_ID"] = overlayId
         env["VD_CAME_BACK"] = back; env["VD_HEARD"] = heardFile
         env["VD_AI"] = ai.id; env["VD_MODEL"] = model; env["VD_APP"] = Bundle.main.executablePath      // it asks this program which AIs are ready
-        if let v = voice { if v == "-" { env["VD_SPEAK"] = "0" } else { env["VD_VOICE"] = v } }
+        if let v = voice { if v == "-" { env["VD_SPEAK"] = "0" } else if v != chatgptVoice || ai.id == "chatgpt" { env["VD_VOICE"] = v } }
         for (k, e) in settingEnv { if let v = defaults.string(forKey: k), !v.isEmpty { env[e] = v } }
         for (k, e) in settingFlags where defaults.object(forKey: k) as? Bool == false { env[e] = "0" }
         if anyApp { env["VD_ANY"] = "1" }
@@ -1684,7 +1814,7 @@ final class Wilco: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func stop() { opener.end(); runner.stop() }
     func restartIfRunning() { runner.restart() }
     @objc func quit() { opener.end(); runner.quit(); NSApp.terminate(nil) }
-    func applicationWillTerminate(_ n: Notification) { runner.quit(wait: false); try? fm.removeItem(atPath: heardFile) }
+    func applicationWillTerminate(_ n: Notification) { atCodex.end(); runner.quit(wait: false); try? fm.removeItem(atPath: heardFile) }
 }
 
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {

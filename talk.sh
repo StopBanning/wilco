@@ -5,8 +5,8 @@
 # named and nothing else. Things that delete, send, pay or agree to something wait for your yes (said out loud, or the
 # Yes button beside the question); without it they are not done.
 # Model: Sonnet unless you set VD_MODEL (for example  VD_MODEL=haiku talk.sh "Notes").
-# VD_AI=gemini lets Google's Gemini do the work instead (hands-free only). It needs Google's own program, signed in once: agy, with
-# `agy login`.
+# VD_AI=gemini lets Google's Gemini do the work instead, VD_AI=chatgpt OpenAI's ChatGPT (both hands-free only). They need the company's
+# own program and one sign-in: Google's agy with `agy login`, OpenAI's codex with `python3 chatgpt_account.py sign-in`.
 # Run it from the Claude app's terminal, or grant Terminal "Accessibility" and "Screen Recording" first
 # (the helper borrows the permissions of the app it is started from).
 [[ $# -ge 1 || "$VD_ANY" == 1 ]] || { echo 'usage: talk.sh "App" ["Another app" ...]   (or VD_ANY=1 talk.sh: any app)'; exit 2; }
